@@ -1,0 +1,1098 @@
+"""Tier 1 Happy-Path E2E Tests for F1-F5 (Language, Units, Stdlib, Bridge, Fields)."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+
+import e2e_common
+
+
+def _assert_v2_profile_values(test_case: unittest.TestCase, payload: Dict[str, Any]) -> List[float]:
+    """Extract spatial field segment values from a v2.0 settle/VM JSON payload."""
+    for key in ("spatial_profiles", "field_profiles", "fields", "profiles"):
+        container = payload.get(key)
+        if isinstance(container, dict) and container:
+            first = next(iter(container.values()))
+            if isinstance(first, dict):
+                for subk in ("values_display", "values_si", "values", "segments", "cells"):
+                    seq = first.get(subk)
+                    if isinstance(seq, list) and seq:
+                        return [float(x) for x in seq]
+            elif isinstance(first, list) and first:
+                return [float(x) for x in first]
+        elif isinstance(container, list) and container:
+            first = container[0]
+            if isinstance(first, dict):
+                for subk in ("values_display", "values_si", "values", "segments", "cells"):
+                    seq = first.get(subk)
+                    if isinstance(seq, list) and seq:
+                        return [float(x) for x in seq]
+    test_case.fail(
+        f"Expected non-empty spatial field profile in JSON output; keys={sorted(payload.keys())}"
+    )
+    return []
+
+
+class TestF1LanguageAndGlyphs(unittest.TestCase):
+    """F1: Language syntax, bijective Unicode/ASCII glyphs, formatter, co-presence."""
+
+    def test_f1_t1_1_legacy_16_glyph_bijection_and_vm_parity(self) -> None:
+        realm_src = (
+            "REALM Alpha_Glyphs\n"
+            "  DOMAIN astro-life-support\n"
+            "  PROFILE SEPAX\n"
+            "\n"
+            "  FIELD\n"
+            "    ◫ Core_Pipe across 0 to 10 centimeters segments 4\n"
+            "\n"
+            "  ◎ In_Power    in watts sensed live 100.0 ± 5.0\n"
+            "  ◎ Drive       in watts tunable 10 to 80\n"
+            "  ◎ Heat_Out    in watts derived\n"
+            "  ◎ Aux_Flow    in watts tunable 0 to 50\n"
+            "  ◎ Bias        in watts fixed 20.0\n"
+            "  ◎ Limit_W     in watts fixed 250.0\n"
+            "\n"
+            "  SWAY\n"
+            "    In_Power ↗ Heat_Out\n"
+            "    Drive    ↘ Aux_Flow lagged 5 minutes ⤺\n"
+            "\n"
+            "  PACT\n"
+            "    Heat_Out ≡ In_Power + Drive\n"
+            "    Aux_Flow ⇄ Bias\n"
+            "\n"
+            "  PASS\n"
+            "    In_Power below 50 watts across transition width 10 watts ⫶ Low_Input\n"
+            "      Drive sustains Heat_Out\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Heat_Out above 250 watts because thermal_limit\n"
+            "\n"
+            "  STASIS\n"
+            "    ✦ Drive held near 40 watts primary\n"
+            "\n"
+            "  RHYTHM\n"
+            "    ∿ In_Power period 60 minutes amplitude 20 watts baseline 100 watts phase 0 radians\n"
+            "\n"
+            "  OBSERVE\n"
+            "    ◉ Margin_T in watts ≡ Limit_W - Heat_Out\n"
+            "\n"
+            "  FEEDBACK\n"
+            "    ⟳ Drive regulates Heat_Out toward 140.0 watts\n"
+            "\n"
+            "  ENVELOPE\n"
+            "    ⬡ Safe_Band holds Heat_Out within 80.0 to 240.0 watts\n"
+            "\n"
+            "REALM Beta_Glyphs\n"
+            "  DOMAIN astro-life-support\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Heat_In  in watts derived\n"
+            "  ◎ Sink_Cap in watts fixed 300.0\n"
+            "  WALL\n"
+            "    ⊘ Heat_In above 300 watts because sink_cap\n"
+            "\n"
+            "BRIDGE\n"
+            "  Alpha_Glyphs.Heat_Out ⇌ Beta_Glyphs.Heat_In\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            uni_path = e2e_common.write_temp_realm(tmp, "alpha_uni.sepas", realm_src)
+            fmt_ascii = e2e_common.run_cli(["sepas", "fmt", "--ascii", str(uni_path)])
+            self.assertEqual(fmt_ascii.returncode, 0, fmt_ascii.stderr)
+            ascii_text = fmt_ascii.stdout
+            for token in (
+                "@", "~+>", "~->", "<=>", "===", "|||", "!!", "**",
+                "(?)", "<~>", "<<>>", "##", "~~", "<<~", "+/-", "<>",
+            ):
+                self.assertIn(token, ascii_text)
+
+            ascii_path = e2e_common.write_temp_realm(tmp, "alpha_ascii.sepas", ascii_text)
+            fmt_uni = e2e_common.run_cli(["sepas", "fmt", "--unicode", str(ascii_path)])
+            self.assertEqual(fmt_uni.returncode, 0, fmt_uni.stderr)
+            uni_roundtrip = fmt_uni.stdout
+            for glyph in (
+                "◎", "↗", "↘", "⇄", "≡", "⫶", "⊘", "✦",
+                "◉", "⟳", "⬡", "◫", "∿", "⤺", "±", "⇌",
+            ):
+                self.assertIn(glyph, uni_roundtrip)
+
+            uni_rt_path = e2e_common.write_temp_realm(tmp, "alpha_uni_rt.sepas", uni_roundtrip)
+            sepc_uni = Path(tmp) / "alpha_uni.sepc"
+            sepc_ascii = Path(tmp) / "alpha_ascii.sepc"
+            c1 = e2e_common.run_cli(["sepasc", str(uni_rt_path), "-o", str(sepc_uni)])
+            c2 = e2e_common.run_cli(["sepasc", str(ascii_path), "-o", str(sepc_ascii)])
+            self.assertEqual(c1.returncode, 0, c1.stderr)
+            self.assertEqual(c2.returncode, 0, c2.stderr)
+
+            r1 = e2e_common.run_cli(["sepas-vm", str(sepc_uni), "--json"])
+            r2 = e2e_common.run_cli(["sepas-vm", str(sepc_ascii), "--json"])
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            d1 = json.loads(r1.stdout)
+            d2 = json.loads(r2.stdout)
+            self.assertFalse(d1["is_strained"])
+            self.assertEqual(d1["values_si"], d2["values_si"])
+
+    def test_f1_t1_2_v2_19_glyph_bijection_and_vm_parity(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            csv_path = e2e_common.write_temp_realm(
+                tmp,
+                "sensor.csv",
+                "-- column: time, seconds\n"
+                "-- column: Load_Sensor, watts\n"
+                "time,Load_Sensor\n"
+                "0,100.0\n"
+                "60,102.0\n",
+            )
+            realm_src = (
+                "REALM Spectrum_19_Glyphs\n"
+                "  DOMAIN general-science\n"
+                "  PROFILE SEPAS\n"
+                "  FIELD\n"
+                "    ◫ Pipe across 0 to 10 centimeters segments 4\n"
+                "  ◎ Load_Sensor in watts measured 101.0 ± 1.0\n"
+                "  ◎ Base_Load   in watts derived\n"
+                "  ◎ Gain        in unitless tunable 1.0 to 3.0\n"
+                "  ◎ Out_Power   in watts derived\n"
+                "  ◎ Ref_Power   in watts fixed 150.0\n"
+                "  ◎ Bias_Power  in watts tunable 10 to 80\n"
+                "  ◎ Aux_Cap     in watts fixed 200.0\n"
+                "  SWAY\n"
+                "    Base_Load ↗ Out_Power\n"
+                "    Gain      ↘ Bias_Power lagged 2 minutes ⤺\n"
+                "  PACT\n"
+                "    Out_Power  ≡ Base_Load * Gain\n"
+                "    Bias_Power ⇄ Ref_Power\n"
+                "  PASS\n"
+                "    Base_Load below 50 watts across transition width 5 watts ⫶ Idle_Mode\n"
+                "      Gain sustains Out_Power\n"
+                "  WALL\n"
+                "    ⊘ Out_Power above 400 watts because power_cap\n"
+                "  STASIS\n"
+                "    ✦ Out_Power held near 200 watts primary\n"
+                "  RHYTHM\n"
+                "    ∿ Base_Load period 60 minutes amplitude 10 watts baseline 100 watts phase 0 radians\n"
+                "  OBSERVE\n"
+                "    ◉ Headroom in watts ≡ Aux_Cap - Out_Power\n"
+                "  FEEDBACK\n"
+                "    ⟳ Gain regulates Out_Power toward 200.0 watts\n"
+                "  ENVELOPE\n"
+                "    ⬡ Safe_Out holds Out_Power within 50.0 to 350.0 watts\n"
+                "  ASSIMILATE\n"
+                f"    ◉ Load_Sensor ≋ Base_Load from {csv_path} window 2 samples decay 0.1 per hour\n"
+                "  EXPLORE\n"
+                "    ◇ Gain ⇢ 1.0 to 2.0 in 3 steps\n"
+                "    ◉ report Out_Power and Headroom\n"
+                "REALM Sink_19\n"
+                "  DOMAIN general-science\n"
+                "  PROFILE SEPAS\n"
+                "  ◎ Absorbed in watts derived\n"
+                "BRIDGE\n"
+                "  Spectrum_19_Glyphs.Out_Power ⇌ Sink_19.Absorbed\n"
+            )
+            uni_path = e2e_common.write_temp_realm(tmp, "g19_uni.sepas", realm_src)
+            fmt_ascii = e2e_common.run_cli(["sepas", "fmt", "--ascii", str(uni_path)])
+            self.assertEqual(fmt_ascii.returncode, 0, fmt_ascii.stderr)
+            ascii_text = fmt_ascii.stdout
+            for tok in ("*?* ", "-->", "~~="):
+                self.assertIn(tok.strip(), ascii_text)
+
+            ascii_path = e2e_common.write_temp_realm(tmp, "g19_ascii.sepas", ascii_text)
+            fmt_uni = e2e_common.run_cli(["sepas", "fmt", "--unicode", str(ascii_path)])
+            self.assertEqual(fmt_uni.returncode, 0, fmt_uni.stderr)
+            for gl in ("◇", "⇢", "≋"):
+                self.assertIn(gl, fmt_uni.stdout)
+
+            uni_rt = e2e_common.write_temp_realm(tmp, "g19_uni_rt.sepas", fmt_uni.stdout)
+            chk = e2e_common.run_cli(["sepas", "fmt", "--check", str(uni_rt)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+            s_u = Path(tmp) / "g19_u.sepc"
+            s_a = Path(tmp) / "g19_a.sepc"
+            c_u = e2e_common.run_cli(["sepasc", str(uni_rt), "-o", str(s_u)])
+            c_a = e2e_common.run_cli(["sepasc", str(ascii_path), "-o", str(s_a)])
+            self.assertEqual(c_u.returncode, 0, c_u.stderr)
+            self.assertEqual(c_a.returncode, 0, c_a.stderr)
+            v_u = e2e_common.run_cli(["sepas-vm", str(s_u), "--json"])
+            v_a = e2e_common.run_cli(["sepas-vm", str(s_a), "--json"])
+            self.assertEqual(v_u.returncode, 0, v_u.stderr)
+            self.assertEqual(v_a.returncode, 0, v_a.stderr)
+            self.assertEqual(json.loads(v_u.stdout)["values_si"], json.loads(v_a.stdout)["values_si"])
+
+    def test_f1_t1_3_fmt_check_idempotency(self) -> None:
+        src = (
+            "REALM Fmt_Check_Demo\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "\n"
+            "  ◎ X in watts tunable 0 to 100\n"
+            "  ◎ Y in watts derived\n"
+            "\n"
+            "  PACT\n"
+            "    Y ≡ X + 10 watts\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Y above 95 watts because upper_cap\n"
+            "\n"
+            "  STASIS\n"
+            "    ✦ Y held near 60 watts primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p_raw = e2e_common.write_temp_realm(tmp, "raw.sepas", src)
+            uni = e2e_common.run_cli(["sepas", "fmt", "--unicode", str(p_raw)])
+            self.assertEqual(uni.returncode, 0, uni.stderr)
+            p_uni = e2e_common.write_temp_realm(tmp, "uni.sepas", uni.stdout)
+            chk_uni = e2e_common.run_cli(["sepas", "fmt", "--check", str(p_uni)])
+            self.assertEqual(chk_uni.returncode, 0, chk_uni.stdout + chk_uni.stderr)
+            self.assertIn("OK:", chk_uni.stdout)
+
+            asc = e2e_common.run_cli(["sepas", "fmt", "--ascii", str(p_uni)])
+            self.assertEqual(asc.returncode, 0, asc.stderr)
+            p_asc = e2e_common.write_temp_realm(tmp, "asc.sepas", asc.stdout)
+            chk_asc = e2e_common.run_cli(["sepas", "fmt", "--ascii", "--check", str(p_asc)])
+            self.assertEqual(chk_asc.returncode, 0, chk_asc.stdout + chk_asc.stderr)
+            self.assertIn("OK:", chk_asc.stdout)
+
+    def test_f1_t1_4_all_sep_modes_and_qualifiers(self) -> None:
+        realm_src = (
+            "REALM All_Modes_Realm\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "\n"
+            "  ◎ Sensor_In  in watts sensed live 50.0 ± 2.0\n"
+            "  ◎ Meas_Val   in watts measured 30.0 ± 1.0 with 95 percent confidence\n"
+            "  ◎ Gain_Const in unitless fixed 1.5\n"
+            "  ◎ Knob_Ctrl  in watts tunable 10 to 90 starting at 40\n"
+            "  ◎ Out_Val    in watts derived\n"
+            "  ◎ Watch_Val  in watts observed\n"
+            "  ◎ Bounded_V  in watts tunable 5 to 60 bounded by 10 to 50\n"
+            "  ◎ Window_V   in watts measured around 20.0 ± 0.5 within 15 to 25\n"
+            "\n"
+            "  PACT\n"
+            "    Out_Val   ≡ Sensor_In + Knob_Ctrl * Gain_Const\n"
+            "    Watch_Val ≡ Meas_Val + Bounded_V + Window_V\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Out_Val above 200 watts because limit_hi\n"
+            "\n"
+            "  STASIS\n"
+            "    ✦ Out_Val held near 120 watts primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            path = e2e_common.write_temp_realm(tmp, "modes.sepas", realm_src)
+            chk = e2e_common.run_cli(["sepas", "check", str(path)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            stl = e2e_common.run_cli(["sepas", "settle", str(path), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            data = json.loads(stl.stdout)
+            self.assertFalse(data["is_strained"])
+            self.assertTrue(data["converged"])
+            vals = data["values_display"]
+            for sep_name in (
+                "Sensor_In",
+                "Meas_Val",
+                "Gain_Const",
+                "Knob_Ctrl",
+                "Out_Val",
+                "Watch_Val",
+                "Bounded_V",
+                "Window_V",
+            ):
+                self.assertIn(sep_name, vals)
+            self.assertAlmostEqual(
+                vals["Out_Val"],
+                vals["Sensor_In"] + vals["Knob_Ctrl"] * vals["Gain_Const"],
+                places=3,
+            )
+            self.assertAlmostEqual(vals["Out_Val"], 120.0, delta=5.0)
+
+    def test_f1_t1_5_copresence_declaration_order_invariance(self) -> None:
+        realm_a = (
+            "REALM Order_Invariant\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ A in watts tunable 0 to 100\n"
+            "  ◎ B in watts tunable 0 to 100\n"
+            "  ◎ Total in watts derived\n"
+            "  PACT\n"
+            "    Total ≡ A + B\n"
+            "  WALL\n"
+            "    ⊘ Total above 150 watts because cap\n"
+            "    ⊘ A below 20 watts because floor_a\n"
+            "  STASIS\n"
+            "    ✦ Total held near 110 watts primary\n"
+            "    ✦ B minimized secondary\n"
+        )
+        realm_b = (
+            "REALM Order_Invariant\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  STASIS\n"
+            "    ✦ B minimized secondary\n"
+            "    ✦ Total held near 110 watts primary\n"
+            "  WALL\n"
+            "    ⊘ A below 20 watts because floor_a\n"
+            "    ⊘ Total above 150 watts because cap\n"
+            "  PACT\n"
+            "    Total ≡ B + A\n"
+            "  ◎ Total in watts derived\n"
+            "  ◎ B in watts tunable 0 to 100\n"
+            "  ◎ A in watts tunable 0 to 100\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            pa = e2e_common.write_temp_realm(tmp, "order_a.sepas", realm_a)
+            pb = e2e_common.write_temp_realm(tmp, "order_b.sepas", realm_b)
+            ra = e2e_common.run_cli(["sepas", "settle", str(pa), "--json"])
+            rb = e2e_common.run_cli(["sepas", "settle", str(pb), "--json"])
+            self.assertEqual(ra.returncode, 0, ra.stderr)
+            self.assertEqual(rb.returncode, 0, rb.stderr)
+            da = json.loads(ra.stdout)
+            db = json.loads(rb.stdout)
+            for k in ("A", "B", "Total"):
+                self.assertAlmostEqual(
+                    da["values_display"][k], db["values_display"][k], places=4
+                )
+            va = sorted(w["violated"] for w in da["wall_statuses"])
+            vb = sorted(w["violated"] for w in db["wall_statuses"])
+            self.assertEqual(va, vb)
+
+    def test_f1_t1_6_comments_and_blank_lines_preserved_on_fmt_write(self) -> None:
+        realm_src = (
+            "-- Header documentation comment\n"
+            "REALM Comment_Preservation\n"
+            "  DOMAIN general-science\n"
+            "\n"
+            "  FIELD\n"
+            "    ## Channel across 0 to 10 centimeters segments 4\n"
+            "\n"
+            "  ◎ Input_W in watts fixed 50.0  # inline note\n"
+            "  ◎ Drive_W in watts tunable 10 to 80\n"
+            "  ◎ Out_W   in watts derived\n"
+            "\n"
+            "  PACT\n"
+            "    Out_W === Input_W + Drive_W\n"
+            "  STASIS\n"
+            "    ** Out_W held near 90 watts primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "comments.sepas", realm_src)
+            fmt = e2e_common.run_cli(["sepas", "fmt", "--write", str(p)])
+            self.assertEqual(fmt.returncode, 0, fmt.stderr)
+            updated = p.read_text(encoding="utf-8")
+            self.assertIn("-- Header documentation comment", updated)
+            self.assertIn("# inline note", updated)
+            self.assertIn("◫ Channel", updated)
+            self.assertIn("\n\n", updated)
+            chk = e2e_common.run_cli(["sepas", "check", str(p)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+
+class TestF2UnitsStoichiometryAndFrames(unittest.TestCase):
+    """F2: Units, extreme SI prefixes, currencies, counts, stoichiometry, frames."""
+
+    def test_f2_t1_1_extreme_si_prefixes_yocto_to_yotta(self) -> None:
+        realm_src = (
+            "REALM Extreme_SI_Prefixes\n"
+            "  DOMAIN physics\n"
+            "  PROFILE SEPAS\n"
+            "\n"
+            "  ◎ Micro_Mass  in yoctograms fixed 1e24\n"
+            "  ◎ Mega_Mass   in yottagrams fixed 1.0\n"
+            "  ◎ Mass_Ratio  in unitless derived\n"
+            "  ◎ Tiny_Power  in femtowatts fixed 1e18\n"
+            "  ◎ Big_Power   in petawatts fixed 1.0\n"
+            "  ◎ Power_Ratio in unitless derived\n"
+            "  ◎ Derived_PW  in petawatts derived\n"
+            "\n"
+            "  PACT\n"
+            "    Mass_Ratio  ≡ Mega_Mass / Micro_Mass\n"
+            "    Power_Ratio ≡ Big_Power / Tiny_Power\n"
+            "    Derived_PW  ≡ Big_Power * 2.0\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Tiny_Power below 0.5 kilowatts because power_floor\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "extreme_si.sepas", realm_src)
+            chk = e2e_common.run_cli(["sepas", "check", str(p)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            data = json.loads(stl.stdout)
+            self.assertTrue(data["converged"])
+            disp = data["values_display"]
+            si = data["values_si"]
+            expected_disp = {
+                "Micro_Mass": 1e24,
+                "Mega_Mass": 1.0,
+                "Mass_Ratio": 1e24,
+                "Tiny_Power": 1e18,
+                "Big_Power": 1.0,
+                "Power_Ratio": 1e12,
+                "Derived_PW": 2.0,
+            }
+            expected_si = {
+                "Micro_Mass": 1e-3,
+                "Mega_Mass": 1e21,
+                "Mass_Ratio": 1e24,
+                "Tiny_Power": 1000.0,
+                "Big_Power": 1e15,
+                "Power_Ratio": 1e12,
+                "Derived_PW": 2e15,
+            }
+            for name, exp_val in expected_disp.items():
+                self.assertIn(name, disp)
+                self.assertAlmostEqual(float(disp[name]) / exp_val, 1.0, places=4)
+            for name, exp_val in expected_si.items():
+                self.assertIn(name, si)
+                self.assertAlmostEqual(float(si[name]) / exp_val, 1.0, places=4)
+
+    def test_f2_t1_2_currencies_counts_and_compound_units(self) -> None:
+        realm_src = (
+            "REALM Currency_Counts_Compound\n"
+            "  DOMAIN process-economics\n"
+            "  PROFILE SEPAS\n"
+            "\n"
+            "  ◎ Sorbent_Mass in tons fixed 2.0\n"
+            "  ◎ Unit_Price   in dollars per ton fixed 4.5\n"
+            "  ◎ Total_Cost   in dollars derived\n"
+            "  ◎ Culture_Load in CFUs fixed 1000.0\n"
+            "  ◎ Activity     in becquerels fixed 50.0\n"
+            "  ◎ Viscosity    in Pa * s fixed 0.001\n"
+            "  ◎ H_Coeff      in watts per m2 per K fixed 25.0\n"
+            "  ◎ Area         in m2 fixed 2.0\n"
+            "  ◎ Delta_T      in kelvin fixed 10.0\n"
+            "  ◎ Heat_Flux    in watts derived\n"
+            "\n"
+            "  PACT\n"
+            "    Total_Cost ≡ Sorbent_Mass * Unit_Price\n"
+            "    Heat_Flux  ≡ H_Coeff * Area * Delta_T\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Total_Cost above 20 dollars because budget_cap\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "currencies_counts.sepas", realm_src)
+            chk = e2e_common.run_cli(["sepas", "check", str(p)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            data = json.loads(stl.stdout)
+            self.assertTrue(data["converged"])
+            self.assertAlmostEqual(data["values_display"]["Total_Cost"], 9.0, places=4)
+            self.assertAlmostEqual(data["values_display"]["Heat_Flux"], 500.0, places=4)
+
+    def test_f2_t1_3_affine_temperature_and_delta_rates(self) -> None:
+        realm_src = (
+            "REALM Affine_Temp_Units\n"
+            "  DOMAIN thermodynamics\n"
+            "  PROFILE SEPAS\n"
+            "\n"
+            "  ◎ T_C        in celsius fixed 25.0\n"
+            "  ◎ T_K        in kelvin derived\n"
+            "  ◎ T_F        in fahrenheit fixed 77.0\n"
+            "  ◎ Heat_Rate  in celsius per hour fixed 2.0\n"
+            "  ◎ Duration   in hours fixed 3.0\n"
+            "  ◎ T_After    in celsius derived\n"
+            "  ◎ Power_kW   in kilowatts tunable 0.1 to 0.8\n"
+            "\n"
+            "  PACT\n"
+            "    T_K     ≡ T_C\n"
+            "    T_After ≡ T_C + Heat_Rate * Duration\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Power_kW above 600 watts because breaker_limit\n"
+            "    ⊘ T_K below 290 kelvin because freeze_limit\n"
+            "\n"
+            "  STASIS\n"
+            "    ✦ Power_kW held near 0.5 kilowatts primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "affine_temp.sepas", realm_src)
+            chk = e2e_common.run_cli(["sepas", "check", str(p)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            data = json.loads(stl.stdout)
+            self.assertFalse(data["is_strained"])
+            self.assertAlmostEqual(data["values_display"]["T_K"], 298.15, places=4)
+            self.assertAlmostEqual(data["values_si"]["T_F"], 298.15, places=4)
+            self.assertAlmostEqual(data["values_display"]["T_After"], 31.0, places=4)
+            self.assertAlmostEqual(data["values_si"]["Power_kW"], 500.0, places=2)
+
+    def test_f2_t1_4_coordinate_frames_and_transforms(self) -> None:
+        realm_src = (
+            "REALM Frame_Transform_Realm\n"
+            "  DOMAIN astro-guidance\n"
+            "  PROFILE SEPAX\n"
+            "  FRAME body\n"
+            "\n"
+            "  ◎ V_Body    in meters per second in frame body    tunable 100 to 500\n"
+            "  ◎ V_Orbital in meters per second in frame orbital derived\n"
+            "  ◎ V_Rot     in meters per second in frame rotating derived\n"
+            "\n"
+            "  PACT\n"
+            "    V_Orbital ≡ V_Body transforms body to orbital\n"
+            "    V_Rot     ≡ V_Orbital transforms orbital to rotating\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ V_Rot above 450 meters per second because structural_limit\n"
+            "\n"
+            "  STASIS\n"
+            "    ✦ V_Rot held near 300 meters per second primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "frames.sepas", realm_src)
+            chk = e2e_common.run_cli(["sepas", "check", str(p)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            data = json.loads(stl.stdout)
+            self.assertFalse(data["is_strained"])
+            self.assertAlmostEqual(data["values_display"]["V_Rot"], 300.0, places=3)
+
+    def test_f2_t1_5_stoichiometry_conserve_reaction_and_mass(self) -> None:
+        realm_src = (
+            "REALM Stoichiometry_Realm\n"
+            "  DOMAIN chemical-engineering\n"
+            "  PROFILE SEPAX\n"
+            "\n"
+            "  ◎ Methanation_Rate in moles per second tunable 0.1 to 5.0\n"
+            "  ◎ Inlet_Mass       in kg fixed 12.0\n"
+            "  ◎ Outlet_Mass      in kg tunable 2.0 to 10.0\n"
+            "  ◎ Stored_Mass      in kg tunable 2.0 to 10.0\n"
+            "\n"
+            "  CONSERVE\n"
+            "    REACTION CO2 + 4 H2 ⇄ CH4 + 2 H2O rate Methanation_Rate\n"
+            "    REACTION 2 Fe + 3 H2SO4 ⇄ Fe2(SO4)3 + 3 H2\n"
+            "    MASS     Inlet_Mass ≡ Outlet_Mass + Stored_Mass\n"
+            "\n"
+            "  STASIS\n"
+            "    ✦ Outlet_Mass held near 8.0 kg primary\n"
+            "    ✦ Methanation_Rate held near 2.0 moles per second secondary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "stoich.sepas", realm_src)
+            chk = e2e_common.run_cli(["sepas", "check", str(p)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            data = json.loads(stl.stdout)
+            self.assertTrue(data["converged"])
+            self.assertAlmostEqual(
+                data["values_display"]["Outlet_Mass"] + data["values_display"]["Stored_Mass"],
+                12.0,
+                places=3,
+            )
+
+
+class TestF3RealmInheritanceAndStdlib(unittest.TestCase):
+    """F3: Realm inheritance, visibility, and std/ constellation."""
+
+    _ALL_18_STD = (
+        "astro", "bio", "climate", "materials", "neuro", "thermo",
+        "pharma", "geothermal", "ocean", "robotics", "grid", "food",
+        "avionics", "radiology", "cellular", "propulsion", "habitat", "structures",
+    )
+
+    def test_f3_t1_1_all_18_std_libraries_check_and_compile(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            for name in self._ALL_18_STD:
+                lib_path = e2e_common.STD_DIR / f"{name}.sepas"
+                self.assertTrue(lib_path.is_file(), f"Missing std library: {lib_path}")
+                chk = e2e_common.run_cli(["sepas", "check", str(lib_path)])
+                self.assertEqual(chk.returncode, 0, f"{name}: {chk.stdout}\n{chk.stderr}")
+                out_sepc = Path(tmp) / f"{name}.sepc"
+                cmp_res = e2e_common.run_cli(["sepasc", str(lib_path), "-o", str(out_sepc)])
+                self.assertEqual(cmp_res.returncode, 0, f"{name}: {cmp_res.stdout}\n{cmp_res.stderr}")
+                self.assertTrue(out_sepc.is_file())
+
+    def test_f3_t1_2_draw_from_as_qualified_aliasing(self) -> None:
+        realm_src = (
+            "REALM Aliased_Imports\n"
+            "  DOMAIN astro-life-support\n"
+            "  PROFILE SEPAX\n"
+            "  DRAW FROM std/astro AS Astro\n"
+            "  DRAW FROM std/thermo AS Thermo\n"
+            "\n"
+            "  ◎ Deep_Space_Temp in kelvin fixed 100.0\n"
+            "  ◎ Area            in m2 fixed 2.0\n"
+            "  ◎ Absorbed_Solar  in watts derived\n"
+            "  ◎ Delta_Space     in kelvin derived\n"
+            "\n"
+            "  PACT\n"
+            "    Absorbed_Solar ≡ Astro.Solar_Constant_1AU * Area\n"
+            "    Delta_Space    ≡ Deep_Space_Temp - Thermo.Deep_Space_Temp\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Absorbed_Solar above 5000 watts because thermal_limit\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "aliased.sepas", realm_src)
+            chk = e2e_common.run_cli(["sepas", "check", str(p)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            data = json.loads(stl.stdout)
+            self.assertAlmostEqual(data["values_display"]["Absorbed_Solar"], 2722.0, places=2)
+            self.assertAlmostEqual(data["values_display"]["Delta_Space"], 100.0 - 2.725, places=3)
+
+    def test_f3_t1_3_multilevel_draw_and_public_private_visibility(self) -> None:
+        lib_b = (
+            "REALM LibB\n"
+            "  DOMAIN synthetic-biology\n"
+            "  PROFILE SEPIS\n"
+            "  DRAW FROM std/bio\n"
+            "\n"
+            "  PUBLIC ◎ Public_Rate   in unitless fixed 2.5\n"
+            "  PRIVATE ◎ Secret_Gain  in unitless fixed 99.0\n"
+            "\n"
+            "  ◎ Internal_Product in unitless derived\n"
+            "  PACT\n"
+            "    Internal_Product ≡ Public_Rate * Secret_Gain\n"
+        )
+        realm_c = (
+            "REALM RealmC\n"
+            "  DOMAIN synthetic-biology\n"
+            "  PROFILE SEPIS\n"
+            "  DRAW FROM LibB AS B\n"
+            "\n"
+            "  ◎ Input_Flow  in unitless fixed 4.0\n"
+            "  ◎ Output_Flow in unitless derived\n"
+            "\n"
+            "  PACT\n"
+            "    Output_Flow ≡ Input_Flow * B.Public_Rate\n"
+            "\n"
+            "  PROBE Public_Export_Check\n"
+            "    WHAT IF Input_Flow is 6.0\n"
+            "    EXPECT Output_Flow above 14.0\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            e2e_common.write_temp_realm(tmp, "LibB.sepas", lib_b)
+            pc = e2e_common.write_temp_realm(tmp, "RealmC.sepas", realm_c)
+            chk = e2e_common.run_cli(["sepas", "check", str(pc)])
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            tst = e2e_common.run_cli(["sepas", "test", str(pc)])
+            self.assertEqual(tst.returncode, 0, tst.stdout + tst.stderr)
+
+    def test_f3_t1_4_phase_e_std_pharma_with_receipt_verification(self) -> None:
+        realm_src = (
+            "REALM Pharma_Import_Demo\n"
+            "  DOMAIN pharmacology\n"
+            "  PROFILE SEPIS\n"
+            "  DRAW FROM std/pharma\n"
+            "\n"
+            "  ◎ Dose_Scale in unitless tunable 0.5 to 2.0\n"
+            "  ◎ Target_Idx in unitless derived\n"
+            "  PACT\n"
+            "    Target_Idx ≡ Dose_Scale * 10.0\n"
+            "  STASIS\n"
+            "    ✦ Target_Idx held near 12.0 primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "pharma_demo.sepas", realm_src)
+            rcpt = Path(tmp) / "pharma.receipt.json"
+            stl = e2e_common.run_cli(
+                ["sepas", "settle", str(p), "--receipt", str(rcpt), "--json"]
+            )
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            vr = e2e_common.run_cli(["sepas", "verify-receipt", str(rcpt)])
+            self.assertEqual(vr.returncode, 0, vr.stdout + vr.stderr)
+            self.assertIn("VERIFIED", vr.stdout)
+            rcpt_data = json.loads(rcpt.read_text(encoding="utf-8"))
+            self.assertTrue(
+                any("pharma.sepas" in k for k in rcpt_data.get("library_hashes", {})),
+                rcpt_data.get("library_hashes"),
+            )
+
+    def test_f3_t1_5_legacy_6_std_libs_and_unaliased_draw(self) -> None:
+        for name in ("astro", "bio", "climate", "materials", "neuro", "thermo"):
+            lib_path = e2e_common.STD_DIR / f"{name}.sepas"
+            chk = e2e_common.run_cli(["sepas", "check", str(lib_path)])
+            self.assertEqual(chk.returncode, 0, f"{name}: {chk.stdout}\n{chk.stderr}")
+
+        realm_src = (
+            "REALM Astro_Client\n"
+            "  DOMAIN astro-life-support\n"
+            "  PROFILE SEPAX\n"
+            "  DRAW FROM std/astro\n"
+            "\n"
+            "  ◎ Panel_Area in m2 fixed 2.0\n"
+            "  ◎ Raw_Power  in watts derived\n"
+            "\n"
+            "  PACT\n"
+            "    Raw_Power ≡ Solar_Constant_1AU * Panel_Area\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Raw_Power above 4000 watts because array_limit\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "astro_client.sepas", realm_src)
+            rcpt = Path(tmp) / "astro.receipt.json"
+            stl = e2e_common.run_cli(
+                ["sepas", "settle", str(p), "--receipt", str(rcpt), "--json"]
+            )
+            self.assertEqual(stl.returncode, 0, stl.stderr)
+            data = json.loads(stl.stdout)
+            self.assertAlmostEqual(data["values_display"]["Raw_Power"], 2722.0, places=2)
+            vr = e2e_common.run_cli(["sepas", "verify-receipt", str(rcpt)])
+            self.assertEqual(vr.returncode, 0, vr.stdout + vr.stderr)
+            self.assertIn("VERIFIED", vr.stdout)
+            rcpt_data = json.loads(rcpt.read_text(encoding="utf-8"))
+            self.assertTrue(
+                any("astro.sepas" in k for k in rcpt_data.get("library_hashes", {})),
+                rcpt_data.get("library_hashes"),
+            )
+
+
+class TestF4MultiRealmBridge(unittest.TestCase):
+    """F4: Multi-realm coupling via BRIDGE / ⇌."""
+
+    def test_f4_t1_1_single_file_two_realm_bridge_unicode_and_ascii(self) -> None:
+        template = (
+            "REALM Bus_Source\n"
+            "  DOMAIN astro-thermal-power\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Drive_Power in watts tunable 100 to 600\n"
+            "  ◎ Heat_Out    in watts derived\n"
+            "  ◎ Eff         in unitless fixed 0.5\n"
+            "  PACT\n"
+            "    Heat_Out {eq} Drive_Power * Eff\n"
+            "  STASIS\n"
+            "    {st} Drive_Power held near 400 watts primary\n"
+            "\n"
+            "REALM Radiator_Sink\n"
+            "  DOMAIN astro-thermal-power\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Heat_In in watts tunable 50 to 500\n"
+            "  WALL\n"
+            "    {wl} Heat_In above 350 watts because radiator_cap\n"
+            "\n"
+            "BRIDGE\n"
+            "  Bus_Source.Heat_Out {br} Radiator_Sink.Heat_In\n"
+        )
+        uni_src = template.format(eq="≡", st="✦", wl="⊘", br="⇌")
+        asc_src = template.format(eq="===", st="**", wl="!!", br="<>")
+        with e2e_common.temp_workspace() as tmp:
+            pu = e2e_common.write_temp_realm(tmp, "bridge_u.sepas", uni_src)
+            pa = e2e_common.write_temp_realm(tmp, "bridge_a.sepas", asc_src)
+            ru = e2e_common.run_cli(["sepas", "settle", str(pu), "--json"])
+            ra = e2e_common.run_cli(["sepas", "settle", str(pa), "--json"])
+            self.assertEqual(ru.returncode, 0, ru.stderr)
+            self.assertEqual(ra.returncode, 0, ra.stderr)
+            du = json.loads(ru.stdout)
+            da = json.loads(ra.stdout)
+            self.assertFalse(du["is_strained"])
+            self.assertFalse(da["is_strained"])
+            self.assertAlmostEqual(
+                du["values_display"]["Heat_Out"], du["values_display"]["Heat_In"], places=4
+            )
+            self.assertAlmostEqual(
+                da["values_display"]["Heat_Out"], da["values_display"]["Heat_In"], places=4
+            )
+
+    def test_f4_t1_2_cross_file_draw_from_and_bridge_sepc_roundtrip(self) -> None:
+        power_src = (
+            "REALM Power_Realm\n"
+            "  DOMAIN astro-thermal-power\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Load_Power in watts tunable 100 to 1000\n"
+            "  ◎ Waste_Heat in watts derived\n"
+            "  PACT\n"
+            "    Waste_Heat ≡ Load_Power * 0.5\n"
+            "  WALL\n"
+            "    ⊘ Waste_Heat above 300 watts because power_radiator_limit\n"
+            "  STASIS\n"
+            "    ✦ Load_Power held near 500 watts primary\n"
+        )
+        thermal_src = (
+            "REALM Thermal_Realm\n"
+            "  DOMAIN astro-thermal-power\n"
+            "  PROFILE SEPAX\n"
+            "  DRAW FROM Power_Realm\n"
+            "  ◎ Radiator_Heat in watts tunable 100 to 500\n"
+            "  ◎ Temp_C        in celsius derived\n"
+            "  ◎ Base_C        in celsius fixed 20.0\n"
+            "  ◎ Gain_C_Per_W  in celsius per watt fixed 0.1\n"
+            "  PACT\n"
+            "    Temp_C ≡ Base_C + Radiator_Heat * Gain_C_Per_W\n"
+            "  BRIDGE\n"
+            "    Power_Realm.Waste_Heat ⇌ Thermal_Realm.Radiator_Heat\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            e2e_common.write_temp_realm(tmp, "Power_Realm.sepas", power_src)
+            pt = e2e_common.write_temp_realm(tmp, "Thermal_Realm.sepas", thermal_src)
+            sepc = Path(tmp) / "thermal.sepc"
+            cmp_res = e2e_common.run_cli(["sepasc", str(pt), "-o", str(sepc)])
+            self.assertEqual(cmp_res.returncode, 0, cmp_res.stdout + cmp_res.stderr)
+            vm_res = e2e_common.run_cli(["sepas-vm", str(sepc), "--json"])
+            self.assertEqual(vm_res.returncode, 0, vm_res.stdout + vm_res.stderr)
+            data = json.loads(vm_res.stdout)
+            self.assertFalse(data["is_strained"])
+            vals = data["values_display"]
+            wh = vals.get("Power_Realm.Waste_Heat", vals.get("Waste_Heat"))
+            rh = vals.get("Thermal_Realm.Radiator_Heat", vals.get("Radiator_Heat"))
+            self.assertIsNotNone(wh)
+            self.assertIsNotNone(rh)
+            self.assertGreaterEqual(float(wh), 200.0)
+            self.assertGreaterEqual(float(rh), 200.0)
+            self.assertAlmostEqual(float(wh), float(rh), places=3)
+            self.assertLessEqual(float(wh), 300.0 + 1e-4)
+            self.assertAlmostEqual(float(vals["Temp_C"]), 20.0 + 0.1 * float(rh), places=3)
+
+    def test_f4_t1_3_three_realm_bridge_constellation(self) -> None:
+        src = (
+            "REALM Realm_A\n"
+            "  DOMAIN energy\n"
+            "  ◎ Gen_A in watts tunable 100 to 500\n"
+            "  ◎ Out_A in watts derived\n"
+            "  PACT\n"
+            "    Out_A ≡ Gen_A * 0.8\n"
+            "  STASIS\n"
+            "    ✦ Gen_A held near 300 watts primary\n"
+            "\n"
+            "REALM Realm_B\n"
+            "  DOMAIN energy\n"
+            "  ◎ In_B  in watts tunable 50 to 500\n"
+            "  ◎ Out_B in watts derived\n"
+            "  PACT\n"
+            "    Out_B ≡ In_B * 0.9\n"
+            "\n"
+            "REALM Realm_C\n"
+            "  DOMAIN energy\n"
+            "  ◎ In_C in watts tunable 50 to 500\n"
+            "  WALL\n"
+            "    ⊘ In_C above 250 watts because downstream_limit\n"
+            "\n"
+            "BRIDGE\n"
+            "  Realm_A.Out_A ⇌ Realm_B.In_B\n"
+            "  Realm_B.Out_B ⇌ Realm_C.In_C\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "three_realm.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertFalse(data["is_strained"])
+            v = data["values_display"]
+            self.assertAlmostEqual(v["Out_A"], v["In_B"], places=4)
+            self.assertAlmostEqual(v["Out_B"], v["In_C"], places=4)
+
+    def test_f4_t1_4_bridge_compatible_unit_scaling(self) -> None:
+        src = (
+            "REALM Source_KW\n"
+            "  DOMAIN power\n"
+            "  ◎ P_kW in kilowatts tunable 0.5 to 5.0\n"
+            "  STASIS\n"
+            "    ✦ P_kW held near 2.0 kilowatts primary\n"
+            "\n"
+            "REALM Sink_W\n"
+            "  DOMAIN power\n"
+            "  ◎ P_W in watts tunable 100 to 6000\n"
+            "  WALL\n"
+            "    ⊘ P_W above 4000 watts because breaker\n"
+            "\n"
+            "BRIDGE\n"
+            "  Source_KW.P_kW ⇌ Sink_W.P_W\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "bridge_scale.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertFalse(data["is_strained"])
+            self.assertAlmostEqual(
+                data["values_display"]["P_kW"] * 1000.0,
+                data["values_display"]["P_W"],
+                places=3,
+            )
+
+    def test_f4_t1_5_bridge_fmt_roundtrip_settles_identically(self) -> None:
+        src = (
+            "REALM Left_R\n"
+            "  DOMAIN power\n"
+            "  ◎ Left_W in watts tunable 50 to 300\n"
+            "  STASIS\n"
+            "    ✦ Left_W held near 150 watts primary\n"
+            "\n"
+            "REALM Right_R\n"
+            "  DOMAIN power\n"
+            "  ◎ Right_W in watts tunable 50 to 300\n"
+            "\n"
+            "BRIDGE\n"
+            "  Left_R.Left_W ⇌ Right_R.Right_W\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p_u = e2e_common.write_temp_realm(tmp, "br_u.sepas", src)
+            f_a = e2e_common.run_cli(["sepas", "fmt", "--ascii", str(p_u)])
+            self.assertEqual(f_a.returncode, 0, f_a.stderr)
+            self.assertIn("<>", f_a.stdout)
+            p_a = e2e_common.write_temp_realm(tmp, "br_a.sepas", f_a.stdout)
+            f_u2 = e2e_common.run_cli(["sepas", "fmt", "--unicode", str(p_a)])
+            self.assertEqual(f_u2.returncode, 0, f_u2.stderr)
+            self.assertIn("⇌", f_u2.stdout)
+            p_u2 = e2e_common.write_temp_realm(tmp, "br_u2.sepas", f_u2.stdout)
+
+            r1 = e2e_common.run_cli(["sepas", "settle", str(p_u2), "--json"])
+            r2 = e2e_common.run_cli(["sepas", "settle", str(p_a), "--json"])
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(json.loads(r1.stdout)["values_si"], json.loads(r2.stdout)["values_si"])
+
+
+class TestF5SpatialFields(unittest.TestCase):
+    """F5: 1D/2D spatial continuum fields, gradients, fluxes, boundaries."""
+
+    def test_f5_t1_1_1d_field_linear_gradient_analytic(self) -> None:
+        src = (
+            "REALM Heat_Rod_1D\n"
+            "  DOMAIN thermal-conduction\n"
+            "  PROFILE SEPAX\n"
+            "  FIELD\n"
+            "    ◫ Rod across 0 to 100 centimeters segments 20\n"
+            "  BOUNDARY\n"
+            "    Rod left fixed 300 kelvin\n"
+            "    Rod right fixed 400 kelvin\n"
+            "  OBSERVE\n"
+            "    ◉ Rod_Grad in kelvin per centimeter ≡ GRADIENT OF Rod\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "rod_1d.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            profile = _assert_v2_profile_values(self, data)
+            self.assertEqual(len(profile), 20)
+            self.assertGreaterEqual(profile[-1], profile[0])
+            self.assertAlmostEqual(data["values_display"]["Rod_Grad"], 1.0, places=2)
+
+    def test_f5_t1_2_1d_field_flux_conservation(self) -> None:
+        src = (
+            "REALM Reactor_Jacket_1D\n"
+            "  DOMAIN chemical-engineering\n"
+            "  PROFILE SEPAX\n"
+            "  FIELD\n"
+            "    ◫ Reactor_Core   across 0 to 120 centimeters segments 12\n"
+            "    ◫ Cooling_Jacket across 0 to 120 centimeters segments 12\n"
+            "    ◫ Membrane       between Reactor_Core and Cooling_Jacket gradient diffusive\n"
+            "  ◎ Core_In_Temp    in kelvin fixed 450.0\n"
+            "  ◎ Jacket_Out_Temp in kelvin tunable 290 to 420\n"
+            "  SWAY\n"
+            "    Core_In_Temp ↗ Jacket_Out_Temp across Reactor_Core by 0.4\n"
+            "  OBSERVE\n"
+            "    ◉ Core_Grad in kelvin per centimeter ≡ GRADIENT OF Reactor_Core\n"
+            "    ◉ Edge_Flux in watts                 ≡ FLUX ACROSS Cooling_Jacket\n"
+            "  STASIS\n"
+            "    ✦ Jacket_Out_Temp held near 340 kelvin primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "flux_1d.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            profile = _assert_v2_profile_values(self, data)
+            self.assertEqual(len(profile), 12)
+            self.assertTrue(any(abs(x) > 1e-6 for x in profile))
+            vals = data["values_display"]
+            self.assertIn("Edge_Flux", vals)
+            self.assertIn("Core_Grad", vals)
+            self.assertGreater(abs(float(vals["Edge_Flux"])), 1e-6)
+            self.assertGreater(abs(float(vals["Core_Grad"])), 1e-6)
+            self.assertAlmostEqual(float(vals["Jacket_Out_Temp"]), 340.0, delta=25.0)
+
+    def test_f5_t1_3_2d_field_grid_and_boundary_sepc_vm(self) -> None:
+        src = (
+            "REALM Thermal_Plate_2D\n"
+            "  DOMAIN thermal-conduction\n"
+            "  PROFILE SEPAX\n"
+            "  FIELD\n"
+            "    ◫ Plate across 10 by 10 centimeters grid 6 by 6\n"
+            "  BOUNDARY\n"
+            "    Plate edge fixed 320 kelvin\n"
+            "  ◎ Peak_Temp in kelvin tunable 300 to 380\n"
+            "  STASIS\n"
+            "    ✦ Peak_Temp held near 330 kelvin primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "plate_2d.sepas", src)
+            sepc = Path(tmp) / "plate_2d.sepc"
+            cmp_res = e2e_common.run_cli(["sepasc", str(p), "-o", str(sepc)])
+            self.assertEqual(cmp_res.returncode, 0, cmp_res.stdout + cmp_res.stderr)
+            vm_res = e2e_common.run_cli(["sepas-vm", str(sepc), "--json"])
+            self.assertEqual(vm_res.returncode, 0, vm_res.stdout + vm_res.stderr)
+            data = json.loads(vm_res.stdout)
+            self.assertTrue(data["converged"])
+            profile = _assert_v2_profile_values(self, data)
+            self.assertEqual(len(profile), 36)
+            self.assertTrue(all(250.0 <= v <= 420.0 for v in profile))
+            self.assertAlmostEqual(float(data["values_display"]["Peak_Temp"]), 330.0, delta=15.0)
+
+    def test_f5_t1_4_field_wall_and_envelope_enforced_all_segments(self) -> None:
+        src = (
+            "REALM Bounded_Field_1D\n"
+            "  DOMAIN thermal-conduction\n"
+            "  PROFILE SEPAX\n"
+            "  FIELD\n"
+            "    ◫ Fin across 0 to 50 centimeters segments 10\n"
+            "  BOUNDARY\n"
+            "    Fin left fixed 310 kelvin\n"
+            "    Fin right fixed 350 kelvin\n"
+            "  ◎ Fin_Temp in kelvin tunable 300 to 380\n"
+            "  ENVELOPE\n"
+            "    ⬡ Fin_Safe holds Fin_Temp within 300.0 to 360.0 kelvin\n"
+            "  STASIS\n"
+            "    ✦ Fin_Temp held near 330 kelvin primary\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "bounded_field.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            self.assertFalse(data["is_strained"])
+            profile = _assert_v2_profile_values(self, data)
+            self.assertEqual(len(profile), 10)
+            for seg_val in profile:
+                self.assertGreaterEqual(seg_val, 300.0 - 1e-3)
+                self.assertLessEqual(seg_val, 360.0 + 1e-3)
+
+    def test_f5_t1_5_1d_field_glyph_roundtrip_and_sepc_no_source(self) -> None:
+        src_orig = (e2e_common.EXAMPLES_DIR / "07_microfluidic_blood_filter.sepas").read_text(
+            encoding="utf-8"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p_uni = e2e_common.write_temp_realm(tmp, "filter_u.sepas", src_orig)
+            f_asc = e2e_common.run_cli(["sepas", "fmt", "--ascii", str(p_uni)])
+            self.assertEqual(f_asc.returncode, 0, f_asc.stderr)
+            self.assertIn("## Blood_Channel", f_asc.stdout)
+
+            p_asc = e2e_common.write_temp_realm(tmp, "filter_a.sepas", f_asc.stdout)
+            f_uni2 = e2e_common.run_cli(["sepas", "fmt", "--unicode", str(p_asc)])
+            self.assertEqual(f_uni2.returncode, 0, f_uni2.stderr)
+            self.assertIn("◫ Blood_Channel", f_uni2.stdout)
+
+            p_uni2 = e2e_common.write_temp_realm(tmp, "filter_u2.sepas", f_uni2.stdout)
+            sepc = Path(tmp) / "filter.sepc"
+            cmp_res = e2e_common.run_cli(["sepasc", str(p_uni2), "-o", str(sepc)])
+            self.assertEqual(cmp_res.returncode, 0, cmp_res.stderr)
+            p_uni2.unlink()
+
+            vm_res = e2e_common.run_cli(["sepas-vm", str(sepc), "--json"])
+            self.assertEqual(vm_res.returncode, 0, vm_res.stderr)
+            d_vm = json.loads(vm_res.stdout)
+            self.assertFalse(d_vm["is_strained"])
+
+            ref_res = e2e_common.run_cli(
+                ["sepas", "settle", str(e2e_common.EXAMPLES_DIR / "07_microfluidic_blood_filter.sepas"), "--json"]
+            )
+            self.assertEqual(ref_res.returncode, 0, ref_res.stderr)
+            d_ref = json.loads(ref_res.stdout)
+            self.assertAlmostEqual(
+                d_vm["values_display"]["Plasma_Flux"],
+                d_ref["values_display"]["Plasma_Flux"],
+                places=4,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

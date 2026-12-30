@@ -1,0 +1,6 @@
+REALM L15_Uncert
+  ◎ Mass in kg measured 10 ± 0.5
+  ◎ Grav in meters per s^2 fixed 9.81
+  ◎ Weight in newtons derived
+  PACT
+    Weight ≡ Mass * Grav

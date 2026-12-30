@@ -1,0 +1,10 @@
+-- SEPAS Standard Library: Aerospace & Orbital Life Support (SEPAX Profile)
+REALM Std_Astro
+  DOMAIN   astro-life-support
+  PROFILE  SEPAX
+  AUTHOR   SEPAS Standard Library v1.0
+
+  ◎ Solar_Constant_1AU   in watts per m2             fixed 1361.0
+  ◎ Stefan_Boltzmann     in watts per m2 per K^4     fixed 5.670374419e-8
+  ◎ Cabin_O2_Safe_Floor  in percent                  fixed 19.5
+  ◎ Cabin_O2_Fire_Cap    in percent                  fixed 23.5

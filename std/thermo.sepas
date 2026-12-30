@@ -1,0 +1,8 @@
+-- SEPAS Standard Library: Thermodynamics & Heat Transfer
+REALM Std_Thermo
+  DOMAIN   thermodynamics
+  AUTHOR   SEPAS Standard Library v1.0
+
+  ◎ Sigma_SB             in watts per m2 per K^4     fixed 5.670374419e-8
+  ◎ Deep_Space_Temp      in kelvin                   fixed 2.725
+  ◎ Absolute_Zero_Offset in kelvin                   fixed 273.15

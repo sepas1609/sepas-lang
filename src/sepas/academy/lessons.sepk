@@ -1,0 +1,44 @@
+"""SEPAS Academy — Lessons Index & Quick Reference Tables (`academy/lessons.sepk`)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+LESSONS_INDEX: List[Dict[str, str]] = [
+    {"id": f"lesson-{i:02d}", "title": t, "file": f"examples/lessons/lesson_{i:02d}.sepas"}
+    for i, t in enumerate(
+        [
+            "Declaring Seps",
+            "Positive Sway",
+            "Negative Sway",
+            "Identity Pact",
+            "Bidirectional Pact",
+            "Smooth Pass Regime",
+            "Hard Wall Invariant",
+            "Stasis Goal",
+            "Observe Telemetry",
+            "Feedback Regulation",
+            "Safety Envelope",
+            "Spatial Field",
+            "Temporal Rhythm",
+            "Transport Echo",
+            "Uncertainty Interval",
+            "Multi-Realm Bridge",
+            "Spectrum Sweep",
+            "Pulse-Step Range",
+            "Live Assimilation",
+            "Unit Safety Check",
+        ],
+        start=1,
+    )
+]
+
+QUICK_REFERENCE_TABLES: Dict[str, Any] = {
+    "glyph_count": 19,
+    "cli_commands": [
+        "check", "settle", "strain", "prove", "explain", "fmt",
+        "export", "verify-receipt", "test", "repl", "studio", "init",
+        "explore", "sensitivity", "fuzz", "coverage", "bundle-desktop",
+    ],
+    "dual_mode_debug": ["./bin/sepas-debug realm.sepas", "./bin/sepas-debug realm.sepc", "./bin/sepas-debug --diff old.sepc new.sepc"],
+}

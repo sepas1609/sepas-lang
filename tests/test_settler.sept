@@ -1,0 +1,191 @@
+"""Phase 4 Settler Tests: Analytical Ground Truths, Uncertainty, AI Sways, Dynamics & Probes."""
+
+from __future__ import annotations
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+
+
+class TestSettler(unittest.TestCase):
+    def test_analytical_stefan_boltzmann_equilibrium(self) -> None:
+        # P_in = eps * sigma * A * T^4  =>  T = (P_in / (eps * sigma * A))^(1/4)
+        # P_in = 1000 W, eps = 0.85, sigma = 5.670374419e-8, A = 2.0 m^2
+        src = """\
+REALM Stefan_Boltzmann_Plate
+  ◎ Solar_Load     in watts                  fixed 1000.0
+  ◎ Emissivity     in unitless               fixed 0.85
+  ◎ Sigma_SB       in watts per m2 per K^4   fixed 5.670374419e-8
+  ◎ Area           in m2                     fixed 2.0
+  ◎ Rad_Heat       in watts                  derived
+  ◎ Plate_Temp     in kelvin                 tunable 100 to 600
+
+  PACT
+    Rad_Heat   ≡   Emissivity * Sigma_SB * Area * (Plate_Temp ^ 4)
+    Rad_Heat   ⇄   Solar_Load
+
+  WALL
+    ⊘ Plate_Temp above 500 kelvin because melt_limit
+
+  STASIS
+    ✦ Plate_Temp held near 320 kelvin secondary
+"""
+        pgir, analysis = compile_to_pgir(src)
+        self.assertTrue(analysis.ok, analysis.diagnostics.format_all(src))
+        res = Settler(pgir).settle()
+        self.assertTrue(res.converged)
+        self.assertFalse(res.is_strained)
+        expected_T = (1000.0 / (0.85 * 5.670374419e-8 * 2.0)) ** 0.25
+        self.assertAlmostEqual(res.values_display["Plate_Temp"], expected_T, places=3)
+
+    def test_analytical_michaelis_menten(self) -> None:
+        # v = Vmax * S / (Km + S), Vmax = 12.0, Km = 4.0, S = 4.0 => v = 6.0 exactly
+        src = """\
+REALM Enzyme_Kinetics
+  ◎ Substrate  in millimolar  fixed 4.0
+  ◎ Rate       in unitless    derived
+
+  PACT
+    Rate ≡ 12.0 * Substrate / (0.004 * 1000.0 + Substrate)
+"""
+        # Use dimensionless consistency directly in millimolar SI scale (1 mM = 1 mol/m^3)
+        src2 = """\
+REALM Enzyme_Kinetics
+  ◎ Substrate  in unitless  fixed 4.0
+  ◎ Vmax       in unitless  fixed 12.0
+  ◎ Km         in unitless  fixed 4.0
+  ◎ Rate       in unitless  derived
+
+  PACT
+    Rate ≡ Vmax * Substrate / (Km + Substrate)
+"""
+        pgir, analysis = compile_to_pgir(src2)
+        self.assertTrue(analysis.ok)
+        res = Settler(pgir).settle()
+        self.assertTrue(res.converged)
+        self.assertAlmostEqual(res.values_display["Rate"], 6.0, places=5)
+
+    def test_analytical_constrained_lagrangian_optimum(self) -> None:
+        # Minimize (X - 10)^2 + (Y - 10)^2 subject to X + Y <= 12 (WALL forbids X + Y above 12)
+        # Exact KKT optimum: X* = 6.0, Y* = 6.0
+        src = """\
+REALM Lagrangian_Opt
+  ◎ X      in watts tunable 0 to 20
+  ◎ Y      in watts tunable 0 to 20
+  ◎ Total  in watts derived
+
+  PACT
+    Total ≡ X + Y
+
+  WALL
+    ⊘ Total above 12 watts because bus_limit
+
+  STASIS
+    ✦ X held near 10 watts primary
+    ✦ Y held near 10 watts primary
+"""
+        pgir, analysis = compile_to_pgir(src)
+        self.assertTrue(analysis.ok)
+        res = Settler(pgir).settle()
+        self.assertTrue(res.converged)
+        self.assertFalse(res.is_strained)
+        self.assertAlmostEqual(res.values_display["X"], 6.0, places=4)
+        self.assertAlmostEqual(res.values_display["Y"], 6.0, places=4)
+        self.assertAlmostEqual(res.values_display["Total"], 12.0, places=4)
+
+    def test_uncertainty_wall_proximity_hazard(self) -> None:
+        # Nominal Temp is 39.5 C (safe vs 40 C WALL), but ± 1.0 C crosses 40 C!
+        src = """\
+REALM Uncertainty_Hazard_Test
+  ◎ Sensor_Temp in celsius measured 39.5 ± 1.0
+  ◎ Reactor_Temp in celsius derived
+
+  PACT
+    Reactor_Temp ≡ Sensor_Temp
+
+  WALL
+    ⊘ Reactor_Temp above 40.0 celsius because protein_denature
+"""
+        pgir, analysis = compile_to_pgir(src)
+        self.assertTrue(analysis.ok)
+        res = Settler(pgir).settle()
+        self.assertFalse(res.is_strained)
+        self.assertEqual(len(res.wall_statuses), 1)
+        self.assertFalse(res.wall_statuses[0].violated)
+        self.assertTrue(res.wall_statuses[0].uncertainty_hazard)
+
+    def test_adversarial_ai_sway_respects_wall_and_flags_ood(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "yield_data.csv"
+            csv_path.write_text(
+                "Light,Biomass\n100,1.0\n200,2.0\n300,3.0\n400,4.0\n",
+                encoding="utf-8",
+            )
+            src = f"""\
+REALM AI_Safety_Test
+  ◎ Light   in watts per m2      fixed 2000.0
+  ◎ Biomass in grams per liter   tunable 0.0 to 10.0
+
+  SWAY
+    Light ↗ Biomass learned from {csv_path}
+
+  WALL
+    ⊘ Biomass above 4.5 grams per liter because tank_fouling_limit
+"""
+            pgir, analysis = compile_to_pgir(src)
+            self.assertTrue(analysis.ok)
+            res = Settler(pgir).settle()
+            self.assertFalse(res.is_strained)
+            # Hard WALL must never be breached despite extreme OOD input (Light=2000)
+            self.assertLessEqual(res.values_display["Biomass"], 4.5 + 1e-4)
+            # Epistemic OOD warning MUST be triggered
+            self.assertGreaterEqual(len(res.epistemic_warnings), 1)
+            self.assertGreater(res.epistemic_warnings[0]["ood_distance"], 1.0)
+
+    def test_rhythm_simulation_pass_and_probes(self) -> None:
+        src = """\
+REALM Orbital_Power
+  ◎ Solar   in watts  sensed live 500
+  ◎ Battery in watts  tunable 0 to 600
+  ◎ Load    in watts  derived
+
+  PACT
+    Load ≡ Solar + Battery
+
+  PASS
+    Solar below 200 watts across transition width 20 watts ⫶ Eclipse_Mode
+      Battery sustains Load
+
+  WALL
+    ⊘ Load below 400 watts because avionics_floor
+
+  STASIS
+    ✦ Load    held near 450 watts primary
+    ✦ Battery minimized           secondary
+
+  RHYTHM
+    ∿ Solar period 60 minutes amplitude 400 watts baseline 400 watts
+
+  PROBE Eclipse_Blackout
+    WHAT IF Solar is 0 watts
+    EXPECT Load above 399 watts
+    EXPECT no wall violated
+"""
+        pgir, analysis = compile_to_pgir(src)
+        self.assertTrue(analysis.ok, analysis.diagnostics.format_all(src))
+        settler = Settler(pgir)
+        sim = settler.simulate(duration_s=3600.0, steps=12)
+        self.assertIsNotNone(sim.trajectory)
+        self.assertEqual(len(sim.trajectory), 13)
+
+        probes = settler.run_probes()
+        self.assertEqual(len(probes), 1)
+        self.assertTrue(probes[0]["passed"], probes)
+
+
+if __name__ == "__main__":
+    unittest.main()

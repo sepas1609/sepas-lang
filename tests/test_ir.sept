@@ -1,0 +1,67 @@
+"""Phase 3 PGIR & Symbolic Auto-Differentiation Tests."""
+
+from __future__ import annotations
+
+import unittest
+
+from sepas.ir import PhenomenonGraph, compile_to_pgir
+
+SAMPLE_REALM = """\
+REALM  Thermal_Equilibrium
+  DOMAIN  thermo
+
+  ◎ Solar_In       in watts          fixed 500
+  ◎ Heater_Power   in watts          tunable 0 to 300
+  ◎ Total_Heat     in watts          derived
+  ◎ Panel_Temp     in kelvin         tunable 200 to 400
+
+  PACT
+    Total_Heat  ≡  Solar_In + Heater_Power
+
+  WALL
+    ⊘ Panel_Temp above 350 kelvin   because thermal_limit
+    ⊘ Total_Heat above 700 watts    because bus_cap
+
+  STASIS
+    ✦ Panel_Temp   held near 300 kelvin   primary
+    ✦ Heater_Power minimized              secondary
+"""
+
+
+class TestPGIR(unittest.TestCase):
+    def test_lowering_and_symbolic_jacobian(self) -> None:
+        pgir, analysis = compile_to_pgir(SAMPLE_REALM, "thermal.sepas")
+        self.assertTrue(analysis.ok, analysis.diagnostics.format_all(SAMPLE_REALM))
+        self.assertEqual(len(pgir.seps), 4)
+        self.assertEqual(len(pgir.pacts), 1)
+        self.assertEqual(len(pgir.walls), 2)
+
+        residuals, jac, order = pgir.symbolic_pact_jacobian()
+        self.assertEqual(len(residuals), 1)
+        # Total_Heat - (Solar_In + Heater_Power) = 0 -> d/dTotal_Heat = 1, d/dHeater_Power = -1
+        idx_th = order.index("Total_Heat")
+        idx_hp = order.index("Heater_Power")
+        self.assertEqual(int(jac[0, idx_th]), 1)
+        self.assertEqual(int(jac[0, idx_hp]), -1)
+
+        w_exprs, w_jac, _ = pgir.symbolic_wall_jacobian()
+        self.assertEqual(len(w_exprs), 2)
+        self.assertEqual(w_jac.shape[0], 2)
+
+    def test_deterministic_json_roundtrip(self) -> None:
+        pgir, _ = compile_to_pgir(SAMPLE_REALM, "thermal.sepas")
+        j1 = pgir.to_json()
+        pgir2 = PhenomenonGraph.from_json(j1)
+        j2 = pgir2.to_json()
+        self.assertEqual(j1, j2)
+
+    def test_structural_analysis(self) -> None:
+        pgir, _ = compile_to_pgir(SAMPLE_REALM)
+        st = pgir.structural_analysis()
+        self.assertEqual(st["num_seps"], 4)
+        self.assertIn("Heater_Power", st["tunables"])
+        self.assertIn("Total_Heat", st["derived"])
+
+
+if __name__ == "__main__":
+    unittest.main()

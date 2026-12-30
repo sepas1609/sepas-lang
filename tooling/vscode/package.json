@@ -1,0 +1,26 @@
+{
+  "name": "sepas-vscode",
+  "displayName": "SEPAS Language Support",
+  "description": "Syntax highlighting, glyph snippets, and Language Server Protocol support for SEPAS (.sepas) scientific models.",
+  "version": "1.0.0",
+  "publisher": "sepas-lang",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages", "Linters", "Formatters"],
+  "contributes": {
+    "languages": [{
+      "id": "sepas",
+      "aliases": ["SEPAS", "sepas", "SEPAX", "SEPIS"],
+      "extensions": [".sepas"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "sepas",
+      "scopeName": "source.sepas",
+      "path": "./syntaxes/sepas.tmLanguage.json"
+    }],
+    "snippets": [{
+      "language": "sepas",
+      "path": "./snippets/sepas.json"
+    }]
+  }
+}

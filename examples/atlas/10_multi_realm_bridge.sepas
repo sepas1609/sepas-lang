@@ -1,0 +1,24 @@
+-- Example 10: Live Multi-Realm Coupling via BRIDGE (A1)
+REALM   Power_Realm
+  DOMAIN   space-power
+  PROFILE  SEPAX
+
+  ◎ Waste_Heat       in watts             tunable 200 to 3500
+  WALL
+    ⊘ Waste_Heat above 3200 watts  because radiator_ceiling
+
+REALM   Thermal_Realm
+  DOMAIN   thermal-control
+  PROFILE  SEPAX
+
+  ◎ Radiator_Heat    in watts             tunable 200 to 3500
+  ◎ Coolant_Load     in watts             derived
+
+  PACT
+    Coolant_Load  ≡  Radiator_Heat
+
+  BRIDGE
+    Power_Realm.Waste_Heat  ⇌  Thermal_Realm.Radiator_Heat
+
+  STASIS
+    ✦ Waste_Heat  held near 1800 watts  primary

@@ -1,0 +1,18 @@
+-- Example 18: Standard Library Pharmacology PK Realm (Phase E)
+REALM   Pharma_PK_Clinic
+  DOMAIN   pharmacology
+  PROFILE  SEPIS
+  DRAW FROM std/pharma AS pk
+
+  ◎ Patient_Dose      in milligrams       tunable 50 to 400 starting at 180
+  ◎ Clinic_Volume_L   in liters           fixed 30.0
+  ◎ Clinic_Conc       in milligrams per liter derived
+
+  PACT
+    Clinic_Conc  ≡  Patient_Dose / Clinic_Volume_L
+
+  WALL
+    ⊘ Clinic_Conc above 15 milligrams per liter  because clinical_safety_cap
+
+  STASIS
+    ✦ Clinic_Conc  held near 6 milligrams per liter  primary

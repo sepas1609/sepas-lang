@@ -1,0 +1,7 @@
+REALM L05_PactBidir
+  ◎ Left_W in watts tunable 10 to 50
+  ◎ Right_W in watts tunable 10 to 50
+  PACT
+    Left_W ⇄ Right_W
+  STASIS
+    ✦ Left_W held near 30 watts primary

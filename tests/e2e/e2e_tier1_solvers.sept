@@ -1,0 +1,1010 @@
+"""Tier 1 Happy-Path E2E Tests for F6-F11 (Solvers, Uncertainty, Spectrum, Scenarios, Assimilate, Sensitivity/Pareto)."""
+
+from __future__ import annotations
+
+import json
+import math
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import e2e_common
+
+
+def _extract_quantile_band(
+    test_case: unittest.TestCase, payload: Dict[str, Any], sep_name: str, q_label: str = "95"
+) -> Tuple[float, float]:
+    """Extract (low, high) quantile bounds for a Sep from a v2.0 uncertainty payload."""
+    qroot = payload.get("quantiles")
+    if isinstance(qroot, dict):
+        sep_entry = qroot.get(sep_name) or qroot.get("values", {}).get(sep_name)
+        if isinstance(sep_entry, dict):
+            band = (
+                sep_entry.get(q_label)
+                or sep_entry.get(f"q{q_label}")
+                or sep_entry.get(f"p{q_label}")
+            )
+            if isinstance(band, (list, tuple)) and len(band) == 2:
+                return float(band[0]), float(band[1])
+            if isinstance(band, dict) and "low" in band and "high" in band:
+                return float(band["low"]), float(band["high"])
+    test_case.fail(
+        f"Expected '{q_label}' quantile band for '{sep_name}' in JSON output; keys={sorted(payload.keys())}"
+    )
+    return 0.0, 0.0
+
+
+def _extract_trajectory_series(
+    test_case: unittest.TestCase, payload: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """Extract time-indexed trajectory samples from settle/VM JSON output."""
+    for key in ("trajectory", "trajectory_ribbon", "samples", "time_series"):
+        val = payload.get(key)
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            return val
+    test_case.fail(
+        f"Expected non-empty trajectory sample list in JSON output; keys={sorted(payload.keys())}"
+    )
+    return []
+
+
+def _extract_spectrum_points(
+    test_case: unittest.TestCase, payload: Any
+) -> List[Dict[str, Any]]:
+    """Extract spectrum sweep points from `sepas explore --json` or `sepas-vm --spectrum --json`."""
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("points", "spectrum", "results", "grid", "sweep"):
+            val = payload.get(key)
+            if isinstance(val, list) and val and isinstance(val[0], dict):
+                return val
+    test_case.fail(f"Expected non-empty spectrum point list in JSON output: {payload!r}")
+    return []
+
+
+def _extract_sensitivity_ranking(
+    test_case: unittest.TestCase, payload: Any
+) -> List[Tuple[str, float]]:
+    """Extract ordered (sep_name, score) pairs from `sepas sensitivity --json`."""
+    items: Any = None
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        for key in ("ranking", "rankings", "sensitivities", "influences", "items"):
+            if isinstance(payload.get(key), list) and payload[key]:
+                items = payload[key]
+                break
+        if items is None and isinstance(payload.get("scores"), dict) and payload["scores"]:
+            pairs = [(str(k), float(v)) for k, v in payload["scores"].items()]
+            pairs.sort(key=lambda kv: abs(kv[1]), reverse=True)
+            return pairs
+    if isinstance(items, list) and items:
+        out: List[Tuple[str, float]] = []
+        for entry in items:
+            if isinstance(entry, dict):
+                name = entry.get("sep") or entry.get("name") or entry.get("parameter")
+                score = entry.get("score")
+                if score is None:
+                    score = entry.get("influence")
+                if score is None:
+                    score = entry.get("sensitivity")
+                if score is None:
+                    score = entry.get("normalized")
+                if name is not None and score is not None:
+                    out.append((str(name), float(score)))
+        if out:
+            return out
+    test_case.fail(f"Expected ordered sensitivity ranking in JSON output: {payload!r}")
+    return []
+
+
+def _extract_pareto_frontier(
+    test_case: unittest.TestCase, payload: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """Extract Pareto frontier points from settle/VM JSON output."""
+    for key in ("pareto_frontier", "pareto", "frontier"):
+        val = payload.get(key)
+        if isinstance(val, list) and val:
+            return val
+        if isinstance(val, dict):
+            pts = val.get("points") or val.get("frontier")
+            if isinstance(pts, list) and pts:
+                return pts
+    test_case.fail(
+        f"Expected Pareto frontier points in JSON output; keys={sorted(payload.keys())}"
+    )
+    return []
+
+
+class TestF6StochasticUncertainty(unittest.TestCase):
+    """F6: Stochastic uncertainty envelopes, correlations, and confidence veils."""
+
+    def test_f6_t1_1_linear_uncertainty_quantiles_match_analytic(self) -> None:
+        src = (
+            "REALM Linear_Uncertainty\n"
+            "  DOMAIN statistics\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ X1 in watts measured 10.0 ± 1.0\n"
+            "  ◎ X2 in watts measured 20.0 ± 2.0\n"
+            "  ◎ Y  in watts derived\n"
+            "  PACT\n"
+            "    Y ≡ 2.0 * X1 + 3.0 * X2\n"
+        )
+        # Analytic normal: mean(Y)=80.0, sd(Y)=sqrt((2*1)^2 + (3*2)^2)=sqrt(40)=6.324555
+        expected_half95 = 1.959964 * math.sqrt(40.0)
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "lin_unc.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--seed", "42", "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            self.assertIn("mc_error", data)
+            mc_err = float(data["mc_error"])
+            self.assertGreaterEqual(mc_err, 0.0)
+            self.assertLess(mc_err, 1.0)
+            lo50, hi50 = _extract_quantile_band(self, data, "Y", "50")
+            lo95, hi95 = _extract_quantile_band(self, data, "Y", "95")
+            self.assertLess(lo50, hi50)
+            self.assertLess(lo95, hi95)
+            self.assertAlmostEqual((lo50 + hi50) / 2.0, 80.0, delta=2.0)
+            half_width = (hi95 - lo95) / 2.0
+            self.assertAlmostEqual(half_width, expected_half95, delta=2.0 + mc_err * 5.0)
+
+    def test_f6_t1_2_correlated_uncertainty_positive_vs_negative(self) -> None:
+        template = (
+            "REALM Correlated_Uncertainty\n"
+            "  DOMAIN statistics\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ X1 in watts measured 50.0 ± 5.0\n"
+            "  ◎ X2 in watts measured 50.0 ± 5.0 correlated with X1 {rho}\n"
+            "  ◎ Y  in watts derived\n"
+            "  PACT\n"
+            "    Y ≡ X1 + X2\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p_pos = e2e_common.write_temp_realm(tmp, "corr_pos.sepas", template.format(rho="0.8"))
+            p_neg = e2e_common.write_temp_realm(tmp, "corr_neg.sepas", template.format(rho="-0.8"))
+            r_pos = e2e_common.run_cli(["sepas", "settle", str(p_pos), "--seed", "19", "--json"])
+            r_neg = e2e_common.run_cli(["sepas", "settle", str(p_neg), "--seed", "19", "--json"])
+            self.assertEqual(r_pos.returncode, 0, r_pos.stdout + r_pos.stderr)
+            self.assertEqual(r_neg.returncode, 0, r_neg.stdout + r_neg.stderr)
+            lo_p, hi_p = _extract_quantile_band(self, json.loads(r_pos.stdout), "Y", "95")
+            lo_n, hi_n = _extract_quantile_band(self, json.loads(r_neg.stdout), "Y", "95")
+            self.assertGreater(hi_p - lo_p, hi_n - lo_n)
+
+    def test_f6_t1_3_stasis_confidence_and_wall_probability(self) -> None:
+        src = (
+            "REALM Confidence_Veil\n"
+            "  DOMAIN process-economics\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ Sorbent_Capacity in moles per kg measured 3.1 ± 0.4\n"
+            "  ◎ Regen_Energy     in kilojoules per mole measured 58.0 ± 6.0 correlated with Sorbent_Capacity 0.6\n"
+            "  ◎ Energy_Factor    in dollars per kilojoule fixed 0.04\n"
+            "  ◎ Capture_Cost     in dollars per kg derived\n"
+            "  PACT\n"
+            "    Capture_Cost ≡ Regen_Energy * Sorbent_Capacity * Energy_Factor\n"
+            "  WALL\n"
+            "    ⊘ Capture_Cost above 12.0 dollars per kg because cost_ceiling\n"
+            "  STASIS\n"
+            "    ✦ Capture_Cost held below 9.0 dollars per kg with 95 percent confidence\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "conf_veil.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--seed", "7", "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            probs = data.get("wall_probabilities")
+            self.assertIsInstance(probs, dict)
+            self.assertTrue(len(probs) >= 1)
+            for val in probs.values():
+                self.assertGreaterEqual(float(val), 0.0)
+                self.assertLessEqual(float(val), 1.0)
+
+    def test_f6_t1_4_non_gaussian_distributions_uniform_triangular_lognormal(self) -> None:
+        src = (
+            "REALM Non_Gaussian_Veils\n"
+            "  DOMAIN statistics\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ U_Var in watts measured 10.0 ± 2.0 uniform\n"
+            "  ◎ T_Var in watts measured 15.0 ± 3.0 triangular\n"
+            "  ◎ L_Var in watts measured 20.0 ± 4.0 log-normal\n"
+            "  ◎ Total in watts derived\n"
+            "  PACT\n"
+            "    Total ≡ U_Var + T_Var + L_Var\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "non_gauss.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--seed", "11", "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            self.assertIn("mc_error", data)
+            lo_l, hi_l = _extract_quantile_band(self, data, "L_Var", "95")
+            self.assertGreater(lo_l, 0.0)
+            self.assertGreater(hi_l, lo_l)
+
+    def test_f6_t1_5_uncertainty_determinism_unicode_ascii_and_sepc(self) -> None:
+        template = (
+            "REALM Unc_Determinism\n"
+            "  DOMAIN statistics\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ A in watts measured 20.0 {pm} 2.0\n"
+            "  ◎ B in watts measured 30.0 {pm} 3.0\n"
+            "  ◎ C in watts derived\n"
+            "  PACT\n"
+            "    C {eq} A + B\n"
+            "  WALL\n"
+            "    {wl} C above 60 watts because upper_cap\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            pu = e2e_common.write_temp_realm(tmp, "u.sepas", template.format(pm="±", eq="≡", wl="⊘"))
+            pa = e2e_common.write_temp_realm(tmp, "a.sepas", template.format(pm="+/-", eq="===", wl="!!"))
+            su = Path(tmp) / "u.sepc"
+            c_res = e2e_common.run_cli(["sepasc", str(pu), "-o", str(su)])
+            self.assertEqual(c_res.returncode, 0, c_res.stderr)
+
+            r_u = e2e_common.run_cli(["sepas", "settle", str(pu), "--seed", "123", "--json"])
+            r_a = e2e_common.run_cli(["sepas", "settle", str(pa), "--seed", "123", "--json"])
+            r_vm1 = e2e_common.run_cli(["sepas-vm", str(su), "--seed", "123", "--json"])
+            r_vm2 = e2e_common.run_cli(["sepas-vm", str(su), "--seed", "123", "--json"])
+            for r in (r_u, r_a, r_vm1, r_vm2):
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+            d_u = json.loads(r_u.stdout)
+            d_a = json.loads(r_a.stdout)
+            d_vm1 = json.loads(r_vm1.stdout)
+            d_vm2 = json.loads(r_vm2.stdout)
+            _extract_quantile_band(self, d_u, "C", "95")
+            self.assertEqual(d_u["quantiles"], d_a["quantiles"])
+            self.assertEqual(d_vm1["quantiles"], d_vm2["quantiles"])
+            self.assertEqual(d_vm1["wall_probabilities"], d_vm2["wall_probabilities"])
+            self.assertEqual(d_vm1["mc_error"], d_vm2["mc_error"])
+
+    def test_f6_t1_6_v1_uncertainty_propagation_and_hazard_baseline(self) -> None:
+        src = (
+            "REALM Hazard_Propagation_V1\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ Sensor_T in celsius measured 39.5 ± 1.0\n"
+            "  ◎ Core_T   in celsius derived\n"
+            "  PACT\n"
+            "    Core_T ≡ Sensor_T\n"
+            "  WALL\n"
+            "    ⊘ Core_T above 40.0 celsius because thermal_margin\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "hazard_v1.sepas", src)
+            sepc = Path(tmp) / "hazard_v1.sepc"
+            c_res = e2e_common.run_cli(["sepasc", str(p), "-o", str(sepc)])
+            self.assertEqual(c_res.returncode, 0, c_res.stderr)
+
+            r_stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            r_vm = e2e_common.run_cli(["sepas-vm", str(sepc), "--json"])
+            self.assertEqual(r_stl.returncode, 0, r_stl.stderr)
+            self.assertEqual(r_vm.returncode, 0, r_vm.stderr)
+            for data in (json.loads(r_stl.stdout), json.loads(r_vm.stdout)):
+                self.assertFalse(data["is_strained"])
+                self.assertGreater(data["uncertainties_display"]["Core_T"], 0.9)
+                self.assertTrue(data["wall_statuses"][0]["uncertainty_hazard"])
+
+
+class TestF7TemporalRhythmAndTrajectory(unittest.TestCase):
+    """F7: Temporal rhythm, echo lag, SETTLE horizon, and stiff trajectory solver."""
+
+    def test_f7_t1_1_rhythm_sinusoid_and_settle_horizon_analytic(self) -> None:
+        src = (
+            "REALM Orbital_Rhythm\n"
+            "  DOMAIN astro-thermal-power\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Solar_Flux in watts per m2 sensed live 500.0 ± 5.0\n"
+            "  ◎ Area       in m2 fixed 1.0\n"
+            "  ◎ Absorbed   in watts derived\n"
+            "  PACT\n"
+            "    Absorbed ≡ Solar_Flux * Area\n"
+            "  RHYTHM\n"
+            "    ∿ Solar_Flux period 60 minutes amplitude 200 watts per m2 baseline 500 watts per m2 phase 0 radians\n"
+            "  SETTLE over horizon 2 hours every 10 minutes settle tolerance balanced\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "rhythm.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            traj = _extract_trajectory_series(self, data)
+            self.assertEqual(len(traj), 13)
+            vals = [float(pt.get("values_display", pt).get("Solar_Flux")) for pt in traj]
+            self.assertAlmostEqual(min(vals), 300.0, places=1)
+            self.assertAlmostEqual(max(vals), 700.0, places=1)
+
+    def test_f7_t1_2_echo_lag_shifts_peak_accurately(self) -> None:
+        src = (
+            "REALM Echo_Lag_Realm\n"
+            "  DOMAIN astro-thermal-power\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Driver_Signal in watts sensed live 100.0\n"
+            "  ◎ Delayed_Out   in watts derived\n"
+            "  SWAY\n"
+            "    Driver_Signal ↗ Delayed_Out lagged 20 minutes ⤺\n"
+            "  RHYTHM\n"
+            "    ∿ Driver_Signal period 120 minutes amplitude 50 watts baseline 100 watts phase 0 radians\n"
+            "  SETTLE over horizon 2 hours every 10 minutes settle tolerance balanced\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "echo_lag.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            traj = _extract_trajectory_series(self, json.loads(res.stdout))
+            drv = [float(pt.get("values_display", pt).get("Driver_Signal")) for pt in traj]
+            out = [float(pt.get("values_display", pt).get("Delayed_Out")) for pt in traj]
+            idx_drv_peak = max(range(len(drv)), key=lambda i: drv[i])
+            idx_out_peak = max(range(len(out)), key=lambda i: out[i])
+            self.assertEqual(idx_out_peak - idx_drv_peak, 2)
+
+    def test_f7_t1_3_sepc_only_trajectory_replay_without_source(self) -> None:
+        src = (
+            "REALM Sepc_Trajectory_Replay\n"
+            "  DOMAIN thermodynamics\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Heat_In in watts sensed live 300.0\n"
+            "  ◎ Temp_K  in kelvin derived\n"
+            "  ◎ Base_K  in kelvin fixed 290.0\n"
+            "  ◎ Gain_K  in kelvin per watt fixed 0.05\n"
+            "  PACT\n"
+            "    Temp_K ≡ Base_K + Heat_In * Gain_K\n"
+            "  RHYTHM\n"
+            "    ∿ Heat_In period 60 minutes amplitude 100 watts baseline 300 watts phase 0 radians\n"
+            "  SETTLE over horizon 1 hour every 15 minutes settle tolerance strict\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "traj_sepc.sepas", src)
+            sepc = Path(tmp) / "traj_sepc.sepc"
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stdout + stl.stderr)
+            d_stl = json.loads(stl.stdout)
+            t_stl = _extract_trajectory_series(self, d_stl)
+
+            cmp_res = e2e_common.run_cli(["sepasc", str(p), "-o", str(sepc)])
+            self.assertEqual(cmp_res.returncode, 0, cmp_res.stderr)
+            p.unlink()
+
+            vm = e2e_common.run_cli(["sepas-vm", str(sepc), "--json"])
+            self.assertEqual(vm.returncode, 0, vm.stdout + vm.stderr)
+            t_vm = _extract_trajectory_series(self, json.loads(vm.stdout))
+            self.assertEqual(t_stl, t_vm)
+
+    def test_f7_t1_4_rhythm_drift_monotonic_decay(self) -> None:
+        src = (
+            "REALM Catalyst_Drift\n"
+            "  DOMAIN chemical-engineering\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Catalyst_Act in unitless sensed live 1.0\n"
+            "  RHYTHM\n"
+            "    ∿ Catalyst_Act drift -0.01 per hour\n"
+            "  SETTLE over horizon 10 hours every 1 hour settle tolerance balanced\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "drift.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            traj = _extract_trajectory_series(self, json.loads(res.stdout))
+            self.assertEqual(len(traj), 11)
+            vals = [float(pt.get("values_display", pt).get("Catalyst_Act")) for pt in traj]
+            for a, b in zip(vals, vals[1:]):
+                self.assertGreater(a, b)
+            self.assertAlmostEqual(vals[0] - vals[-1], 0.1, places=3)
+
+    def test_f7_t1_5_stiff_decay_trajectory_dense_output(self) -> None:
+        src = (
+            "REALM Stiff_Decay\n"
+            "  DOMAIN chemical-engineering\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Fast_Species in moles sensed live 1.0\n"
+            "  ◎ Slow_Drive   in moles per second fixed 0.01\n"
+            "  RHYTHM\n"
+            "    ∿ Fast_Species drift -0.02 per second\n"
+            "  SETTLE over horizon 20 seconds every 2 seconds settle tolerance 1e-6\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "stiff.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--vitals", "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            traj = _extract_trajectory_series(self, data)
+            self.assertEqual(len(traj), 11)
+            self.assertIn("vitals", data)
+            vals = [float(pt.get("values_display", pt).get("Fast_Species")) for pt in traj]
+            self.assertAlmostEqual(vals[0], 1.0, places=2)
+            self.assertGreater(vals[0], vals[5])
+            self.assertGreater(vals[5], vals[-1])
+            self.assertLess(vals[-1], vals[0])
+            self.assertGreater(vals[-1], 0.0)
+            self.assertGreaterEqual(vals[-1], 0.50)
+            self.assertLessEqual(vals[-1], 0.75)
+
+    def test_f7_t1_6_v1_cli_duration_steps_rhythm_baseline(self) -> None:
+        target = e2e_common.EXAMPLES_DIR / "04_orbital_swarm_thermal.sepas"
+        res_human = e2e_common.run_cli(
+            ["sepas", "settle", str(target), "--duration", "5400", "--steps", "6"]
+        )
+        self.assertEqual(res_human.returncode, 0, res_human.stdout + res_human.stderr)
+        self.assertIn("Trajectory simulated across 7 continuous snapshots.", res_human.stdout)
+
+        res_json = e2e_common.run_cli(
+            ["sepas", "settle", str(target), "--duration", "5400", "--steps", "6", "--json"]
+        )
+        self.assertEqual(res_json.returncode, 0, res_json.stderr)
+        data = json.loads(res_json.stdout)
+        self.assertFalse(data["is_strained"])
+        self.assertTrue(data["converged"])
+
+
+class TestF8SpectrumAndParallelSettle(unittest.TestCase):
+    """F8: EXPLORE / ◇ / ⇢ multi-point spectrum sweeps and deterministic parallel settle."""
+
+    def test_f8_t1_1_explore_1d_sweep_linear_analytic(self) -> None:
+        src = (
+            "REALM Explore_1D\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ X in watts tunable 1 to 10\n"
+            "  ◎ Y in watts derived\n"
+            "  ◎ Cap in watts fixed 25.0\n"
+            "  PACT\n"
+            "    Y ≡ 2.0 * X\n"
+            "  WALL\n"
+            "    ⊘ Y above 25 watts because cap_limit\n"
+            "  OBSERVE\n"
+            "    ◉ Wall_Margin_Gauge in watts ≡ Cap - Y\n"
+            "  EXPLORE\n"
+            "    ◇ X ⇢ 1 to 10 watts in 10 steps\n"
+            "    ◉ report Y and Wall_Margin_Gauge\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "explore_1d.sepas", src)
+            res = e2e_common.run_cli(["sepas", "explore", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            pts = _extract_spectrum_points(self, json.loads(res.stdout))
+            self.assertEqual(len(pts), 10)
+            xs = [float(pt.get("X", pt.get("values_display", {}).get("X"))) for pt in pts]
+            ys = [float(pt.get("Y", pt.get("values_display", {}).get("Y"))) for pt in pts]
+            self.assertEqual(xs, sorted(xs))
+            for x, y in zip(xs, ys):
+                self.assertAlmostEqual(y, 2.0 * x, places=3)
+
+    def test_f8_t1_2_explore_2d_cross_product_unicode_and_ascii(self) -> None:
+        template = (
+            "REALM Explore_2D\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ Radius in meters tunable 2 to 10\n"
+            "  ◎ Power  in watts  tunable 10 to 50\n"
+            "  ◎ Score  in unitless derived\n"
+            "  PACT\n"
+            "    Score {eq} Radius * 1.0\n"
+            "  EXPLORE\n"
+            "    {sp} Radius {ps} 2 to 8 meters in 4 steps\n"
+            "    {sp} Power  {ps} 10 to 50 watts in 5 steps\n"
+            "    {ob} report Score and Power\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            pu = e2e_common.write_temp_realm(
+                tmp, "ex2_u.sepas", template.format(eq="≡", sp="◇", ps="⇢", ob="◉")
+            )
+            pa = e2e_common.write_temp_realm(
+                tmp, "ex2_a.sepas", template.format(eq="===", sp="*?*", ps="-->", ob="(?)")
+            )
+            ru = e2e_common.run_cli(["sepas", "explore", str(pu), "--json"])
+            ra = e2e_common.run_cli(["sepas", "explore", str(pa), "--json"])
+            self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
+            self.assertEqual(ra.returncode, 0, ra.stdout + ra.stderr)
+            du = json.loads(ru.stdout)
+            da = json.loads(ra.stdout)
+            pts_u = _extract_spectrum_points(self, du)
+            pts_a = _extract_spectrum_points(self, da)
+            self.assertEqual(len(pts_u), 20)
+            self.assertEqual(pts_u, pts_a)
+
+    def test_f8_t1_3_explore_sparse_grid_sepc_vm_spectrum_no_source(self) -> None:
+        src = (
+            "REALM Explore_Sparse_Sepc\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ Load in watts tunable 10 to 90\n"
+            "  ◎ Gain in unitless tunable 1 to 5\n"
+            "  ◎ Out  in watts derived\n"
+            "  PACT\n"
+            "    Out ≡ Load * Gain\n"
+            "  EXPLORE\n"
+            "    ◇ Load ⇢ 10 to 90 watts in 4 steps\n"
+            "    ◇ Gain ⇢ 1 to 5 in 4 steps\n"
+            "    on grid of 8\n"
+            "    ◉ report Out\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "ex_sparse.sepas", src)
+            sepc = Path(tmp) / "ex_sparse.sepc"
+            c_res = e2e_common.run_cli(["sepasc", str(p), "-o", str(sepc)])
+            self.assertEqual(c_res.returncode, 0, c_res.stdout + c_res.stderr)
+            p.unlink()
+            vm = e2e_common.run_cli(["sepas-vm", str(sepc), "--spectrum", "--json"])
+            self.assertEqual(vm.returncode, 0, vm.stdout + vm.stderr)
+            pts = _extract_spectrum_points(self, json.loads(vm.stdout))
+            self.assertEqual(len(pts), 8)
+
+    def test_f8_t1_4_explore_parallel_determinism_hashseed_invariant(self) -> None:
+        src = (
+            "REALM Explore_Determinism\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ X in watts tunable 1 to 12\n"
+            "  ◎ Y in watts derived\n"
+            "  PACT\n"
+            "    Y ≡ X * 3.0\n"
+            "  EXPLORE\n"
+            "    ◇ X ⇢ 1 to 12 watts in 12 steps\n"
+            "    ◉ report Y\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "ex_det.sepas", src)
+            r0 = e2e_common.run_cli(
+                ["sepas", "explore", str(p), "--json"], env_overrides={"PYTHONHASHSEED": "0"}
+            )
+            r1 = e2e_common.run_cli(
+                ["sepas", "explore", str(p), "--json"], env_overrides={"PYTHONHASHSEED": "1"}
+            )
+            self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            pts0 = _extract_spectrum_points(self, json.loads(r0.stdout))
+            pts1 = _extract_spectrum_points(self, json.loads(r1.stdout))
+            self.assertEqual(len(pts0), 12)
+            self.assertEqual(pts0, pts1)
+
+    def test_f8_t1_5_explore_fmt_ascii_unicode_roundtrip(self) -> None:
+        src = (
+            "REALM Explore_Fmt\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ X in watts tunable 1 to 5\n"
+            "  ◎ Y in watts derived\n"
+            "  PACT\n"
+            "    Y ≡ X + 10 watts\n"
+            "  EXPLORE\n"
+            "    ◇ X ⇢ 1 to 5 watts in 5 steps\n"
+            "    ◉ report Y\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            pu = e2e_common.write_temp_realm(tmp, "ex_u.sepas", src)
+            fa = e2e_common.run_cli(["sepas", "fmt", "--ascii", str(pu)])
+            self.assertEqual(fa.returncode, 0, fa.stdout + fa.stderr)
+            self.assertIn("*?*", fa.stdout)
+            self.assertIn("-->", fa.stdout)
+            pa = e2e_common.write_temp_realm(tmp, "ex_a.sepas", fa.stdout)
+            fu = e2e_common.run_cli(["sepas", "fmt", "--unicode", str(pa)])
+            self.assertEqual(fu.returncode, 0, fu.stdout + fu.stderr)
+            self.assertIn("◇", fu.stdout)
+            self.assertIn("⇢", fu.stdout)
+            pu2 = e2e_common.write_temp_realm(tmp, "ex_u2.sepas", fu.stdout)
+            r1 = e2e_common.run_cli(["sepas", "explore", str(pu2), "--json"])
+            r2 = e2e_common.run_cli(["sepas", "explore", str(pa), "--json"])
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertEqual(
+                _extract_spectrum_points(self, json.loads(r1.stdout)),
+                _extract_spectrum_points(self, json.loads(r2.stdout)),
+            )
+
+
+class TestF9ScenarioConstellation(unittest.TestCase):
+    """F9: SCENARIOS overlays, receipts, unit conversion, and PROBE references."""
+
+    _SCENARIO_REALM = (
+        "REALM Habitat_Scenarios\n"
+        "  DOMAIN astro-life-support\n"
+        "  PROFILE SEPAX\n"
+        "  ◎ Solar_Flux  in watts per m2 fixed 700.0\n"
+        "  ◎ Crew_Size   in unitless     fixed 4.0\n"
+        "  ◎ Area        in m2           fixed 2.0\n"
+        "  ◎ Aux_Heater  in watts        tunable 0 to 1500\n"
+        "  ◎ Total_Heat  in watts        derived\n"
+        "  ◎ Need_Per_Crew in watts      fixed 150.0\n"
+        "  ◎ Required_Heat in watts      derived\n"
+        "  PACT\n"
+        "    Total_Heat    ≡ Solar_Flux * Area + Aux_Heater\n"
+        "    Required_Heat ≡ Crew_Size * Need_Per_Crew\n"
+        "  WALL\n"
+        "    ⊘ Total_Heat below 500 watts because freeze_limit\n"
+        "  STASIS\n"
+        "    ✦ Aux_Heater minimized primary\n"
+        "  SCENARIOS\n"
+        "    Nominal       Solar_Flux 700 watts per m2   Crew_Size 4\n"
+        "    Dust_Storm    Solar_Flux 180 watts per m2   Crew_Size 4\n"
+        "    Eclipse_Mode  Solar_Flux 0 watts per m2     Crew_Size 3\n"
+        "  PROBE Dust_Check\n"
+        "    WHAT IF scenario is Dust_Storm\n"
+        "    EXPECT Total_Heat at least 500 watts\n"
+        "    EXPECT no wall violated\n"
+    )
+
+    def test_f9_t1_1_scenarios_distinct_equilibria(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "scenarios.sepas", self._SCENARIO_REALM)
+            r_nom = e2e_common.run_cli(["sepas", "settle", str(p), "--scenario", "Nominal", "--json"])
+            r_dst = e2e_common.run_cli(["sepas", "settle", str(p), "--scenario", "Dust_Storm", "--json"])
+            self.assertEqual(r_nom.returncode, 0, r_nom.stdout + r_nom.stderr)
+            self.assertEqual(r_dst.returncode, 0, r_dst.stdout + r_dst.stderr)
+            d_nom = json.loads(r_nom.stdout)
+            d_dst = json.loads(r_dst.stdout)
+            self.assertAlmostEqual(d_nom["values_display"]["Solar_Flux"], 700.0, places=3)
+            self.assertAlmostEqual(d_dst["values_display"]["Solar_Flux"], 180.0, places=3)
+            self.assertGreater(
+                d_dst["values_display"]["Aux_Heater"], d_nom["values_display"]["Aux_Heater"]
+            )
+
+    def test_f9_t1_2_scenario_receipt_and_verify_receipt(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "scenarios_rcpt.sepas", self._SCENARIO_REALM)
+            rcpt = Path(tmp) / "dust.receipt.json"
+            stl = e2e_common.run_cli(
+                ["sepas", "settle", str(p), "--scenario", "Dust_Storm", "--receipt", str(rcpt), "--json"]
+            )
+            self.assertEqual(stl.returncode, 0, stl.stdout + stl.stderr)
+            vr = e2e_common.run_cli(["sepas", "verify-receipt", str(rcpt)])
+            self.assertEqual(vr.returncode, 0, vr.stdout + vr.stderr)
+            self.assertIn("VERIFIED", vr.stdout)
+
+    def test_f9_t1_3_scenario_unit_conversion_on_overlay(self) -> None:
+        src = (
+            "REALM Scenario_Units\n"
+            "  DOMAIN power\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ Input_W in watts fixed 100.0\n"
+            "  ◎ Gain    in unitless fixed 2.0\n"
+            "  ◎ Out_W   in watts derived\n"
+            "  PACT\n"
+            "    Out_W ≡ Input_W * Gain\n"
+            "  SCENARIOS\n"
+            "    Scaled Input_W 0.5 kilowatts\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "scen_units.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--scenario", "Scaled", "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            self.assertAlmostEqual(data["values_display"]["Input_W"], 500.0, places=3)
+            self.assertAlmostEqual(data["values_display"]["Out_W"], 1000.0, places=3)
+
+    def test_f9_t1_4_scenario_referenced_by_probe(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "scen_probe.sepas", self._SCENARIO_REALM)
+            tst = e2e_common.run_cli(["sepas", "test", str(p)])
+            self.assertEqual(tst.returncode, 0, tst.stdout + tst.stderr)
+            self.assertIn("0 failed", tst.stdout)
+
+    def test_f9_t1_5_settle_without_scenario_uses_baseline(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "scen_base.sepas", self._SCENARIO_REALM)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            self.assertAlmostEqual(data["values_display"]["Solar_Flux"], 700.0, places=3)
+            self.assertAlmostEqual(data["values_display"]["Crew_Size"], 4.0, places=3)
+
+
+class TestF10AssimilationStream(unittest.TestCase):
+    """F10: ASSIMILATE / ≋ recursive CSV streaming assimilation."""
+
+    def test_f10_t1_1_assimilate_csv_tracks_synthetic_truth(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            csv_p = e2e_common.write_temp_realm(
+                tmp,
+                "dome_stream.csv",
+                "-- column: time, seconds\n"
+                "-- column: Dome_Temp_Sensor, celsius\n"
+                "time,Dome_Temp_Sensor\n"
+                "0,21.0\n"
+                "600,23.0\n"
+                "1200,24.5\n"
+                "1800,25.0\n"
+                "2400,25.0\n",
+            )
+            src = (
+                "REALM Assimilate_Truth\n"
+                "  DOMAIN astro-life-support\n"
+                "  PROFILE SEPAX\n"
+                "  ◎ Dome_Temp_Sensor in celsius measured 20.0 ± 0.5\n"
+                "  ◎ Dome_Temp        in celsius derived\n"
+                "  ASSIMILATE\n"
+                f"    ◉ Dome_Temp_Sensor ≋ Dome_Temp from {csv_p} window 10 samples decay 0.2 per hour\n"
+            )
+            p = e2e_common.write_temp_realm(tmp, "assim_truth.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            self.assertAlmostEqual(data["values_display"]["Dome_Temp"], 25.0, delta=1.5)
+
+    def test_f10_t1_2_assimilate_decay_rate_responsiveness(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            rows = ["-- column: time, seconds", "-- column: Sensor, celsius", "time,Sensor"]
+            for i in range(6):
+                rows.append(f"{i * 3600},10.0")
+            for i in range(6, 10):
+                rows.append(f"{i * 3600},30.0")
+            csv_p = e2e_common.write_temp_realm(tmp, "step.csv", "\n".join(rows) + "\n")
+
+            tpl = (
+                "REALM Assimilate_Decay\n"
+                "  DOMAIN thermodynamics\n"
+                "  ◎ Sensor in celsius measured 10.0 ± 0.5\n"
+                "  ◎ Temp   in celsius derived\n"
+                "  ASSIMILATE\n"
+                f"    ◉ Sensor ≋ Temp from {csv_p} window 20 samples decay {{decay}} per hour\n"
+            )
+            p_slow = e2e_common.write_temp_realm(tmp, "slow.sepas", tpl.format(decay="0.01"))
+            p_fast = e2e_common.write_temp_realm(tmp, "fast.sepas", tpl.format(decay="0.5"))
+            r_slow = e2e_common.run_cli(["sepas", "settle", str(p_slow), "--json"])
+            r_fast = e2e_common.run_cli(["sepas", "settle", str(p_fast), "--json"])
+            self.assertEqual(r_slow.returncode, 0, r_slow.stdout + r_slow.stderr)
+            self.assertEqual(r_fast.returncode, 0, r_fast.stdout + r_fast.stderr)
+            t_slow = json.loads(r_slow.stdout)["values_display"]["Temp"]
+            t_fast = json.loads(r_fast.stdout)["values_display"]["Temp"]
+            self.assertLess(abs(30.0 - t_fast), abs(30.0 - t_slow))
+
+    def test_f10_t1_3_assimilate_window_ignores_early_outliers(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            rows = ["-- column: time, seconds", "-- column: Sensor, celsius", "time,Sensor"]
+            for i in range(10):
+                rows.append(f"{i * 60},999.0")
+            for i in range(10, 20):
+                rows.append(f"{i * 60},22.0")
+            csv_p = e2e_common.write_temp_realm(tmp, "outliers.csv", "\n".join(rows) + "\n")
+            src = (
+                "REALM Assimilate_Window\n"
+                "  DOMAIN thermodynamics\n"
+                "  ◎ Sensor in celsius measured 22.0 ± 0.5\n"
+                "  ◎ Temp   in celsius derived\n"
+                "  ASSIMILATE\n"
+                f"    ◉ Sensor ≋ Temp from {csv_p} window 5 samples decay 0.1 per hour\n"
+            )
+            p = e2e_common.write_temp_realm(tmp, "window.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            temp_val = json.loads(res.stdout)["values_display"]["Temp"]
+            self.assertAlmostEqual(temp_val, 22.0, delta=0.5)
+
+    def test_f10_t1_4_assimilate_ascii_alias_fmt_roundtrip(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            csv_p = e2e_common.write_temp_realm(
+                tmp,
+                "fmt_assim.csv",
+                "-- column: time, seconds\n"
+                "-- column: Sensor, celsius\n"
+                "time,Sensor\n"
+                "0,24.0\n"
+                "60,25.0\n",
+            )
+            src = (
+                "REALM Assimilate_Fmt\n"
+                "  DOMAIN thermodynamics\n"
+                "  ◎ Sensor in celsius measured 24.0 ± 0.2\n"
+                "  ◎ Temp   in celsius derived\n"
+                "  ASSIMILATE\n"
+                f"    ◉ Sensor ≋ Temp from {csv_p} window 5 samples decay 0.2 per hour\n"
+            )
+            pu = e2e_common.write_temp_realm(tmp, "au.sepas", src)
+            fa = e2e_common.run_cli(["sepas", "fmt", "--ascii", str(pu)])
+            self.assertEqual(fa.returncode, 0, fa.stdout + fa.stderr)
+            self.assertIn("(?)", fa.stdout)
+            self.assertIn("~~=", fa.stdout)
+            pa = e2e_common.write_temp_realm(tmp, "aa.sepas", fa.stdout)
+            fu = e2e_common.run_cli(["sepas", "fmt", "--unicode", str(pa)])
+            self.assertEqual(fu.returncode, 0, fu.stdout + fu.stderr)
+            self.assertIn("◉", fu.stdout)
+            self.assertIn("≋", fu.stdout)
+            pu2 = e2e_common.write_temp_realm(tmp, "au2.sepas", fu.stdout)
+            r1 = e2e_common.run_cli(["sepas", "settle", str(pu2), "--json"])
+            r2 = e2e_common.run_cli(["sepas", "settle", str(pa), "--json"])
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertEqual(json.loads(r1.stdout)["values_si"], json.loads(r2.stdout)["values_si"])
+
+    def test_f10_t1_5_assimilate_receipt_verify_and_csv_hash(self) -> None:
+        with e2e_common.temp_workspace() as tmp:
+            csv_p = e2e_common.write_temp_realm(
+                tmp,
+                "rcpt_assim.csv",
+                "-- column: time, seconds\n"
+                "-- column: Sensor, celsius\n"
+                "time,Sensor\n"
+                "0,21.0\n"
+                "60,22.0\n",
+            )
+            src = (
+                "REALM Assimilate_Receipt\n"
+                "  DOMAIN thermodynamics\n"
+                "  ◎ Sensor in celsius measured 21.0 ± 0.2\n"
+                "  ◎ Temp   in celsius derived\n"
+                "  ASSIMILATE\n"
+                f"    ◉ Sensor ≋ Temp from {csv_p} window 5 samples decay 0.2 per hour\n"
+            )
+            p = e2e_common.write_temp_realm(tmp, "assim_rcpt.sepas", src)
+            rcpt = Path(tmp) / "assim.receipt.json"
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--receipt", str(rcpt), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stdout + stl.stderr)
+            vr_ok = e2e_common.run_cli(["sepas", "verify-receipt", str(rcpt)])
+            self.assertEqual(vr_ok.returncode, 0, vr_ok.stdout + vr_ok.stderr)
+
+            raw_bytes = bytearray(csv_p.read_bytes())
+            raw_bytes[-2] = ord("9") if raw_bytes[-2] != ord("9") else ord("8")
+            csv_p.write_bytes(bytes(raw_bytes))
+
+            vr_tamper = e2e_common.run_cli(["sepas", "verify-receipt", str(rcpt)])
+            self.assertEqual(vr_tamper.returncode, 1, vr_tamper.stdout + vr_tamper.stderr)
+
+
+class TestF11SensitivityAndPareto(unittest.TestCase):
+    """F11: SENSITIVITY prism ranking and PARETO frontier cascade."""
+
+    def test_f11_t1_1_sensitivity_linear_normalized_ranking(self) -> None:
+        src = (
+            "REALM Sensitivity_Linear\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ A in watts tunable 1 to 10\n"
+            "  ◎ B in watts tunable 1 to 10\n"
+            "  ◎ Y in watts derived\n"
+            "  PACT\n"
+            "    Y ≡ 3.0 * A + 1.0 * B\n"
+            "  STASIS\n"
+            "    ✦ Y held near 20 watts primary\n"
+            "  SENSITIVITY\n"
+            "    ◇ of Y to A and B\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "sens_lin.sepas", src)
+            res = e2e_common.run_cli(["sepas", "sensitivity", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            ranking = _extract_sensitivity_ranking(self, json.loads(res.stdout))
+            self.assertEqual(ranking[0][0], "A")
+            self.assertEqual(ranking[1][0], "B")
+            self.assertAlmostEqual(abs(ranking[0][1]) / abs(ranking[1][1]), 3.0, delta=0.2)
+
+    def test_f11_t1_2_sensitivity_matches_debugger_tornado_ranking(self) -> None:
+        src = (
+            "REALM Sensitivity_Tornado\n"
+            "  DOMAIN astro-life-support\n"
+            "  PROFILE SEPAX\n"
+            "  ◎ Heaters       in watts tunable 10 to 100\n"
+            "  ◎ Flow_Valves   in watts tunable 10 to 100\n"
+            "  ◎ Algae_Biomass in watts tunable 10 to 100\n"
+            "  ◎ Margin_Cap    in watts fixed 1000.0\n"
+            "  ◎ Load_Sum      in watts derived\n"
+            "  PACT\n"
+            "    Load_Sum ≡ 5.0 * Heaters + 2.0 * Flow_Valves + 0.5 * Algae_Biomass\n"
+            "  WALL\n"
+            "    ⊘ Load_Sum above 1000 watts because overload\n"
+            "  OBSERVE\n"
+            "    ◉ Wall_Margin_Gauge in watts ≡ Margin_Cap - Load_Sum\n"
+            "  STASIS\n"
+            "    ✦ Load_Sum held near 400 watts primary\n"
+            "  SENSITIVITY\n"
+            "    ◇ of Wall_Margin_Gauge to Heaters and Flow_Valves and Algae_Biomass\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "sens_tornado.sepas", src)
+            sepc = Path(tmp) / "sens_tornado.sepc"
+            c_res = e2e_common.run_cli(["sepasc", str(p), "-o", str(sepc)])
+            self.assertEqual(c_res.returncode, 0, c_res.stdout + c_res.stderr)
+            r_sens = e2e_common.run_cli(["sepas", "sensitivity", str(p), "--json"])
+            r_dbg = e2e_common.run_cli(["sepas-debug", str(sepc), "--json"])
+            self.assertEqual(r_sens.returncode, 0, r_sens.stdout + r_sens.stderr)
+            self.assertEqual(r_dbg.returncode, 0, r_dbg.stdout + r_dbg.stderr)
+
+            sens_names = [n for n, _ in _extract_sensitivity_ranking(self, json.loads(r_sens.stdout))]
+            dbg_data = json.loads(r_dbg.stdout)
+            tornado = dbg_data.get("tornado") or dbg_data.get("causal_chain") or []
+            dbg_names = [
+                item.get("sep")
+                for item in tornado
+                if item.get("sep") in {"Heaters", "Flow_Valves", "Algae_Biomass"}
+            ]
+            self.assertEqual(sens_names, ["Heaters", "Flow_Valves", "Algae_Biomass"])
+            self.assertEqual(dbg_names[:3], sens_names)
+
+    def test_f11_t1_3_pareto_frontier_point_count_and_tradeoff(self) -> None:
+        src = (
+            "REALM Pareto_Tradeoff\n"
+            "  DOMAIN process-economics\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ Effort       in unitless tunable 0.0 to 10.0\n"
+            "  ◎ Capture_Cost in unitless derived\n"
+            "  ◎ Purity       in unitless derived\n"
+            "  PACT\n"
+            "    Capture_Cost ≡ Effort * 2.0 + 1.0\n"
+            "    Purity       ≡ Effort * 5.0 + 40.0\n"
+            "  STASIS\n"
+            "    ✦ Capture_Cost minimized primary   weight 0.6\n"
+            "    ✦ Purity       maximized secondary weight 0.4\n"
+            "    PARETO frontier on 20 points\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "pareto.sepas", src)
+            res = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            pts = _extract_pareto_frontier(self, json.loads(res.stdout))
+            self.assertEqual(len(pts), 20)
+            costs = [float(pt.get("Capture_Cost", pt.get("values_display", {}).get("Capture_Cost"))) for pt in pts]
+            purities = [float(pt.get("Purity", pt.get("values_display", {}).get("Purity"))) for pt in pts]
+            pairs = sorted(zip(costs, purities))
+            self.assertLess(pairs[0][0], pairs[-1][0])
+            self.assertLess(pairs[0][1], pairs[-1][1])
+            self.assertGreater(pairs[-1][0] - pairs[0][0], 1.0)
+
+    def test_f11_t1_4_sensitivity_and_pareto_determinism(self) -> None:
+        src = (
+            "REALM Sens_Pareto_Det\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ X      in unitless tunable 1.0 to 8.0\n"
+            "  ◎ Cost   in unitless derived\n"
+            "  ◎ Yield  in unitless derived\n"
+            "  PACT\n"
+            "    Cost  ≡ X * 1.5\n"
+            "    Yield ≡ X * 4.0\n"
+            "  STASIS\n"
+            "    ✦ Cost  minimized primary   weight 0.5\n"
+            "    ✦ Yield maximized secondary weight 0.5\n"
+            "    PARETO frontier on 10 points\n"
+            "  SENSITIVITY\n"
+            "    ◇ of Yield to X\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "sp_det.sepas", src)
+            s1 = e2e_common.run_cli(["sepas", "sensitivity", str(p), "--json"])
+            s2 = e2e_common.run_cli(["sepas", "sensitivity", str(p), "--json"])
+            p1 = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            p2 = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            for r in (s1, s2, p1, p2):
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(
+                _extract_sensitivity_ranking(self, json.loads(s1.stdout)),
+                _extract_sensitivity_ranking(self, json.loads(s2.stdout)),
+            )
+            self.assertEqual(
+                _extract_pareto_frontier(self, json.loads(p1.stdout)),
+                _extract_pareto_frontier(self, json.loads(p2.stdout)),
+            )
+
+    def test_f11_t1_5_pareto_sepc_vm_execution_no_source(self) -> None:
+        src = (
+            "REALM Pareto_Sepc\n"
+            "  DOMAIN process-economics\n"
+            "  PROFILE SEPAS\n"
+            "  ◎ Drive in unitless tunable 1.0 to 10.0\n"
+            "  ◎ Cost  in unitless derived\n"
+            "  ◎ Gain  in unitless derived\n"
+            "  PACT\n"
+            "    Cost ≡ Drive * 2.0\n"
+            "    Gain ≡ Drive * 3.0\n"
+            "  STASIS\n"
+            "    ✦ Cost minimized primary   weight 0.5\n"
+            "    ✦ Gain maximized secondary weight 0.5\n"
+            "    PARETO frontier on 12 points\n"
+        )
+        with e2e_common.temp_workspace() as tmp:
+            p = e2e_common.write_temp_realm(tmp, "pareto_sepc.sepas", src)
+            sepc = Path(tmp) / "pareto_sepc.sepc"
+            stl = e2e_common.run_cli(["sepas", "settle", str(p), "--json"])
+            self.assertEqual(stl.returncode, 0, stl.stdout + stl.stderr)
+            expected_frontier = _extract_pareto_frontier(self, json.loads(stl.stdout))
+
+            cmp_res = e2e_common.run_cli(["sepasc", str(p), "-o", str(sepc)])
+            self.assertEqual(cmp_res.returncode, 0, cmp_res.stderr)
+            p.unlink()
+
+            vm = e2e_common.run_cli(["sepas-vm", str(sepc), "--json"])
+            self.assertEqual(vm.returncode, 0, vm.stdout + vm.stderr)
+            actual_frontier = _extract_pareto_frontier(self, json.loads(vm.stdout))
+            self.assertEqual(actual_frontier, expected_frontier)
+
+
+if __name__ == "__main__":
+    unittest.main()

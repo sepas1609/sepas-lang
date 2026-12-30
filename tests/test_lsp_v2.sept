@@ -1,0 +1,20 @@
+"""Tests for SEPAS LSP v2.0 (19-glyph completions, diagnostics, hover, formatting)."""
+
+from __future__ import annotations
+
+import unittest
+
+from sepas.lsp.server import GLYPH_COMPLETIONS, SepasLSPServer
+
+
+class TestLSPV2(unittest.TestCase):
+    def test_19_glyph_completions(self) -> None:
+        self.assertEqual(len(GLYPH_COMPLETIONS), 19)
+        srv = SepasLSPServer()
+        resp = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "textDocument/completion"})
+        items = resp[0]["result"]["items"]
+        self.assertEqual(len(items), 19)
+
+
+if __name__ == "__main__":
+    unittest.main()

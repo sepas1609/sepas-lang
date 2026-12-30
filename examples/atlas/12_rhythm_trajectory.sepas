@@ -1,0 +1,19 @@
+-- Example 12: Temporal Rhythm & Echo Lag Simulator (A4)
+REALM   Rhythm_Orbit_Thermal
+  DOMAIN   orbital-thermal
+  PROFILE  SEPAX
+
+  ◎ Solar_Flux       in watts             measured 600.0 ± 15.0
+  ◎ Thermal_Cap      in unitless          fixed 0.5
+  ◎ Panel_Heat       in watts             derived
+
+  RHYTHM
+    ∿ Solar_Flux  period 90 minutes  amplitude 400 watts  baseline 500 watts  lagged 10 minutes ⤺
+
+  PACT
+    Panel_Heat  ≡  Solar_Flux * Thermal_Cap
+
+  WALL
+    ⊘ Panel_Heat above 550 watts  because panel_derating_limit
+
+  SETTLE over horizon 6 hours every 30 minutes settle tolerance balanced

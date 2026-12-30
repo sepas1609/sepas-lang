@@ -1,0 +1,140 @@
+"""SEPAS Lossless Formatter & Unicode/ASCII Glyph Converter.
+
+Preserves comments, blank lines, indentation, and scientific layout while
+converting glyphs cleanly between canonical Unicode and plain ASCII modes.
+"""
+
+from __future__ import annotations
+
+from typing import List, Tuple
+
+from sepas.lexer import GLYPH_ASCII, GLYPH_UNICODE, TokenKind, tokenize
+
+# Ordered replacement pairs for lossless glyph conversion outside strings/comments
+_UNICODE_TO_ASCII: List[Tuple[str, str]] = [
+    ("◎", "@"),
+    ("↗", "~+>"),
+    ("↘", "~->"),
+    ("⇄", "<=>"),
+    ("≡", "==="),
+    ("⫶", "|||"),
+    ("⊘", "!!"),
+    ("✦", "**"),
+    ("◫", "##"),
+    ("∿", "~~"),
+    ("⤺", "<<~"),
+    ("±", "+/-"),
+    ("⇌", "<>"),
+    ("◉", "(?)"),
+    ("⟳", "<~>"),
+    ("⬡", "<<>>"),
+    ("◇", "*?*"),
+    ("⇢", "-->"),
+    ("≋", "~~="),
+]
+
+_ASCII_TO_UNICODE: List[Tuple[str, str]] = [
+    ("<<>>", "⬡"),
+    ("<~>", "⟳"),
+    ("(?)", "◉"),
+    ("~+>", "↗"),
+    ("~->", "↘"),
+    ("<=>", "⇄"),
+    ("===", "≡"),
+    ("|||", "⫶"),
+    ("<<~", "⤺"),
+    ("+/-", "±"),
+    ("~~=", "≋"),
+    ("*?*", "◇"),
+    ("-->", "⇢"),
+    ("!!", "⊘"),
+    ("**", "✦"),
+    ("##", "◫"),
+    ("~~", "∿"),
+    ("<>", "⇌"),
+    ("@", "◎"),
+]
+
+
+def _convert_code_segment(segment: str, mode: str) -> str:
+    """Convert glyphs in a non-comment, non-string segment while preserving alignment."""
+    if mode == "ascii":
+        out = segment
+        # Also normalize leading SEP keyword alias to @ only if converting to unicode; in ascii keep @
+        for uni, asc in _UNICODE_TO_ASCII:
+            out = out.replace(uni, asc)
+        return out
+    else:
+        out = segment
+        # Handle leading 'SEP ' -> '◎ '
+        stripped = out.lstrip(" ")
+        lead_ws = out[: len(out) - len(stripped)]
+        if stripped.startswith("SEP "):
+            out = lead_ws + "◎ " + stripped[4:]
+        for asc, uni in _ASCII_TO_UNICODE:
+            out = out.replace(asc, uni)
+        # Convert standalone '~' used as uncertainty between numbers
+        return out
+
+
+def format_source(source: str, mode: str = "unicode") -> str:
+    """Losslessly format SEPAS source into canonical Unicode or ASCII glyph style.
+
+    Guarantees idempotency: format_source(format_source(src, m), m) == format_source(src, m).
+    Preserves all comments, blank lines, and user column alignment.
+    """
+    if mode not in {"unicode", "ascii"}:
+        raise ValueError(f"Unsupported format mode '{mode}'. Use 'unicode' or 'ascii'.")
+
+    out_lines: List[str] = []
+    for raw_line in source.splitlines():
+        # Strip trailing spaces only
+        line = raw_line.rstrip(" \t")
+        # Normalize tabs to 2 spaces
+        line = line.replace("\t", "  ")
+        stripped = line.lstrip(" ")
+        if not stripped:
+            out_lines.append("")
+            continue
+
+        # Full comment line: preserve verbatim (do NOT treat '##' or '-->' as comments)
+        if (stripped.startswith("--") and not stripped.startswith("-->")) or (stripped.startswith("#") and not stripped.startswith("##")):
+            out_lines.append(line)
+            continue
+
+        # Split inline comment (preserving quoted strings and '##' / '-->' glyphs)
+        in_quote: str | None = None
+        comment_idx: int | None = None
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if in_quote:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = None
+            else:
+                if ch in {'"', "'"}:
+                    in_quote = ch
+                elif line.startswith("##", i):
+                    i += 2
+                    continue
+                elif line.startswith("-->", i):
+                    i += 3
+                    continue
+                elif line.startswith("--", i) or ch == "#":
+                    comment_idx = i
+                    break
+            i += 1
+
+        if comment_idx is not None:
+            code_part = line[:comment_idx]
+            comment_part = line[comment_idx:]
+            out_lines.append(_convert_code_segment(code_part, mode) + comment_part)
+        else:
+            out_lines.append(_convert_code_segment(line, mode))
+
+    trailing_nl = "\n" if source.endswith("\n") or out_lines else ""
+    return "\n".join(out_lines) + trailing_nl

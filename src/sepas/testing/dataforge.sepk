@@ -1,0 +1,348 @@
+"""SEPAS DataForge: Seeded Reproducible CSV & Schema Generator for Realm Atlas & Fortress."""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+
+@dataclass(frozen=True)
+class ColumnSpec:
+    """Declarative specification for one generated dataset column."""
+
+    name: str
+    unit: str
+    mean: float = 0.0
+    std: float = 1.0
+    lo: Optional[float] = None
+    hi: Optional[float] = None
+    kind: str = "normal"  # linear | normal | uniform | sinusoid | monotone_linear | time | growth_curve
+
+
+@dataclass(frozen=True)
+class DatasetSpec:
+    """Seeded multi-column dataset recipe with optional pairwise correlations."""
+
+    name: str
+    columns: Tuple[ColumnSpec, ...]
+    rows: int = 100
+    seed: int = 0
+    correlations: Tuple[Tuple[str, str, float], ...] = ()
+    noise_std: float = 0.05
+    description: str = ""
+
+
+def _clamp_val(val: float, lo: Optional[float], hi: Optional[float]) -> float:
+    if lo is not None and val < lo:
+        val = lo
+    if hi is not None and val > hi:
+        val = hi
+    return val
+
+
+def _standardize(vals: Sequence[float]) -> List[float]:
+    n = len(vals)
+    if n == 0:
+        return []
+    mean_v = sum(vals) / n
+    var_v = sum((v - mean_v) ** 2 for v in vals) / max(1, n)
+    sd_v = math.sqrt(var_v)
+    if sd_v <= 1e-15:
+        return [0.0 for _ in vals]
+    return [(v - mean_v) / sd_v for v in vals]
+
+
+def _format_cell(val: float, precision: int = 6) -> str:
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite cell encountered during DataForge formatting: {val!r}")
+    if val == 0.0:
+        return f"{0.0:.{precision}f}"
+    abs_v = abs(val)
+    if 1e-4 <= abs_v < 1e9:
+        return f"{val:.{precision}f}"
+    return f"{val:.{precision}e}"
+
+
+def pearson_correlation(xs: Sequence[float], ys: Sequence[float]) -> float:
+    """Compute exact pure-stdlib Pearson correlation coefficient between two equal-length series."""
+    if len(xs) != len(ys):
+        raise ValueError(f"Series length mismatch: {len(xs)} vs {len(ys)}")
+    n = len(xs)
+    if n < 2:
+        raise ValueError("Need at least 2 observations to compute Pearson correlation.")
+    fx = [float(v) for v in xs]
+    fy = [float(v) for v in ys]
+    mx = sum(fx) / n
+    my = sum(fy) / n
+    num = sum((a - mx) * (b - my) for a, b in zip(fx, fy))
+    dx = math.sqrt(sum((a - mx) ** 2 for a in fx))
+    dy = math.sqrt(sum((b - my) ** 2 for b in fy))
+    if dx <= 1e-15 or dy <= 1e-15:
+        return 0.0
+    r = num / (dx * dy)
+    return max(-1.0, min(1.0, r))
+
+
+def check_no_nan_inf(rows: Sequence[Dict[str, float]]) -> bool:
+    """Return True iff every cell in every row is a finite numeric value."""
+    for row in rows:
+        for val in row.values():
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return False
+            if not math.isfinite(float(val)):
+                return False
+    return True
+
+
+def parse_csv_with_schema(csv_text: str) -> Tuple[Dict[str, str], List[str], List[Dict[str, float]]]:
+    """Parse a SEPAS DataForge CSV containing `-- column: <name>, <unit>` metadata headers."""
+    schema: Dict[str, str] = {}
+    data_lines: List[str] = []
+
+    for raw_line in csv_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("--"):
+            body = stripped[2:].strip()
+            if body.lower().startswith("column:"):
+                rest = body[7:].strip()
+                if "," in rest:
+                    col_name, unit_name = rest.split(",", 1)
+                    schema[col_name.strip()] = unit_name.strip()
+            continue
+        data_lines.append(raw_line)
+
+    if not data_lines:
+        return schema, [], []
+
+    reader = csv.DictReader(io.StringIO("\n".join(data_lines)))
+    headers = list(reader.fieldnames or [])
+    rows: List[Dict[str, float]] = []
+    for row_idx, raw_row in enumerate(reader, start=1):
+        parsed: Dict[str, float] = {}
+        for h in headers:
+            cell = raw_row.get(h)
+            if cell is None or cell.strip() == "":
+                raise ValueError(f"Missing cell in column '{h}' at data row {row_idx}.")
+            val = float(cell.strip())
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite cell '{cell}' in column '{h}' at data row {row_idx}.")
+            parsed[h] = val
+        rows.append(parsed)
+    return schema, headers, rows
+
+
+class DataForge:
+    """Seeded, reproducible multi-column CSV generator with SEPAS unit comment headers."""
+
+    @staticmethod
+    def generate_rows(spec: DatasetSpec) -> List[Dict[str, float]]:
+        if spec.rows <= 0:
+            raise ValueError(f"DatasetSpec.rows must be positive, got {spec.rows}.")
+        if not spec.columns:
+            raise ValueError("DatasetSpec.columns must be non-empty.")
+
+        rng = random.Random(int(spec.seed))
+        n = int(spec.rows)
+        col_map: Dict[str, ColumnSpec] = {c.name: c for c in spec.columns}
+        raw_series: Dict[str, List[float]] = {}
+        z_series: Dict[str, List[float]] = {}
+
+        # 1. Generate independent base series per column in deterministic order
+        for col in spec.columns:
+            z_indep = [rng.gauss(0.0, 1.0) for _ in range(n)]
+            z_series[col.name] = z_indep
+            kind = col.kind.lower()
+
+            if kind == "time":
+                lo_v = 0.0 if col.lo is None else float(col.lo)
+                hi_v = float(max(n - 1, 1)) if col.hi is None else float(col.hi)
+                if n == 1:
+                    vals = [lo_v]
+                else:
+                    step = (hi_v - lo_v) / (n - 1)
+                    vals = [lo_v + i * step for i in range(n)]
+            elif kind in {"linear", "monotone_linear"}:
+                lo_v = col.mean - 1.7320508075688772 * col.std if col.lo is None else float(col.lo)
+                hi_v = col.mean + 1.7320508075688772 * col.std if col.hi is None else float(col.hi)
+                if n == 1:
+                    vals = [0.5 * (lo_v + hi_v)]
+                else:
+                    step = (hi_v - lo_v) / (n - 1)
+                    noise_scale = 0.0 if kind == "monotone_linear" else float(spec.noise_std) * col.std
+                    vals = [
+                        _clamp_val(lo_v + i * step + (noise_scale * z_indep[i] if noise_scale > 0.0 else 0.0), col.lo, col.hi)
+                        for i in range(n)
+                    ]
+                z_series[col.name] = _standardize(vals)
+            elif kind == "growth_curve":
+                lo_v = 0.0 if col.lo is None else float(col.lo)
+                hi_v = col.mean * 2.0 if col.hi is None else float(col.hi)
+                vals = []
+                for i in range(n):
+                    t_norm = (i / max(1, n - 1)) * 6.0 - 3.0
+                    sig = 1.0 / (1.0 + math.exp(-t_norm))
+                    base = lo_v + (hi_v - lo_v) * sig
+                    noisy = base + float(spec.noise_std) * col.std * z_indep[i]
+                    vals.append(_clamp_val(noisy, col.lo, col.hi))
+                z_series[col.name] = _standardize(vals)
+            elif kind == "sinusoid":
+                amp = col.std if col.std > 0.0 else 1.0
+                vals = []
+                for i in range(n):
+                    theta = 2.0 * math.pi * (i / max(1, n))
+                    val = col.mean + amp * math.sin(theta) + float(spec.noise_std) * amp * z_indep[i]
+                    vals.append(_clamp_val(val, col.lo, col.hi))
+                z_series[col.name] = _standardize(vals)
+            elif kind == "uniform":
+                lo_v = col.mean - 1.7320508075688772 * col.std if col.lo is None else float(col.lo)
+                hi_v = col.mean + 1.7320508075688772 * col.std if col.hi is None else float(col.hi)
+                vals = [_clamp_val(rng.uniform(lo_v, hi_v), col.lo, col.hi) for _ in range(n)]
+                z_series[col.name] = _standardize(vals)
+            elif kind == "normal":
+                vals = [_clamp_val(col.mean + col.std * z_indep[i], col.lo, col.hi) for i in range(n)]
+            else:
+                raise ValueError(f"Unsupported ColumnSpec.kind: {col.kind!r}")
+
+            raw_series[col.name] = vals
+
+        # 2. Enforce requested pairwise correlations deterministically
+        for col_a, col_b, target_r in spec.correlations:
+            if col_a not in col_map or col_b not in col_map:
+                raise ValueError(f"Correlation references unknown column: ({col_a!r}, {col_b!r}).")
+            rho = max(-0.999, min(0.999, float(target_r)))
+            orth = math.sqrt(max(0.0, 1.0 - rho * rho))
+            za = z_series[col_a]
+            zb_ind = z_series[col_b]
+            cb = col_map[col_b]
+            corr_z = [rho * za[i] + orth * zb_ind[i] for i in range(n)]
+            z_series[col_b] = corr_z
+            raw_series[col_b] = [
+                _clamp_val(cb.mean + cb.std * corr_z[i], cb.lo, cb.hi)
+                for i in range(n)
+            ]
+
+        # 3. Assemble rows and enforce strict finiteness
+        rows: List[Dict[str, float]] = []
+        col_names = [c.name for c in spec.columns]
+        for i in range(n):
+            row: Dict[str, float] = {}
+            for cname in col_names:
+                val = float(raw_series[cname][i])
+                if not math.isfinite(val):
+                    raise ValueError(f"Generated non-finite value in column '{cname}' at row {i}.")
+                row[cname] = val
+            rows.append(row)
+        return rows
+
+    @staticmethod
+    def render_csv(
+        spec: DatasetSpec,
+        include_unit_comments: bool = True,
+        precision: int = 6,
+    ) -> str:
+        rows = DataForge.generate_rows(spec)
+        buf = io.StringIO()
+        if include_unit_comments:
+            buf.write(f"-- dataset: {spec.name} seed={spec.seed} rows={spec.rows}\n")
+            if spec.description:
+                buf.write(f"-- description: {spec.description}\n")
+            for col in spec.columns:
+                buf.write(f"-- column: {col.name}, {col.unit}\n")
+
+        writer = csv.writer(buf, lineterminator="\n")
+        col_names = [c.name for c in spec.columns]
+        writer.writerow(col_names)
+        for row in rows:
+            writer.writerow([_format_cell(row[cname], precision=precision) for cname in col_names])
+        return buf.getvalue()
+
+    @staticmethod
+    def write_csv(
+        spec: DatasetSpec,
+        out_path: Path,
+        include_unit_comments: bool = True,
+        precision: int = 6,
+    ) -> Path:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        content = DataForge.render_csv(spec, include_unit_comments=include_unit_comments, precision=precision)
+        out_path.write_text(content, encoding="utf-8", newline="\n")
+        return out_path
+
+    @staticmethod
+    def preset_growth_curve(seed: int = 101, rows: int = 60) -> DatasetSpec:
+        return DatasetSpec(
+            name="growth_curve",
+            rows=rows,
+            seed=seed,
+            description="Photobioreactor irradiance vs algae biomass growth curve",
+            columns=(
+                ColumnSpec("Time", "minutes", mean=180.0, std=90.0, lo=0.0, hi=360.0, kind="time"),
+                ColumnSpec("Solar_Flux", "watts per m2", mean=350.0, std=120.0, lo=50.0, hi=750.0, kind="linear"),
+                ColumnSpec("Algae_Biomass", "grams per liter", mean=2.0, std=0.45, lo=0.4, hi=3.8, kind="normal"),
+            ),
+            correlations=(("Solar_Flux", "Algae_Biomass", 0.88),),
+            noise_std=0.05,
+        )
+
+    @staticmethod
+    def preset_sorbent_trials(seed: int = 202, rows: int = 60) -> DatasetSpec:
+        return DatasetSpec(
+            name="sorbent_trials",
+            rows=rows,
+            seed=seed,
+            description="Direct air capture sorbent regeneration and CO2 capture trials",
+            columns=(
+                ColumnSpec("Regen_Temp", "celsius", mean=95.0, std=12.0, lo=65.0, hi=125.0, kind="linear"),
+                ColumnSpec("Sorbent_Moisture", "percent", mean=35.0, std=4.0, lo=15.0, hi=55.0, kind="normal"),
+                ColumnSpec("CO2_Capture_Rate", "grams per second", mean=2.8, std=0.6, lo=0.4, hi=5.2, kind="normal"),
+                ColumnSpec("Regen_Energy", "watts", mean=3300.0, std=520.0, lo=1800.0, hi=4800.0, kind="normal"),
+            ),
+            correlations=(
+                ("Regen_Temp", "CO2_Capture_Rate", 0.82),
+                ("Regen_Temp", "Regen_Energy", 0.91),
+            ),
+            noise_std=0.04,
+        )
+
+    @staticmethod
+    def preset_dosing_series(seed: int = 303, rows: int = 60) -> DatasetSpec:
+        return DatasetSpec(
+            name="dosing_series",
+            rows=rows,
+            seed=seed,
+            description="Pharmacokinetic plasma concentration and therapeutic response series",
+            columns=(
+                ColumnSpec("Time_Hour", "hours", mean=12.0, std=6.0, lo=0.0, hi=24.0, kind="time"),
+                ColumnSpec("Plasma_Conc", "mg per liter", mean=14.0, std=4.0, lo=1.0, hi=30.0, kind="growth_curve"),
+                ColumnSpec("Effect_Percent", "percent", mean=62.0, std=15.0, lo=5.0, hi=98.0, kind="normal"),
+            ),
+            correlations=(("Plasma_Conc", "Effect_Percent", 0.86),),
+            noise_std=0.05,
+        )
+
+    @staticmethod
+    def preset_thermal_stream(seed: int = 404, rows: int = 60) -> DatasetSpec:
+        return DatasetSpec(
+            name="thermal_stream",
+            rows=rows,
+            seed=seed,
+            description="Orbital thermal plate solar forcing and heat flux telemetry",
+            columns=(
+                ColumnSpec("Time_Sec", "seconds", mean=2700.0, std=1500.0, lo=0.0, hi=5400.0, kind="time"),
+                ColumnSpec("Solar_Load", "watts", mean=650.0, std=220.0, lo=100.0, hi=1200.0, kind="sinusoid"),
+                ColumnSpec("Plate_Temp", "kelvin", mean=310.0, std=18.0, lo=240.0, hi=380.0, kind="normal"),
+                ColumnSpec("Heat_Flux", "watts per m2", mean=420.0, std=140.0, lo=50.0, hi=900.0, kind="normal"),
+            ),
+            correlations=(
+                ("Solar_Load", "Plate_Temp", 0.84),
+                ("Solar_Load", "Heat_Flux", 0.90),
+            ),
+            noise_std=0.04,
+        )

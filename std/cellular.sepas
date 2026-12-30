@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Cellular Gene Regulation (v2.0)
+REALM   Std_Cellular
+  DOMAIN   cellular-biology
+  PROFILE  SEPIS
+
+  PUBLIC ◎ Inducer_Level      in micromolar          tunable 0 to 100
+  PUBLIC ◎ Promoter_Gain      in unitless            fixed 0.75
+  PUBLIC ◎ Protein_Expr       in micromolar          derived
+  PUBLIC ◎ Burden_Ceiling     in micromolar          fixed 60.0
+
+  PACT
+    Protein_Expr  ≡  Inducer_Level * Promoter_Gain
+
+  WALL
+    ⊘ Protein_Expr above Burden_Ceiling  because metabolic_burden_limit

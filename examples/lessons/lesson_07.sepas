@@ -1,0 +1,6 @@
+REALM L07_Wall
+  ◎ Press in kpa tunable 50 to 200
+  WALL
+    ⊘ Press above 180 kpa because burst_limit
+  STASIS
+    ✦ Press held near 120 kpa primary

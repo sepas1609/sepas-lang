@@ -1,0 +1,26 @@
+"""Tests for the 18-Domain SEPAS Standard Library Constellation (`std/*.sepas`)."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from sepas.analyzer import analyze_source
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+STD_DIR = REPO_ROOT / "std"
+
+
+class TestStdV2(unittest.TestCase):
+    def test_all_18_std_libraries_parse_and_check(self) -> None:
+        files = sorted(STD_DIR.glob("*.sepas"))
+        self.assertEqual(len(files), 18)
+        for f in files:
+            src = f.read_text(encoding="utf-8")
+            analysis = analyze_source(src, filename=str(f))
+            self.assertTrue(analysis.ok, f"{f.name} failed:\n{analysis.diagnostics.format_all(src)}")
+            self.assertEqual(len(analysis.diagnostics.errors), 0, f.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

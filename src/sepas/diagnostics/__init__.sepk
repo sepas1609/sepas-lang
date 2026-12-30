@@ -1,0 +1,168 @@
+"""Scientist-First Diagnostic Engine for SEPAS.
+
+Zero compiler jargon: every diagnostic renders the offending source line,
+explains the physical, dimensional, or structural issue in plain scientific
+English, and offers an actionable fix.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import List, Optional
+
+
+class Severity(str, Enum):
+    ERROR = "error"
+    WARNING = "warning"
+    NOTE = "note"
+
+
+@dataclass(frozen=True)
+class SourceSpan:
+    file: str
+    line: int
+    column: int
+    end_line: int
+    end_column: int
+    start_offset: int = 0
+    end_offset: int = 0
+
+    def single_line_length(self) -> int:
+        if self.end_line == self.line:
+            return max(1, self.end_column - self.column)
+        return 1
+
+
+@dataclass
+class Diagnostic:
+    code: str
+    severity: Severity
+    title: str
+    message: str
+    span: Optional[SourceSpan] = None
+    suggestion: Optional[str] = None
+    related: List[str] = field(default_factory=list)
+
+    def format_human(self, source: Optional[str] = None, color: bool = False) -> str:
+        c_red = "\033[1;31m" if color else ""
+        c_yel = "\033[1;33m" if color else ""
+        c_cyn = "\033[1;36m" if color else ""
+        c_grn = "\033[1;32m" if color else ""
+        c_dim = "\033[2m" if color else ""
+        c_rst = "\033[0m" if color else ""
+
+        sev_color = c_red if self.severity == Severity.ERROR else (
+            c_yel if self.severity == Severity.WARNING else c_cyn
+        )
+        label = self.severity.value.upper()
+        lines = [f"{sev_color}{label} [{self.code}]{c_rst}: {self.title}"]
+
+        if self.span is not None:
+            loc = f"{self.span.file}:{self.span.line}:{self.span.column}"
+            lines.append(f"  {c_dim}--> {loc}{c_rst}")
+            if source is not None:
+                src_lines = source.splitlines()
+                if 1 <= self.span.line <= len(src_lines):
+                    src_line = src_lines[self.span.line - 1]
+                    lineno = f"{self.span.line:>4}"
+                    lines.append(f"  {c_dim}{lineno} |{c_rst} {src_line}")
+                    caret_pad = " " * max(0, self.span.column - 1)
+                    caret_len = self.span.single_line_length()
+                    carets = "^" * caret_len
+                    lines.append(f"  {c_dim}     |{c_rst} {caret_pad}{sev_color}{carets}{c_rst}")
+
+        lines.append(f"  {self.message}")
+        for rel in self.related:
+            lines.append(f"  {c_dim}note:{c_rst} {rel}")
+        if self.suggestion:
+            lines.append(f"  {c_grn}Suggested fix:{c_rst} {self.suggestion}")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict:
+        return {
+            "code": self.code,
+            "severity": self.severity.value,
+            "title": self.title,
+            "message": self.message,
+            "span": (
+                {
+                    "file": self.span.file,
+                    "line": self.span.line,
+                    "column": self.span.column,
+                    "end_line": self.span.end_line,
+                    "end_column": self.span.end_column,
+                }
+                if self.span
+                else None
+            ),
+            "suggestion": self.suggestion,
+            "related": list(self.related),
+        }
+
+
+class DiagnosticBag:
+    """Collects multiple diagnostics in a single compiler pass."""
+
+    def __init__(self) -> None:
+        self.items: List[Diagnostic] = []
+
+    def add(self, diag: Diagnostic) -> None:
+        self.items.append(diag)
+
+    def error(
+        self,
+        code: str,
+        title: str,
+        message: str,
+        span: Optional[SourceSpan] = None,
+        suggestion: Optional[str] = None,
+        related: Optional[List[str]] = None,
+    ) -> None:
+        self.items.append(
+            Diagnostic(
+                code=code,
+                severity=Severity.ERROR,
+                title=title,
+                message=message,
+                span=span,
+                suggestion=suggestion,
+                related=related or [],
+            )
+        )
+
+    def warning(
+        self,
+        code: str,
+        title: str,
+        message: str,
+        span: Optional[SourceSpan] = None,
+        suggestion: Optional[str] = None,
+        related: Optional[List[str]] = None,
+    ) -> None:
+        self.items.append(
+            Diagnostic(
+                code=code,
+                severity=Severity.WARNING,
+                title=title,
+                message=message,
+                span=span,
+                suggestion=suggestion,
+                related=related or [],
+            )
+        )
+
+    @property
+    def has_errors(self) -> bool:
+        return any(d.severity == Severity.ERROR for d in self.items)
+
+    @property
+    def errors(self) -> List[Diagnostic]:
+        return [d for d in self.items if d.severity == Severity.ERROR]
+
+    @property
+    def warnings(self) -> List[Diagnostic]:
+        return [d for d in self.items if d.severity == Severity.WARNING]
+
+    def format_all(self, source: Optional[str] = None, color: bool = False) -> str:
+        return "\n\n".join(d.format_human(source=source, color=color) for d in self.items)

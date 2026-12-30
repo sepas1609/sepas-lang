@@ -1,0 +1,939 @@
+"""SEPAS Dual-Mode Resonance Tracer & Causal Backtrace Debugger (`sepas-debug` v2.0).
+
+Original first-party debugging paradigm operating seamlessly in BOTH modes:
+  - Raw Source Mode (`from_source`): compiles `.sepas` in memory while retaining
+    exact source line/column spans, CST lines, and paste-ready `.sepas` repair snippets.
+  - Harmonic Seal Mode (`from_seal`): debugs compiled `.sepc` bytecode directly with
+    zero `.sepas` source dependency via `@slot` and `@chunk:idx` attribution.
+
+Capabilities (C1-C10 + R3):
+  - C1 Multi-Sep Auto-Heal (1/2/3-Sep coordinated minimal repair search)
+  - C2 Seal Diff (`--diff old.sepc new.sepc`)
+  - C3 Sensitivity Tornado (ranked across all Walls, inline SVG)
+  - C4 Causal Bloom (directed backtrace graph Wall -> Pact -> Sep, inline SVG)
+  - C5 What-If Matrix (2D counterfactual grid)
+  - C6 Worst-Case Search (deterministic adversarial search within ± bounds)
+  - C7 Gradient Rose (directional cheapest-relief polar SVG)
+  - C8 Convergence Trace telemetry from Equilibrator Vitals
+  - C9 Declarative `.sepas` repair snippet export & applied realm copy
+  - C10 Pulse Record export (JSON + SVG Resonance Report)
+  - Interactive dual-mode prompt (`--interactive`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import itertools
+import json
+import math
+import random
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, IO, List, Optional, Set, Tuple, Union
+
+from sepas import __version__
+from sepas.compiler.bytecode import CompiledModule, disassemble
+from sepas.compiler.codegen import compile_sepas
+from sepas.compiler.vm import SepasVM, VMRunResult, execute_chunk
+
+
+def format_hex_preview(raw: bytes, max_bytes: int = 192) -> str:
+    """Format a canonical hex + ASCII dump of a `.sepc` Harmonic Seal."""
+    chunk = raw[:max_bytes]
+    lines: List[str] = []
+    for off in range(0, len(chunk), 16):
+        row = chunk[off : off + 16]
+        hex_part = " ".join(f"{b:02X}" for b in row)
+        asc_part = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
+        lines.append(f"{off:04X}  {hex_part:<47s}  |{asc_part}|")
+    if len(raw) > max_bytes:
+        lines.append(f"... ({len(raw) - max_bytes} more compressed pulse bytes)")
+    return "\n".join(lines)
+
+
+def inspect_binary(module: CompiledModule) -> Dict[str, Any]:
+    """Return structural, hex, and pulse-frequency telemetry for a `.sepc` seal."""
+    raw = module.to_bytes()
+    op_counts: Counter[str] = Counter()
+    total_ins = 0
+    for p in module.pacts:
+        for ins in p.residual_chunk.instructions:
+            op_counts[ins.op.name] += 1
+            total_ins += 1
+    for w in module.walls:
+        for ins in w.constraint_chunk.instructions:
+            op_counts[ins.op.name] += 1
+            total_ins += 1
+    for sw in module.sways:
+        for ins in sw.source_chunk.instructions:
+            op_counts[ins.op.name] += 1
+            total_ins += 1
+    for ps in module.passes:
+        for ins in ps.lhs_chunk.instructions:
+            op_counts[ins.op.name] += 1
+            total_ins += 1
+
+    return {
+        "realm_name": module.realm_name,
+        "magic": "SEPC",
+        "format_version": "1.0",
+        "size_bytes": len(raw),
+        "source_sha256": module.source_sha256,
+        "num_seps": len(module.seps),
+        "num_pacts": len(module.pacts),
+        "num_walls": len(module.walls),
+        "num_stases": len(module.stases),
+        "num_sways": len(module.sways),
+        "num_probes": len(module.probes),
+        "total_instructions": total_ins,
+        "opcode_histogram": dict(op_counts.most_common()),
+        "hex_preview": format_hex_preview(raw),
+        "disassembly": disassemble(module),
+        "sep_table": [
+            {
+                "slot": s.slot,
+                "name": s.name,
+                "mode": s.mode,
+                "unit": s.unit_name,
+                "frame": s.frame or "Scalar",
+                "line": s.line,
+            }
+            for s in module.seps
+        ],
+    }
+
+
+def diff_seals(old_mod: CompiledModule, new_mod: CompiledModule) -> Dict[str, Any]:
+    """Compare two compiled `.sepc` seals across bytes, pulses, equilibria, and Wall margins (C2)."""
+    old_vm = SepasVM(old_mod)
+    new_vm = SepasVM(new_mod)
+    old_res = old_vm.run()
+    new_res = new_vm.run()
+    old_bytes = old_mod.to_bytes()
+    new_bytes = new_mod.to_bytes()
+
+    old_seps = {s.name: s for s in old_mod.seps}
+    new_seps = {s.name: s for s in new_mod.seps}
+    sep_changes: List[Dict[str, Any]] = []
+    for name in sorted(set(old_seps) | set(new_seps)):
+        if name not in old_seps:
+            sep_changes.append({"sep": name, "change": "added", "after": round(new_res.values_display[name], 6), "unit": new_seps[name].unit_name})
+        elif name not in new_seps:
+            sep_changes.append({"sep": name, "change": "removed", "before": round(old_res.values_display[name], 6), "unit": old_seps[name].unit_name})
+        else:
+            v0 = float(old_res.values_display[name])
+            v1 = float(new_res.values_display[name])
+            if abs(v1 - v0) > 1e-6:
+                sep_changes.append({
+                    "sep": name,
+                    "change": "altered",
+                    "before": round(v0, 6),
+                    "after": round(v1, 6),
+                    "delta": round(v1 - v0, 6),
+                    "unit": new_seps[name].unit_name,
+                })
+            else:
+                sep_changes.append({"sep": name, "change": "unchanged", "before": round(v0, 6), "after": round(v1, 6), "unit": new_seps[name].unit_name})
+
+    old_walls = {w["reason"]: w for w in old_res.wall_statuses}
+    new_walls = {w["reason"]: w for w in new_res.wall_statuses}
+    wall_changes: List[Dict[str, Any]] = []
+    for reason in sorted(set(old_walls) | set(new_walls)):
+        if reason not in old_walls:
+            wall_changes.append({"wall": reason, "change": "added", "margin_after": round(float(new_walls[reason]["margin_display"]), 6)})
+        elif reason not in new_walls:
+            wall_changes.append({"wall": reason, "change": "removed", "margin_before": round(float(old_walls[reason]["margin_display"]), 6)})
+        else:
+            m0 = float(old_walls[reason]["margin_display"])
+            m1 = float(new_walls[reason]["margin_display"])
+            dm = m1 - m0
+            status = "improved" if dm > 1e-6 else ("regressed" if dm < -1e-6 else "unchanged")
+            wall_changes.append({
+                "wall": reason,
+                "change": status,
+                "margin_before": round(m0, 6),
+                "margin_after": round(m1, 6),
+                "delta": round(dm, 6),
+                "violated_before": old_walls[reason]["violated"],
+                "violated_after": new_walls[reason]["violated"],
+            })
+
+    old_hist = Counter(ins.op.name for p in old_mod.pacts for ins in p.residual_chunk.instructions)
+    new_hist = Counter(ins.op.name for p in new_mod.pacts for ins in p.residual_chunk.instructions)
+    pulse_changes: List[Dict[str, Any]] = []
+    for op in sorted(set(old_hist) | set(new_hist)):
+        if old_hist[op] != new_hist[op]:
+            pulse_changes.append({"pulse": op, "before": old_hist[op], "after": new_hist[op], "delta": new_hist[op] - old_hist[op]})
+
+    classification = "identical" if old_bytes == new_bytes else (
+        "constant-fold" if not sep_changes and not wall_changes else "altered"
+    )
+    return {
+        "old_realm": old_mod.realm_name,
+        "new_realm": new_mod.realm_name,
+        "bytes_before": len(old_bytes),
+        "bytes_after": len(new_bytes),
+        "bytes_delta": len(new_bytes) - len(old_bytes),
+        "identical_bytes": old_bytes == new_bytes,
+        "classification": classification,
+        "strained_before": old_res.is_strained,
+        "strained_after": new_res.is_strained,
+        "sep_changes": sep_changes,
+        "wall_changes": wall_changes,
+        "pulse_changes": pulse_changes,
+    }
+
+
+def _render_tornado_svg(items: List[Dict[str, Any]], title: str) -> str:
+    width, row_h = 560, 28
+    height = 56 + max(1, len(items)) * row_h
+    cx = 300
+    max_val = max((abs(float(i.get("blame_percent", i.get("share_percent", 0.0)))) for i in items), default=1.0) or 1.0
+    bars: List[str] = []
+    for idx, it in enumerate(items[:14]):
+        y = 38 + idx * row_h
+        pct = float(it.get("blame_percent", it.get("share_percent", 0.0)))
+        bar_w = max(2.0, (pct / max_val) * 200.0)
+        is_dec = it.get("helpful_direction") == "decrease"
+        bx = cx - bar_w if is_dec else cx
+        fill = "#0e7490" if not is_dec else "#c2410c"
+        label = html.escape(str(it["sep"]))
+        bars.append(
+            f'<text x="12" y="{y + 15}" font-size="11" fill="#1e293b">{label}</text>'
+            f'<rect x="{bx:.1f}" y="{y + 4}" width="{bar_w:.1f}" height="15" rx="3" fill="{fill}" />'
+            f'<text x="{510}" y="{y + 15}" font-size="10" fill="#475569">{pct:.1f}%</text>'
+        )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="{html.escape(title)}">'
+        f'<rect width="{width}" height="{height}" fill="#f8fafc" rx="8" />'
+        f'<text x="12" y="22" font-size="13" font-weight="600" fill="#0f172a">{html.escape(title)}</text>'
+        f'<line x1="{cx}" y1="32" x2="{cx}" y2="{height - 10}" stroke="#94a3b8" stroke-dasharray="3,3" />'
+        + "".join(bars)
+        + "</svg>"
+    )
+
+
+def _render_bloom_svg(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]], title: str) -> str:
+    width, height = 560, 260
+    pos: Dict[str, Tuple[int, int]] = {}
+    walls = [n for n in nodes if n["kind"] == "WALL"]
+    pacts = [n for n in nodes if n["kind"] == "PACT"]
+    seps = [n for n in nodes if n["kind"] == "SEP"]
+    for i, n in enumerate(seps):
+        pos[n["id"]] = (90, 46 + int((i + 0.5) * (height - 64) / max(1, len(seps))))
+    for i, n in enumerate(pacts):
+        pos[n["id"]] = (280, 46 + int((i + 0.5) * (height - 64) / max(1, len(pacts))))
+    for i, n in enumerate(walls):
+        pos[n["id"]] = (470, 46 + int((i + 0.5) * (height - 64) / max(1, len(walls))))
+    edge_svg = []
+    for e in edges:
+        if e["source"] in pos and e["target"] in pos:
+            x1, y1 = pos[e["source"]]
+            x2, y2 = pos[e["target"]]
+            edge_svg.append(f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#64748b" stroke-width="1.5" />')
+    node_svg = []
+    for n in nodes:
+        x, y = pos[n["id"]]
+        color = "#dc2626" if n["kind"] == "WALL" else ("#0284c7" if n["kind"] == "PACT" else "#0f766e")
+        node_svg.append(
+            f'<circle cx="{x}" cy="{y}" r="14" fill="{color}" />'
+            f'<text x="{x}" y="{y + 26}" font-size="10" text-anchor="middle" fill="#1e293b">{html.escape(n["label"][:18])}</text>'
+        )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="{html.escape(title)}">'
+        f'<rect width="{width}" height="{height}" fill="#f8fafc" rx="8" />'
+        f'<text x="12" y="22" font-size="13" font-weight="600" fill="#0f172a">{html.escape(title)}</text>'
+        + "".join(edge_svg)
+        + "".join(node_svg)
+        + "</svg>"
+    )
+
+
+def _render_rose_svg(vectors: List[Dict[str, Any]], title: str) -> str:
+    size = 260
+    cx = cy = size // 2
+    r_max = 90.0
+    n = max(1, len(vectors))
+    spokes: List[str] = [
+        f'<circle cx="{cx}" cy="{cy}" r="{r_max:.0f}" fill="none" stroke="#cbd5e1" />',
+        f'<circle cx="{cx}" cy="{cy}" r="{r_max * 0.5:.0f}" fill="none" stroke="#e2e8f0" stroke-dasharray="3,3" />',
+    ]
+    for i, v in enumerate(vectors):
+        ang = 2.0 * math.pi * i / n - math.pi / 2.0
+        mag = max(0.08, min(1.0, float(v["magnitude"])))
+        x2 = cx + math.cos(ang) * r_max * mag
+        y2 = cy + math.sin(ang) * r_max * mag
+        lx = cx + math.cos(ang) * (r_max + 18)
+        ly = cy + math.sin(ang) * (r_max + 18)
+        color = "#0d9488" if v["direction"] == "increase" else "#ea580c"
+        spokes.append(
+            f'<line x1="{cx}" y1="{cy}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{color}" stroke-width="3" stroke-linecap="round" />'
+            f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="9" text-anchor="middle" fill="#334155">{html.escape(v["sep"][:10])}</text>'
+        )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" width="{size}" height="{size}" role="img" aria-label="{html.escape(title)}">'
+        f'<rect width="{size}" height="{size}" fill="#f8fafc" rx="8" />'
+        f'<text x="12" y="20" font-size="12" font-weight="600" fill="#0f172a">{html.escape(title)}</text>'
+        + "".join(spokes)
+        + "</svg>"
+    )
+
+
+class ResonanceDebugger:
+    """Dual-mode Resonance Tracer supporting raw `.sepas` source and compiled `.sepc` seals."""
+
+    def __init__(
+        self,
+        module: CompiledModule,
+        mode: str = "compiled",
+        source_text: Optional[str] = None,
+        source_filename: Optional[str] = None,
+    ) -> None:
+        self.module = module
+        self.vm = SepasVM(module)
+        self.mode = mode  # "raw" or "compiled"
+        self.source_text = source_text
+        self.source_lines = source_text.splitlines() if source_text is not None else []
+        self.source_filename = source_filename or module.source_file
+        self.current_step_index = 0
+
+    @classmethod
+    def from_source(cls, source: str, filename: str = "<input>") -> "ResonanceDebugger":
+        """Construct a raw-source Resonance Tracer retaining `.sepas` lines and spans."""
+        mod, analysis = compile_sepas(source, filename=filename)
+        if not analysis.ok or mod is None:
+            msg = analysis.diagnostics.format_all(source)
+            raise ValueError(f"Could not compile raw SEPAS realm for debugging:\n{msg}")
+        return cls(mod, mode="raw", source_text=source, source_filename=filename)
+
+    @classmethod
+    def from_seal(cls, module_or_path: Union[CompiledModule, str, Path]) -> "ResonanceDebugger":
+        """Construct a compiled `.sepc` Resonance Tracer with zero `.sepas` dependency."""
+        if isinstance(module_or_path, CompiledModule):
+            mod = module_or_path
+        else:
+            mod = CompiledModule.load(Path(module_or_path))
+        return cls(mod, mode="compiled", source_text=None, source_filename=mod.source_file)
+
+    def _source_excerpt(self, line_no: int) -> Optional[str]:
+        if self.mode != "raw" or line_no <= 0 or line_no > len(self.source_lines):
+            return None
+        return self.source_lines[line_no - 1].strip()
+
+    def _upstream_slots(self, seed_slots: List[int]) -> Set[int]:
+        visited: Set[int] = set(seed_slots)
+        frontier = list(seed_slots)
+        while frontier:
+            sl = frontier.pop()
+            for p in self.module.pacts:
+                if p.explicit_slot == sl and p.rhs_chunk is not None:
+                    for dep in p.rhs_chunk.deps:
+                        if dep not in visited:
+                            visited.add(dep)
+                            frontier.append(dep)
+        return visited
+
+    def diagnose(self, overrides_display: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+        """Run full dual-mode Resonance & Causal Backtrace diagnosis."""
+        base = self.vm.run(overrides_display=overrides_display)
+        state = [float(base.values_si[s.name]) for s in self.module.seps]
+
+        violated_indices = [i for i, w in enumerate(base.wall_statuses) if w["violated"]]
+        if violated_indices:
+            focus_indices = violated_indices
+            focus_mode = "STRAIN_BACKTRACE"
+        elif base.wall_statuses:
+            tightest = min(range(len(base.wall_statuses)), key=lambda i: base.wall_statuses[i]["margin_display"])
+            focus_indices = [tightest]
+            focus_mode = "SAFETY_MARGIN_SENSITIVITY"
+        else:
+            focus_indices = []
+            focus_mode = "EQUILIBRIUM_HEALTHY"
+
+        blame_scores: Dict[int, float] = {}
+        blame_direction: Dict[int, str] = {}
+        focus_walls: List[Dict[str, Any]] = []
+
+        for widx in focus_indices:
+            cw = self.module.walls[widx]
+            ws = base.wall_statuses[widx]
+            fw: Dict[str, Any] = {
+                "wall_id": cw.wall_id,
+                "reason": cw.reason,
+                "chunk_name": cw.constraint_chunk.name,
+                "violated": ws["violated"],
+                "margin_display": round(float(ws["margin_display"]), 4),
+                "unit": ws["display_unit"],
+                "line": cw.line,
+                "attribution": f"{self.source_filename}:{cw.line}" if (self.mode == "raw" and cw.line > 0) else f"@{cw.constraint_chunk.name}:0",
+            }
+            ex = self._source_excerpt(cw.line)
+            if ex is not None:
+                fw["source_line"] = ex
+            focus_walls.append(fw)
+
+            g0 = execute_chunk(cw.constraint_chunk, state)
+            upstream = self._upstream_slots(cw.constraint_chunk.deps)
+
+            for sl in sorted(upstream):
+                sep = self.module.seps[sl]
+                base_val = state[sl]
+                scale = max(abs(base_val), abs(sep.unit_scale), 1.0)
+                eps = scale * 1e-4
+
+                st_plus = state.copy()
+                st_plus[sl] += eps
+                for _ in range(3):
+                    for p in self.module.pacts:
+                        if p.explicit_slot is not None and p.rhs_chunk is not None and p.explicit_slot != sl:
+                            st_plus[p.explicit_slot] = execute_chunk(p.rhs_chunk, st_plus)
+
+                g_plus = execute_chunk(cw.constraint_chunk, st_plus)
+                dg_dx = (g_plus - g0) / eps
+                impact = abs(dg_dx) * scale
+                if impact > 1e-12:
+                    blame_scores[sl] = blame_scores.get(sl, 0.0) + impact
+                    blame_direction[sl] = "decrease" if dg_dx > 0 else "increase"
+
+        total_impact = sum(blame_scores.values()) or 1.0
+        causal_chain: List[Dict[str, Any]] = []
+        for sl, imp in sorted(blame_scores.items(), key=lambda kv: kv[1], reverse=True):
+            sep = self.module.seps[sl]
+            pct = round(100.0 * imp / total_impact, 1)
+            entry: Dict[str, Any] = {
+                "slot": sl,
+                "sep": sep.name,
+                "mode": sep.mode,
+                "current_value": round(float(base.values_display[sep.name]), 4),
+                "unit": sep.unit_name,
+                "blame_percent": pct,
+                "helpful_direction": blame_direction.get(sl, "adjust"),
+                "line": sep.line,
+                "attribution": f"{self.source_filename}:{sep.line}" if (self.mode == "raw" and sep.line > 0) else f"@slot:{sl}",
+            }
+            ex = self._source_excerpt(sep.line)
+            if ex is not None:
+                entry["source_line"] = ex
+            causal_chain.append(entry)
+
+        auto_heal_plans = self.auto_heal(max_seps=3, max_plans=5) if base.is_strained else []
+        auto_heal = auto_heal_plans[0] if auto_heal_plans else None
+
+        chunk_health: List[Dict[str, Any]] = []
+        for p, ps in zip(self.module.pacts, base.pact_statuses):
+            chunk_health.append({
+                "chunk": p.residual_chunk.name,
+                "kind": "PACT",
+                "status": "SAFE" if ps["satisfied"] else "STRAINED",
+                "ops": len(p.residual_chunk.instructions),
+                "detail": f"{p.lhs_label} ≡ {p.rhs_label}",
+                "line": p.line,
+            })
+        for w, ws in zip(self.module.walls, base.wall_statuses):
+            st_lbl = "STRAINED" if ws["violated"] else ("TIGHT" if ws["uncertainty_hazard"] else "SAFE")
+            chunk_health.append({
+                "chunk": w.constraint_chunk.name,
+                "kind": "WALL",
+                "status": st_lbl,
+                "ops": len(w.constraint_chunk.instructions),
+                "detail": f"{w.reason} (margin {ws['margin_display']:.4g} {ws['display_unit']})",
+                "line": w.line,
+            })
+
+        return {
+            "realm_name": self.module.realm_name,
+            "mode": self.mode,
+            "focus_mode": focus_mode,
+            "is_strained": base.is_strained,
+            "focus_walls": focus_walls,
+            "causal_chain": causal_chain,
+            "auto_heal": auto_heal,
+            "auto_heal_plans": auto_heal_plans,
+            "causal_bloom": self.causal_bloom(),
+            "convergence_trace": self.convergence_trace(),
+            "chunk_health": chunk_health,
+            "binary_info": inspect_binary(self.module),
+            "vm_result": base.to_dict(),
+        }
+
+    def auto_heal(self, max_seps: int = 3, max_plans: int = 5) -> List[Dict[str, Any]]:
+        """Search 1-Sep, 2-Sep, and 3-Sep coordinated repairs directly on `.sepc` (C1, C9)."""
+        base = self.vm.run()
+        if not base.is_strained:
+            return []
+        plans: List[Dict[str, Any]] = []
+        candidates = [s for s in self.module.seps if s.mode != "derived"]
+        # Rank candidates by sensitivity to wall margin
+        ranked: List[Tuple[float, Any, float]] = []
+        base_margin = min((float(w["margin_display"]) for w in base.wall_statuses), default=0.0)
+        for s in candidates:
+            cur = float(base.values_display[s.name])
+            span = max(abs(cur), 10.0)
+            eps = span * 0.05
+            rp = self.vm.run(overrides_display={s.name: cur + eps})
+            rn = self.vm.run(overrides_display={s.name: cur - eps})
+            mp = min((float(w["margin_display"]) for w in rp.wall_statuses), default=0.0)
+            mn = min((float(w["margin_display"]) for w in rn.wall_statuses), default=0.0)
+            sign = 1.0 if mp >= mn else -1.0
+            gain = max(mp - base_margin, mn - base_margin, 0.0)
+            ranked.append((gain, s, sign))
+        ranked.sort(key=lambda t: (-t[0], t[1].slot))
+
+        def _make_plan(changes: List[Dict[str, Any]]) -> Dict[str, Any]:
+            total_disp = sum(abs(c["relative_shift"]) for c in changes)
+            snippet_lines = [
+                f"  ◎ {c['sep']}  in {c['unit']}  fixed {c['to_value']:g}"
+                for c in changes
+            ]
+            primary = changes[0]
+            summary = (
+                f"Adjusting '@{primary['slot']} {primary['sep']}' from {primary['from_value']:.4g} to {primary['to_value']:.4g} {primary['unit']} "
+                "resolves all WALL violations and restores STASIS."
+                if len(changes) == 1
+                else f"Coordinated {len(changes)}-Sep adjustment restores STASIS with zero WALL violations."
+            )
+            return {
+                "arity": len(changes),
+                "sep": primary["sep"],
+                "slot": primary["slot"],
+                "from_value": primary["from_value"],
+                "to_value": primary["to_value"],
+                "delta": primary["delta"],
+                "unit": primary["unit"],
+                "total_displacement": round(total_disp, 6),
+                "changes": changes,
+                "sepas_snippet": "\n".join(snippet_lines),
+                "summary": summary,
+            }
+
+        # 1-Sep repairs
+        for _g, s, sign in ranked:
+            cur = float(base.values_display[s.name])
+            span = max(abs(cur), 10.0)
+            for frac in (0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0):
+                cand = cur + sign * span * frac
+                res = self.vm.run(overrides_display={s.name: cand})
+                if not res.is_strained:
+                    plans.append(_make_plan([{
+                        "slot": s.slot,
+                        "sep": s.name,
+                        "unit": s.unit_name,
+                        "from_value": round(cur, 4),
+                        "to_value": round(cand, 4),
+                        "delta": round(cand - cur, 4),
+                        "relative_shift": frac,
+                    }]))
+                    break
+            if len(plans) >= max_plans:
+                return sorted(plans, key=lambda p: (p["arity"], p["total_displacement"]))[:max_plans]
+
+        # 2-Sep and 3-Sep coordinated repairs if needed
+        top = ranked[: min(5, len(ranked))]
+        for arity in range(2, min(max_seps, len(top)) + 1):
+            if len(plans) >= max_plans:
+                break
+            for combo in itertools.combinations(top, arity):
+                for frac in (0.15, 0.3, 0.5, 0.75):
+                    ov: Dict[str, float] = {}
+                    ch_list: List[Dict[str, Any]] = []
+                    for _g, s, sign in combo:
+                        cur = float(base.values_display[s.name])
+                        span = max(abs(cur), 10.0)
+                        cand = cur + sign * span * frac
+                        ov[s.name] = cand
+                        ch_list.append({
+                            "slot": s.slot,
+                            "sep": s.name,
+                            "unit": s.unit_name,
+                            "from_value": round(cur, 4),
+                            "to_value": round(cand, 4),
+                            "delta": round(cand - cur, 4),
+                            "relative_shift": frac,
+                        })
+                    if not self.vm.run(overrides_display=ov).is_strained:
+                        plans.append(_make_plan(ch_list))
+                        break
+                if len(plans) >= max_plans:
+                    break
+
+        return sorted(plans, key=lambda p: (p["arity"], p["total_displacement"]))[:max_plans]
+
+    def what_if(self, sep_name: str, new_value_display: float) -> Dict[str, Any]:
+        before = self.vm.run()
+        after = self.vm.run(overrides_display={sep_name: new_value_display})
+        ripples: List[Dict[str, Any]] = []
+        for s in self.module.seps:
+            v0 = before.values_display[s.name]
+            v1 = after.values_display[s.name]
+            if abs(v1 - v0) > 1e-6:
+                ripples.append({
+                    "sep": s.name,
+                    "before": round(v0, 4),
+                    "after": round(v1, 4),
+                    "delta": round(v1 - v0, 4),
+                    "unit": s.unit_name,
+                })
+        wall_deltas = [
+            {
+                "reason": w0["reason"],
+                "margin_before": round(float(w0["margin_display"]), 4),
+                "margin_after": round(float(w1["margin_display"]), 4),
+                "violated_before": w0["violated"],
+                "violated_after": w1["violated"],
+                "unit": w0["display_unit"],
+            }
+            for w0, w1 in zip(before.wall_statuses, after.wall_statuses)
+        ]
+        return {
+            "perturbed_sep": sep_name,
+            "new_value": new_value_display,
+            "strained_before": before.is_strained,
+            "strained_after": after.is_strained,
+            "healed": before.is_strained and not after.is_strained,
+            "ripples": ripples,
+            "wall_deltas": wall_deltas,
+        }
+
+    def what_if_matrix(
+        self,
+        sep_a: str,
+        vals_a: List[float],
+        sep_b: str,
+        vals_b: List[float],
+    ) -> Dict[str, Any]:
+        """Batch 2D counterfactual What-If Matrix with strain/margin heatmap data (C5)."""
+        cells: List[List[Dict[str, Any]]] = []
+        for va in vals_a:
+            row: List[Dict[str, Any]] = []
+            for vb in vals_b:
+                r = self.vm.run(overrides_display={sep_a: float(va), sep_b: float(vb)})
+                margin = min((float(w["margin_display"]) for w in r.wall_statuses), default=0.0)
+                row.append({
+                    "a": round(float(va), 4),
+                    "b": round(float(vb), 4),
+                    "is_strained": r.is_strained,
+                    "min_wall_margin": round(margin, 4),
+                })
+            cells.append(row)
+        return {
+            "sep_a": sep_a,
+            "vals_a": [round(float(v), 4) for v in vals_a],
+            "sep_b": sep_b,
+            "vals_b": [round(float(v), 4) for v in vals_b],
+            "matrix": cells,
+        }
+
+    def tornado(self, wall_id: Optional[str] = None) -> Dict[str, Any]:
+        """Sensitivity Tornado ranking across all Walls + inline SVG (C3)."""
+        sens = self.vm.run_sensitivity(target_name=None)
+        ranking = sens["ranking"]
+        title = f"Tornado Trace — {self.module.realm_name}" + (f" ({wall_id})" if wall_id else "")
+        return {
+            "realm_name": self.module.realm_name,
+            "wall_id": wall_id,
+            "ranking": ranking,
+            "svg": _render_tornado_svg(ranking, title),
+        }
+
+    def causal_bloom(self, wall_id: Optional[str] = None) -> Dict[str, Any]:
+        """Directed causal propagation graph (Sep -> Pact -> Wall) + inline SVG (C4)."""
+        nodes: List[Dict[str, Any]] = []
+        edges: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for w in self.module.walls:
+            if wall_id and w.wall_id != wall_id:
+                continue
+            wid = f"wall:{w.wall_id}"
+            if wid not in seen:
+                nodes.append({"id": wid, "kind": "WALL", "label": w.reason})
+                seen.add(wid)
+            for sl in w.constraint_chunk.deps:
+                sid = f"sep:{sl}"
+                sep = self.module.seps[sl]
+                if sid not in seen:
+                    nodes.append({"id": sid, "kind": "SEP", "label": sep.name})
+                    seen.add(sid)
+                for p in self.module.pacts:
+                    if p.explicit_slot == sl:
+                        pid = f"pact:{p.residual_chunk.name}"
+                        if pid not in seen:
+                            nodes.append({"id": pid, "kind": "PACT", "label": p.lhs_label})
+                            seen.add(pid)
+                        edges.append({"source": pid, "target": wid})
+                        if p.rhs_chunk is not None:
+                            for dsl in p.rhs_chunk.deps:
+                                dsid = f"sep:{dsl}"
+                                if dsid not in seen:
+                                    nodes.append({"id": dsid, "kind": "SEP", "label": self.module.seps[dsl].name})
+                                    seen.add(dsid)
+                                edges.append({"source": dsid, "target": pid})
+                edges.append({"source": sid, "target": wid})
+        return {
+            "realm_name": self.module.realm_name,
+            "nodes": nodes,
+            "edges": edges,
+            "svg": _render_bloom_svg(nodes, edges, f"Causal Bloom — {self.module.realm_name}"),
+        }
+
+    def worst_case_search(self, seed: int = 0, budget: int = 64) -> Dict[str, Any]:
+        """Deterministic adversarial search within declared ± bounds for tightest Wall margin (C6)."""
+        rng = random.Random(int(seed))
+        base = self.vm.run()
+        unc_seps = [s for s in self.module.seps if (s.si_uncertainty or 0.0) > 0.0 and s.mode != "derived"]
+        if not unc_seps:
+            unc_seps = [s for s in self.module.seps if s.mode == "tunable"]
+        best_margin = min((float(w["margin_display"]) for w in base.wall_statuses), default=0.0)
+        best_ov: Dict[str, float] = {}
+        best_strained = base.is_strained
+        for _ in range(max(1, int(budget))):
+            ov: Dict[str, float] = {}
+            for s in unc_seps:
+                mu = float(base.values_display[s.name])
+                rad = abs(float(s.from_si(s.si_uncertainty or 0.0, is_delta=True)))
+                if rad <= 1e-12:
+                    rad = max(abs(mu) * 0.1, 1.0)
+                ov[s.name] = mu + rng.uniform(-rad, rad)
+            r = self.vm.run(overrides_display=ov)
+            m = min((float(w["margin_display"]) for w in r.wall_statuses), default=0.0)
+            if m < best_margin:
+                best_margin = m
+                best_ov = {k: round(v, 6) for k, v in ov.items()}
+                best_strained = r.is_strained
+        return {
+            "realm_name": self.module.realm_name,
+            "seed": int(seed),
+            "budget": int(budget),
+            "worst_margin": round(best_margin, 6),
+            "is_strained": best_strained,
+            "adversarial_overrides": best_ov,
+        }
+
+    def gradient_rose(self, wall_id: Optional[str] = None) -> Dict[str, Any]:
+        """Per-Wall polar Gradient Rose showing direction of cheapest relief (C7)."""
+        sens = self.tornado(wall_id=wall_id)["ranking"]
+        max_s = max((r["sensitivity"] for r in sens), default=1.0) or 1.0
+        vectors = [
+            {
+                "sep": r["sep"],
+                "slot": r["slot"],
+                "direction": r["helpful_direction"],
+                "magnitude": round(r["sensitivity"] / max_s, 4),
+            }
+            for r in sens[:10]
+        ]
+        return {
+            "realm_name": self.module.realm_name,
+            "wall_id": wall_id,
+            "vectors": vectors,
+            "svg": _render_rose_svg(vectors, f"Gradient Rose — {self.module.realm_name}"),
+        }
+
+    def convergence_trace(self) -> Dict[str, Any]:
+        """Return Equilibrator Vitals convergence telemetry trace (C8)."""
+        return self.vm.run_vitals()
+
+    def apply_repair_to_source(self, plan: Dict[str, Any]) -> Optional[str]:
+        """Return a copy of the raw `.sepas` realm with the Auto-Heal repair applied (C9)."""
+        if self.source_text is None:
+            return None
+        lines = self.source_text.splitlines()
+        out_lines = list(lines)
+        for ch in plan.get("changes", []):
+            sname = ch["sep"]
+            val = ch["to_value"]
+            unit = ch["unit"]
+            replaced = False
+            for idx, ln in enumerate(out_lines):
+                if sname in ln and ("◎" in ln or "@" in ln):
+                    out_lines[idx] = f"  ◎ {sname}  in {unit}  fixed {val:g}  -- auto-healed"
+                    replaced = True
+                    break
+            if not replaced:
+                out_lines.append(f"  ◎ {sname}  in {unit}  fixed {val:g}  -- auto-healed")
+        return "\n".join(out_lines) + "\n"
+
+    def export_pulse_record(self) -> Dict[str, Any]:
+        """Export a self-contained JSON + SVG Resonance Report (Pulse Record, C10)."""
+        diag = self.diagnose()
+        tor = self.tornado()
+        bloom = self.causal_bloom()
+        rose = self.gradient_rose()
+        return {
+            "report_type": "SEPAS_PULSE_RECORD_V2",
+            "mode": self.mode,
+            "realm_name": self.module.realm_name,
+            "is_strained": diag["is_strained"],
+            "focus_mode": diag["focus_mode"],
+            "causal_chain": diag["causal_chain"],
+            "auto_heal_plans": diag["auto_heal_plans"],
+            "convergence_trace": diag["convergence_trace"],
+            "svgs": {
+                "tornado": tor["svg"],
+                "causal_bloom": bloom["svg"],
+                "gradient_rose": rose["svg"],
+            },
+        }
+
+    def interactive_session(
+        self,
+        stdin: Optional[IO[str]] = None,
+        stdout: Optional[IO[str]] = None,
+    ) -> int:
+        """Interactive dual-mode Resonance Tracer shell (works in raw & compiled mode)."""
+        inp = stdin if stdin is not None else sys.stdin
+        out = stdout if stdout is not None else sys.stdout
+        out.write(f"SEPAS Resonance Tracer v{__version__} [{self.mode.upper()} MODE] — {self.module.realm_name}\n")
+        out.write("Commands: inspect, blame, heal, whatif <SEP> <VAL>, worst, tornado, bloom, rose, trace, step, export, help, quit\n")
+        diag = self.diagnose()
+        chunks = diag["chunk_health"]
+        while True:
+            out.write(f"sepas-debug[{self.mode}]> ")
+            out.flush()
+            line = inp.readline()
+            if not line:
+                break
+            parts = line.strip().split()
+            if not parts:
+                continue
+            cmd = parts[0].lower()
+            if cmd in {"quit", "exit", "q"}:
+                out.write("Session closed.\n")
+                break
+            if cmd == "help":
+                out.write("inspect | blame | heal | whatif <SEP> <VAL> | worst | tornado | bloom | rose | trace | step | export | quit\n")
+            elif cmd == "inspect":
+                bi = diag["binary_info"]
+                out.write(f"Realm: {bi['realm_name']} | Mode: {self.mode} | Bytes: {bi['size_bytes']} | Pulses: {bi['total_instructions']}\n")
+            elif cmd == "blame":
+                for c in diag["causal_chain"]:
+                    out.write(f"  {c['attribution']} {c['sep']}: {c['blame_percent']:.1f}% ({c['helpful_direction']})\n")
+                if not diag["causal_chain"]:
+                    out.write("  No active strain blame.\n")
+            elif cmd == "heal":
+                plans = self.auto_heal()
+                if plans:
+                    out.write(f"  Plan 1 ({plans[0]['arity']}-Sep): {plans[0]['summary']}\n")
+                    out.write(plans[0]["sepas_snippet"] + "\n")
+                else:
+                    out.write("  Realm is healthy — no repair needed.\n")
+            elif cmd == "whatif" and len(parts) >= 3:
+                try:
+                    wi = self.what_if(parts[1], float(parts[2]))
+                    out.write(f"  What-If {parts[1]}={parts[2]} -> strained={wi['strained_after']}, healed={wi['healed']}\n")
+                except ValueError:
+                    out.write("  Usage: whatif <SEP> <NUMBER>\n")
+            elif cmd == "worst":
+                wc = self.worst_case_search()
+                out.write(f"  Worst margin: {wc['worst_margin']} (strained={wc['is_strained']})\n")
+            elif cmd == "tornado":
+                t = self.tornado()
+                out.write(f"  Tornado ranked {len(t['ranking'])} Sep(s).\n")
+            elif cmd == "bloom":
+                b = self.causal_bloom()
+                out.write(f"  Causal Bloom: {len(b['nodes'])} nodes, {len(b['edges'])} edges.\n")
+            elif cmd == "rose":
+                r = self.gradient_rose()
+                out.write(f"  Gradient Rose: {len(r['vectors'])} relief vectors.\n")
+            elif cmd == "trace":
+                v = self.convergence_trace()
+                out.write(f"  Vitals digest={v['digest'][:16]} converged={v['converged']}\n")
+            elif cmd == "step":
+                if chunks:
+                    c = chunks[self.current_step_index % len(chunks)]
+                    self.current_step_index += 1
+                    loc = f"{self.source_filename}:{c['line']}" if (self.mode == "raw" and c.get("line", 0) > 0) else f"@{c['chunk']}"
+                    out.write(f"  [{c['status']}] {loc} {c['kind']} {c['detail']}\n")
+                else:
+                    out.write("  No chunks to step.\n")
+            elif cmd == "export":
+                rep = self.export_pulse_record()
+                out.write(f"  Pulse Record ready: {rep['report_type']} ({len(rep['svgs'])} SVGs)\n")
+            else:
+                out.write(f"  Unknown command '{cmd}'. Type 'help'.\n")
+        return 0
+
+
+def main_debug(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="sepas-debug",
+        description="sepas-debug — Dual-Mode SEPAS Resonance Tracer (raw .sepas and compiled .sepc)",
+    )
+    p.add_argument("--version", action="version", version=f"sepas-debug {__version__}")
+    p.add_argument("target", nargs="?", help="Input .sepas source file or compiled .sepc Harmonic Seal")
+    p.add_argument("--diff", nargs=2, metavar=("OLD_SEPC", "NEW_SEPC"), help="Compare two compiled .sepc seals")
+    p.add_argument("--what-if", nargs=2, metavar=("SEP", "VALUE"), help="Counterfactual Sep perturbation")
+    p.add_argument("--worst-case", action="store_true", help="Run deterministic worst-case search within ± bounds")
+    p.add_argument("--auto-heal", action="store_true", help="Compute 1/2/3-Sep coordinated repair plans")
+    p.add_argument("--interactive", action="store_true", help="Launch interactive dual-mode Resonance Tracer prompt")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = p.parse_args(argv)
+
+    if args.diff:
+        old_m = CompiledModule.load(Path(args.diff[0]))
+        new_m = CompiledModule.load(Path(args.diff[1]))
+        out = diff_seals(old_m, new_m)
+        if args.json:
+            print(json.dumps(out, indent=2, sort_keys=True))
+        else:
+            print(f"=== SEPAS SEAL DIFF: {out['old_realm']} -> {out['new_realm']} ({out['classification']}) ===")
+            print(f"Bytes: {out['bytes_before']} -> {out['bytes_after']} ({out['bytes_delta']:+d})")
+        return 0
+
+    if not args.target:
+        p.error("Provide a .sepas or .sepc target file (or use --diff OLD NEW).")
+
+    tp = Path(args.target)
+    if not tp.is_file():
+        print(f"ERROR: Target file not found: {tp}", file=sys.stderr)
+        return 2
+
+    if tp.suffix == ".sepas":
+        dbg = ResonanceDebugger.from_source(tp.read_text(encoding="utf-8"), filename=str(tp))
+    else:
+        dbg = ResonanceDebugger.from_seal(tp)
+
+    if args.interactive:
+        return dbg.interactive_session()
+
+    if args.what_if:
+        out = dbg.what_if(args.what_if[0], float(args.what_if[1]))
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"=== SEPAS WHAT-IF RIPPLE ({args.what_if[0]} = {args.what_if[1]}) ===")
+            print(f"Strained: {out['strained_before']} -> {out['strained_after']} (Healed: {out['healed']})")
+        return 0
+
+    if args.worst_case:
+        wc = dbg.worst_case_search()
+        print(json.dumps(wc, indent=2, sort_keys=True) if args.json else f"WORST CASE margin={wc['worst_margin']} strained={wc['is_strained']}")
+        return 0
+
+    if args.auto_heal:
+        plans = dbg.auto_heal()
+        print(json.dumps({"plans": plans}, indent=2) if args.json else "\n".join(pl["summary"] for pl in plans))
+        return 0
+
+    diag = dbg.diagnose()
+    if args.json:
+        print(json.dumps(diag, indent=2))
+        return 0
+
+    header = "SEPAS RESONANCE DEBUGGER (.sepas raw)" if dbg.mode == "raw" else "SEPAS RESONANCE DEBUGGER (.sepc)"
+    print(f"=== {header}: {diag['realm_name']} ===")
+    print(f"Mode:   {diag['focus_mode']}  |  Strained: {diag['is_strained']}")
+    print(f"Binary: {diag['binary_info']['size_bytes']} bytes  |  {diag['binary_info']['total_instructions']} bytecode ops")
+    if diag["causal_chain"]:
+        print("\nCausal Blame Ranking (No line-by-line stepping needed):")
+        for c in diag["causal_chain"]:
+            bar = "█" * max(1, int(c["blame_percent"] / 5))
+            print(f"  @{c['slot']:02d} {c['sep']:22s} {c['blame_percent']:5.1f}% {bar:<20s} ({c['helpful_direction']} helps safety)")
+    if diag["auto_heal"]:
+        print(f"\nAUTO-HEAL SUGGESTION:\n  ★ {diag['auto_heal']['summary']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main_debug())

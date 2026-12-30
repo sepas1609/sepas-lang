@@ -1,0 +1,18 @@
+-- SEPAS Standard Library: Food Cold-Chain & Fermentation (v2.0)
+REALM   Std_Food
+  DOMAIN   food-process
+  PROFILE  SEPIS
+
+  PUBLIC ◎ Storage_Temp_C     in celsius             tunable 0 to 12
+  PUBLIC ◎ Chiller_Power_W    in watts               tunable 50 to 1200
+  PUBLIC ◎ Spoilage_Limit_C   in celsius             fixed 8.0
+  PUBLIC ◎ Base_Shelf_Days    in days                fixed 14.0
+  PUBLIC ◎ Decay_Rate_DayK    in days per kelvin     fixed 0.8
+  PUBLIC ◎ Zero_Ref_C         in celsius             fixed 0.0
+  PUBLIC ◎ Shelf_Life_Days    in days                derived
+
+  PACT
+    Shelf_Life_Days  ≡  Base_Shelf_Days - (Storage_Temp_C - Zero_Ref_C) * Decay_Rate_DayK
+
+  WALL
+    ⊘ Storage_Temp_C above Spoilage_Limit_C  because cold_chain_breach

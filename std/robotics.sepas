@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Robotics Actuator & Torque (v2.0)
+REALM   Std_Robotics
+  DOMAIN   robotics-control
+  PROFILE  SEPAX
+
+  PUBLIC ◎ Motor_Current_A    in amps                tunable 0.1 to 25
+  PUBLIC ◎ Torque_Const       in newton per amp      fixed 0.45
+  PUBLIC ◎ Joint_Torque_N     in newtons             derived
+  PUBLIC ◎ Gear_Efficiency    in ratio               fixed 0.92
+
+  PACT
+    Joint_Torque_N  ≡  Motor_Current_A * Torque_Const * Gear_Efficiency
+
+  WALL
+    ⊘ Joint_Torque_N above 12 newtons  because gearbox_yield_limit

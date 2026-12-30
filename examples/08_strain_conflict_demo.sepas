@@ -1,0 +1,23 @@
+-- Flagship Realm 08: Deliberately Over-Constrained Realm (Strain Report Demonstration)
+REALM   Cryo_Tank_Conflict_Demo
+  DOMAIN      cryogenic-propulsion
+  PROFILE     SEPAX
+  AUTHOR      SEPAS Safety Verification Suite
+
+  ◎ Ambient_Heat_Leak   in watts                fixed 420.0
+  ◎ Cryocooler_Power    in watts                tunable 0 to 250
+  ◎ Net_Heat_In         in watts                derived
+
+  PACT
+    Net_Heat_In         ≡   Ambient_Heat_Leak - Cryocooler_Power
+
+  WALL
+    ⊘ Net_Heat_In above 100 watts               because propellant_boiloff_limit
+    ⊘ Cryocooler_Power above 250 watts          because bus_breaker_limit
+
+  STASIS
+    ✦ Net_Heat_In       minimized               primary
+
+  PROBE Verify_Strain_Detected
+    WHAT IF Ambient_Heat_Leak is 420.0 watts
+    EXPECT strain

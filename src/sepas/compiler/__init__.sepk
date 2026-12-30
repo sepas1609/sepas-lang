@@ -1,0 +1,21 @@
+"""SEPAS Standalone Native Compiler (`sepasc`) & Bytecode VM (`sepas-vm`)."""
+
+from sepas.compiler.bytecode import BytecodeChunk, CompiledModule, OpCode, disassemble
+from sepas.compiler.codegen import CompilationError, compile_sepas
+from sepas.compiler.debugger import ResonanceDebugger, diff_seals, inspect_binary
+from sepas.compiler.vm import SepasVM, VMRunResult, execute_chunk
+
+__all__ = [
+    "BytecodeChunk",
+    "CompiledModule",
+    "OpCode",
+    "disassemble",
+    "CompilationError",
+    "compile_sepas",
+    "SepasVM",
+    "VMRunResult",
+    "execute_chunk",
+    "ResonanceDebugger",
+    "diff_seals",
+    "inspect_binary",
+]

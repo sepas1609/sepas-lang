@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Propulsion Chamber & Nozzle (v2.0)
+REALM   Std_Propulsion
+  DOMAIN   aerospace-propulsion
+  PROFILE  SEPAX
+
+  PUBLIC ◎ Propellant_Flow    in kg per second       tunable 1 to 50
+  PUBLIC ◎ Specific_Impulse   in seconds             fixed 310.0
+  PUBLIC ◎ Gravity_Ref        in meters per s^2      fixed 9.80665
+  PUBLIC ◎ Thrust_N           in newtons             derived
+
+  PACT
+    Thrust_N  ≡  Propellant_Flow * Specific_Impulse * Gravity_Ref
+
+  WALL
+    ⊘ Thrust_N above 180000 newtons  because nozzle_structural_limit

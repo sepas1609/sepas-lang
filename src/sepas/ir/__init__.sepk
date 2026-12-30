@@ -1,0 +1,910 @@
+"""Phenomenon Graph Intermediate Representation (PGIR) & Symbolic Auto-Diff Engine."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from sepas.core.sepas_math import SepasSymExpr, SepasSymMatrix, parse_sepas_expr
+
+from sepas.analyzer import AnalysisResult, ResolvedSep, analyze_source
+from sepas.parser.ast_nodes import (
+    BinaryExpr,
+    CallExpr,
+    Condition,
+    Expr,
+    IdentExpr,
+    NumberExpr,
+    UnaryExpr,
+)
+from sepas.units import UNIT_DIMENSIONLESS, Unit, parse_unit
+
+
+@dataclass
+class SepNode:
+    name: str
+    realm: str
+    unit_name: str
+    unit_dim: Tuple[int, ...]
+    unit_scale: float
+    unit_offset: float
+    mode: str  # sensed_live, measured, tunable, fixed, derived, observed
+    frame: Optional[str] = None
+    si_low: Optional[float] = None
+    si_high: Optional[float] = None
+    si_nominal: Optional[float] = None
+    si_uncertainty: float = 0.0
+    confidence_percent: float = 95.0
+    line: int = 0
+
+    def to_si(self, val: float, is_delta: bool = False) -> float:
+        if is_delta or abs(self.unit_offset) == 0.0:
+            return val * self.unit_scale
+        return val * self.unit_scale + self.unit_offset
+
+    def from_si(self, val_si: float, is_delta: bool = False) -> float:
+        if is_delta or abs(self.unit_offset) == 0.0:
+            return val_si / self.unit_scale
+        return (val_si - self.unit_offset) / self.unit_scale
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "realm": self.realm,
+            "unit_name": self.unit_name,
+            "unit_dim": list(self.unit_dim),
+            "unit_scale": self.unit_scale,
+            "unit_offset": self.unit_offset,
+            "mode": self.mode,
+            "frame": self.frame,
+            "si_low": self.si_low,
+            "si_high": self.si_high,
+            "si_nominal": self.si_nominal,
+            "si_uncertainty": self.si_uncertainty,
+            "confidence_percent": self.confidence_percent,
+            "line": self.line,
+        }
+
+
+@dataclass
+class SwayEdge:
+    source_expr: str
+    source_vars: List[str]
+    direction: int  # +1 for ↗, -1 for ↘
+    target: str
+    strength_expr: str = "1.0"
+    lag_seconds: float = 0.0
+    learned_from: Optional[str] = None
+    learned_bounds: Optional[Tuple[float, float]] = None
+    across_field: Optional[str] = None
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "source_expr": self.source_expr,
+            "source_vars": self.source_vars,
+            "direction": self.direction,
+            "target": self.target,
+            "strength_expr": self.strength_expr,
+            "lag_seconds": self.lag_seconds,
+            "learned_from": self.learned_from,
+            "learned_bounds": list(self.learned_bounds) if self.learned_bounds else None,
+            "across_field": self.across_field,
+            "line": self.line,
+        }
+
+
+@dataclass
+class PactEdge:
+    lhs_expr: str
+    rhs_expr: str
+    residual_expr: str  # lhs - rhs == 0 in canonical SI
+    kind: str  # 'identity' or 'bidirectional'
+    explicit_target: Optional[str] = None
+    by_expr: Optional[str] = None
+    vars_involved: List[str] = field(default_factory=list)
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "lhs_expr": self.lhs_expr,
+            "rhs_expr": self.rhs_expr,
+            "residual_expr": self.residual_expr,
+            "kind": self.kind,
+            "explicit_target": self.explicit_target,
+            "by_expr": self.by_expr,
+            "vars_involved": self.vars_involved,
+            "line": self.line,
+        }
+
+
+@dataclass
+class WallConstraint:
+    """Hard invariant g(x) <= 0 in canonical SI."""
+    id: str
+    expr_str: str  # g(x) <= 0
+    lhs_str: str
+    op: str  # 'below', 'above', 'at least', 'at most'
+    rhs_str: str
+    reason: str
+    vars_involved: List[str] = field(default_factory=list)
+    display_unit: str = "unitless"
+    display_scale: float = 1.0
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "expr_str": self.expr_str,
+            "lhs_str": self.lhs_str,
+            "op": self.op,
+            "rhs_str": self.rhs_str,
+            "reason": self.reason,
+            "vars_involved": self.vars_involved,
+            "display_unit": self.display_unit,
+            "display_scale": self.display_scale,
+            "line": self.line,
+        }
+
+
+@dataclass
+class StasisObjective:
+    target: str
+    goal_kind: str  # 'near', 'below', 'above', 'minimized', 'maximized'
+    target_si: Optional[float]
+    priority: str  # 'primary', 'secondary', 'tertiary', 'balanced'
+    weight: float = 1.0
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "target": self.target,
+            "goal_kind": self.goal_kind,
+            "target_si": self.target_si,
+            "priority": self.priority,
+            "weight": self.weight,
+            "line": self.line,
+        }
+
+
+@dataclass
+class PassRegime:
+    regime_name: str
+    condition_lhs: str
+    op: str
+    threshold_si: float
+    transition_width_si: float
+    actions: List[Dict[str, str]] = field(default_factory=list)
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "regime_name": self.regime_name,
+            "condition_lhs": self.condition_lhs,
+            "op": self.op,
+            "threshold_si": self.threshold_si,
+            "transition_width_si": self.transition_width_si,
+            "actions": self.actions,
+            "line": self.line,
+        }
+
+
+@dataclass
+class RhythmForcing:
+    target: str
+    kind: str  # 'periodic' or 'drift'
+    period_s: float = 3600.0
+    amplitude_si: float = 0.0
+    baseline_si: float = 0.0
+    phase: float = 0.0
+    drift_per_s: float = 0.0
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "target": self.target,
+            "kind": self.kind,
+            "period_s": self.period_s,
+            "amplitude_si": self.amplitude_si,
+            "baseline_si": self.baseline_si,
+            "phase": self.phase,
+            "drift_per_s": self.drift_per_s,
+            "line": self.line,
+        }
+
+
+@dataclass
+class ReactionLaw:
+    lhs: List[Tuple[float, str]]
+    rhs: List[Tuple[float, str]]
+    rate_expr: Optional[str] = None
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "lhs": [[c, s] for c, s in self.lhs],
+            "rhs": [[c, s] for c, s in self.rhs],
+            "rate_expr": self.rate_expr,
+            "line": self.line,
+        }
+
+
+@dataclass
+class ProbeSpec:
+    name: str
+    what_ifs_si: Dict[str, float] = field(default_factory=dict)
+    expects: List[Dict[str, Any]] = field(default_factory=list)
+    expect_no_wall_violated: bool = False
+    expect_strain: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "what_ifs_si": self.what_ifs_si,
+            "expects": self.expects,
+            "expect_no_wall_violated": self.expect_no_wall_violated,
+            "expect_strain": self.expect_strain,
+        }
+
+
+@dataclass
+class PhenomenonGraph:
+    """Canonical Phenomenon Graph IR (PGIR) with symbolic differentiation & JSON serialization."""
+
+    name: str
+    metadata: Dict[str, str] = field(default_factory=dict)
+    source_file: str = "<input>"
+    imported_files: List[str] = field(default_factory=list)
+    seps: Dict[str, SepNode] = field(default_factory=dict)
+    fields: List[Dict[str, Any]] = field(default_factory=list)
+    sways: List[SwayEdge] = field(default_factory=list)
+    pacts: List[PactEdge] = field(default_factory=list)
+    walls: List[WallConstraint] = field(default_factory=list)
+    stases: List[StasisObjective] = field(default_factory=list)
+    passes: List[PassRegime] = field(default_factory=list)
+    rhythms: List[RhythmForcing] = field(default_factory=list)
+    reactions: List[ReactionLaw] = field(default_factory=list)
+    probes: List[ProbeSpec] = field(default_factory=list)
+    # Additive v2.0 PGIR sections (omitted from to_dict() when empty for v1.0 hash stability)
+    explores: List[Dict[str, Any]] = field(default_factory=list)
+    scenarios: List[Dict[str, Any]] = field(default_factory=list)
+    assimilations: List[Dict[str, Any]] = field(default_factory=list)
+    sensitivities: List[Dict[str, Any]] = field(default_factory=list)
+    settle_config: Optional[Dict[str, Any]] = None
+    pareto_points: Optional[int] = None
+    correlations: List[Dict[str, Any]] = field(default_factory=list)
+    bridges: List[Dict[str, Any]] = field(default_factory=list)
+
+    def sep_order(self) -> List[str]:
+        return sorted(self.seps.keys())
+
+    def symbols(self) -> Dict[str, SepasSymExpr]:
+        return {name: SepasSymExpr.sym(name) for name in self.sep_order()}
+
+    def parse_sympy(self, expr_str: str) -> SepasSymExpr:
+        return parse_sepas_expr(expr_str)
+
+    def symbolic_pact_jacobian(self) -> Tuple[List[SepasSymExpr], SepasSymMatrix, List[str]]:
+        """Return exact symbolic Pact residuals h(x), Jacobian dh/dx, and variable order."""
+        order = self.sep_order()
+        residuals = [self.parse_sympy(p.residual_expr).simplify() for p in self.pacts]
+        if not residuals:
+            return [], SepasSymMatrix([]), order
+        rows = [[r.diff(n) for n in order] for r in residuals]
+        return residuals, SepasSymMatrix(rows), order
+
+    def symbolic_wall_jacobian(self) -> Tuple[List[SepasSymExpr], SepasSymMatrix, List[str]]:
+        """Return exact symbolic Wall constraints g(x) <= 0 and Jacobian dg/dx."""
+        order = self.sep_order()
+        exprs = [self.parse_sympy(w.expr_str).simplify() for w in self.walls]
+        if not exprs:
+            return [], SepasSymMatrix([]), order
+        rows = [[e.diff(n) for n in order] for e in exprs]
+        return exprs, SepasSymMatrix(rows), order
+
+    def structural_analysis(self) -> Dict[str, Any]:
+        """Classify degrees of freedom, causal graph adjacency, algebraic loops, and stiffness hints."""
+        adj: Dict[str, Set[str]] = {n: set() for n in self.seps}
+        for sw in self.sways:
+            for v in sw.source_vars:
+                if v in adj and sw.target in adj:
+                    adj[v].add(sw.target)
+        for p in self.pacts:
+            if p.explicit_target and p.explicit_target in adj:
+                for v in p.vars_involved:
+                    if v != p.explicit_target and v in adj:
+                        adj[v].add(p.explicit_target)
+
+        # Detect strongly connected components of size > 1 (feedback / algebraic loops)
+        index_counter = [0]
+        stack: List[str] = []
+        on_stack: Set[str] = set()
+        indices: Dict[str, int] = {}
+        lowlink: Dict[str, int] = {}
+        sccs: List[List[str]] = []
+
+        def strongconnect(v: str) -> None:
+            indices[v] = index_counter[0]
+            lowlink[v] = index_counter[0]
+            index_counter[0] += 1
+            stack.append(v)
+            on_stack.add(v)
+            for w in sorted(adj.get(v, ())):
+                if w not in indices:
+                    strongconnect(w)
+                    lowlink[v] = min(lowlink[v], lowlink[w])
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            if lowlink[v] == indices[v]:
+                comp: List[str] = []
+                while True:
+                    w = stack.pop()
+                    on_stack.remove(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                if len(comp) > 1:
+                    sccs.append(sorted(comp))
+
+        for node in sorted(adj):
+            if node not in indices:
+                strongconnect(node)
+
+        tunables = [n for n, s in self.seps.items() if s.mode == "tunable"]
+        sensed = [n for n, s in self.seps.items() if s.mode == "sensed_live"]
+        derived = [n for n, s in self.seps.items() if s.mode == "derived"]
+        has_lags = any(sw.lag_seconds > 0 for sw in self.sways)
+        has_rhythms = len(self.rhythms) > 0
+        has_ai = any(sw.learned_from is not None for sw in self.sways)
+
+        return {
+            "num_seps": len(self.seps),
+            "tunables": sorted(tunables),
+            "sensed": sorted(sensed),
+            "derived": sorted(derived),
+            "feedback_loops": sccs,
+            "has_echo_lags": has_lags,
+            "has_rhythms": has_rhythms,
+            "has_empirical_ai_sways": has_ai,
+            "sensitivity_graph": {k: sorted(v) for k, v in sorted(adj.items())},
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "pgir_version": "1.0",
+            "name": self.name,
+            "metadata": dict(sorted(self.metadata.items())),
+            "source_file": self.source_file,
+            "imported_files": list(self.imported_files),
+            "seps": {k: self.seps[k].to_dict() for k in self.sep_order()},
+            "fields": self.fields,
+            "sways": [s.to_dict() for s in self.sways],
+            "pacts": [p.to_dict() for p in self.pacts],
+            "walls": [w.to_dict() for w in self.walls],
+            "stases": [st.to_dict() for st in self.stases],
+            "passes": [ps.to_dict() for ps in self.passes],
+            "rhythms": [r.to_dict() for r in self.rhythms],
+            "reactions": [rx.to_dict() for rx in self.reactions],
+            "probes": [pr.to_dict() for pr in self.probes],
+            "structure": self.structural_analysis(),
+        }
+        if self.explores:
+            out["explores"] = self.explores
+        if self.scenarios:
+            out["scenarios"] = self.scenarios
+        if self.assimilations:
+            out["assimilations"] = self.assimilations
+        if self.sensitivities:
+            out["sensitivities"] = self.sensitivities
+        if self.settle_config is not None:
+            out["settle_config"] = self.settle_config
+        if self.pareto_points is not None:
+            out["pareto_points"] = self.pareto_points
+        if self.correlations:
+            out["correlations"] = self.correlations
+        if self.bridges:
+            out["bridges"] = self.bridges
+        return out
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+    @classmethod
+    def from_json(cls, payload: str) -> "PhenomenonGraph":
+        data = json.loads(payload)
+        g = cls(
+            name=data["name"],
+            metadata=data.get("metadata", {}),
+            source_file=data.get("source_file", "<json>"),
+            imported_files=data.get("imported_files", []),
+            fields=data.get("fields", []),
+        )
+        for k, sd in data.get("seps", {}).items():
+            g.seps[k] = SepNode(
+                name=sd["name"],
+                realm=sd["realm"],
+                unit_name=sd["unit_name"],
+                unit_dim=tuple(sd["unit_dim"]),
+                unit_scale=sd["unit_scale"],
+                unit_offset=sd["unit_offset"],
+                mode=sd["mode"],
+                frame=sd.get("frame"),
+                si_low=sd.get("si_low"),
+                si_high=sd.get("si_high"),
+                si_nominal=sd.get("si_nominal"),
+                si_uncertainty=sd.get("si_uncertainty", 0.0),
+                confidence_percent=sd.get("confidence_percent", 95.0),
+                line=sd.get("line", 0),
+            )
+        for sw in data.get("sways", []):
+            g.sways.append(
+                SwayEdge(
+                    source_expr=sw["source_expr"],
+                    source_vars=sw["source_vars"],
+                    direction=sw["direction"],
+                    target=sw["target"],
+                    strength_expr=sw.get("strength_expr", "1.0"),
+                    lag_seconds=sw.get("lag_seconds", 0.0),
+                    learned_from=sw.get("learned_from"),
+                    learned_bounds=tuple(sw["learned_bounds"]) if sw.get("learned_bounds") else None,
+                    across_field=sw.get("across_field"),
+                    line=sw.get("line", 0),
+                )
+            )
+        for p in data.get("pacts", []):
+            g.pacts.append(PactEdge(**p))
+        for w in data.get("walls", []):
+            g.walls.append(WallConstraint(**w))
+        for st in data.get("stases", []):
+            g.stases.append(StasisObjective(**st))
+        for ps in data.get("passes", []):
+            g.passes.append(PassRegime(**ps))
+        for r in data.get("rhythms", []):
+            g.rhythms.append(RhythmForcing(**r))
+        for rx in data.get("reactions", []):
+            g.reactions.append(
+                ReactionLaw(
+                    lhs=[(float(c), s) for c, s in rx["lhs"]],
+                    rhs=[(float(c), s) for c, s in rx["rhs"]],
+                    rate_expr=rx.get("rate_expr"),
+                    line=rx.get("line", 0),
+                )
+            )
+        for pr in data.get("probes", []):
+            g.probes.append(ProbeSpec(**pr))
+        return g
+
+
+# ---------------------------------------------------------------------------
+# AST -> Canonical SI SymPy Expression Lowering
+# ---------------------------------------------------------------------------
+
+def _expr_to_si_str(
+    expr: Expr,
+    seps: Dict[str, SepNode],
+    default_unit: Optional[Unit] = None,
+) -> Tuple[str, Set[str]]:
+    """Lower an AST Expr into a canonical SI Python/SymPy expression string."""
+    if isinstance(expr, NumberExpr):
+        if expr.unit_text:
+            u = parse_unit(expr.unit_text)
+            val_si = u.to_si(expr.value)
+        elif default_unit is not None:
+            val_si = default_unit.to_si(expr.value)
+        else:
+            val_si = expr.value
+        return repr(float(val_si)), set()
+
+    if isinstance(expr, IdentExpr):
+        name = expr.name
+        return name, {name}
+
+    if isinstance(expr, UnaryExpr):
+        sub_s, sub_v = _expr_to_si_str(expr.operand, seps)
+        return f"(-({sub_s}))", sub_v
+
+    if isinstance(expr, CallExpr):
+        arg_strs: List[str] = []
+        vs: Set[str] = set()
+        for a in expr.args:
+            s, v = _expr_to_si_str(a, seps)
+            arg_strs.append(s)
+            vs |= v
+        fn = "log" if expr.func.lower() == "ln" else expr.func.lower()
+        return f"{fn}({', '.join(arg_strs)})", vs
+
+    if isinstance(expr, BinaryExpr):
+        ls, lv = _expr_to_si_str(expr.left, seps)
+        rs, rv = _expr_to_si_str(expr.right, seps)
+        op = "**" if expr.op == "^" else expr.op
+        return f"({ls} {op} {rs})", lv | rv
+
+    return "0.0", set()
+
+
+def lower_to_pgir(analysis: AnalysisResult) -> PhenomenonGraph:
+    """Lower a statically analyzed SEPAS Program into a canonical PhenomenonGraph (PGIR)."""
+    prog = analysis.program
+    primary_name = prog.realms[0].name if prog.realms else "Unnamed_Realm"
+    merged_meta: Dict[str, str] = {}
+    for r in prog.realms:
+        merged_meta.update(r.metadata)
+
+    g = PhenomenonGraph(
+        name=primary_name,
+        metadata=merged_meta,
+        source_file=prog.filename,
+        imported_files=list(analysis.imported_files),
+    )
+
+    # 1. Populate SepNodes
+    for realm in prog.realms:
+        rmap = analysis.realm_seps.get(realm.name, {})
+        for sname, rsep in rmap.items():
+            g.seps[sname] = SepNode(
+                name=sname,
+                realm=realm.name,
+                unit_name=rsep.unit.name,
+                unit_dim=rsep.unit.dim,
+                unit_scale=rsep.unit.scale,
+                unit_offset=rsep.unit.offset,
+                mode=rsep.decl.mode,
+                frame=rsep.frame,
+                si_low=rsep.si_low,
+                si_high=rsep.si_high,
+                si_nominal=rsep.si_nominal,
+                si_uncertainty=rsep.si_uncertainty,
+                confidence_percent=rsep.decl.confidence_percent or 95.0,
+                line=rsep.decl.span.line if rsep.decl.span else 0,
+            )
+
+    # 2. Lower Fields, Sways, Pacts, Conserves, Passes, Walls, Stases, Rhythms, Probes
+    wall_counter = 0
+    for realm in prog.realms:
+        for f in realm.fields:
+            g.fields.append({
+                "name": f.name,
+                "kind": f.kind,
+                "low": f.low,
+                "high": f.high,
+                "unit": f.unit_text,
+                "segments": f.segments,
+                "between": list(f.between) if f.between else None,
+                "gradient": f.gradient_kind,
+                "volume": f.volume,
+            })
+
+        for sw in realm.sways:
+            src_s, src_v = _expr_to_si_str(sw.source, g.seps)
+            str_s = "1.0"
+            if sw.strength is not None:
+                str_s, _ = _expr_to_si_str(sw.strength, g.seps)
+            lag_s = 0.0
+            if sw.lag_value is not None:
+                lu = parse_unit(sw.lag_unit) if sw.lag_unit else parse_unit("seconds")
+                lag_s = lu.to_si(sw.lag_value, is_delta=True)
+            g.sways.append(
+                SwayEdge(
+                    source_expr=src_s,
+                    source_vars=sorted(src_v),
+                    direction=1 if sw.direction == "positive" else -1,
+                    target=sw.target,
+                    strength_expr=str_s,
+                    lag_seconds=lag_s,
+                    learned_from=sw.learned_from,
+                    learned_bounds=sw.learned_bounds,
+                    across_field=sw.across_field,
+                    line=sw.span.line if sw.span else 0,
+                )
+            )
+
+        for p in realm.pacts:
+            lhs_s, lhs_v = _expr_to_si_str(p.lhs, g.seps)
+            rhs_s, rhs_v = _expr_to_si_str(p.rhs, g.seps)
+            by_s: Optional[str] = None
+            by_v: Set[str] = set()
+            if p.by_expr is not None:
+                by_s, by_v = _expr_to_si_str(p.by_expr, g.seps)
+                res_s = f"(({lhs_s}) - ({by_s}) * ({rhs_s}))"
+            else:
+                res_s = f"(({lhs_s}) - ({rhs_s}))"
+            explicit_target = p.lhs.name if (p.kind == "identity" and isinstance(p.lhs, IdentExpr)) else None
+            g.pacts.append(
+                PactEdge(
+                    lhs_expr=lhs_s,
+                    rhs_expr=rhs_s,
+                    residual_expr=res_s,
+                    kind=p.kind,
+                    explicit_target=explicit_target,
+                    by_expr=by_s,
+                    vars_involved=sorted(lhs_v | rhs_v | by_v),
+                    line=p.span.line if p.span else 0,
+                )
+            )
+
+        for cons in realm.conserves:
+            if cons.kind == "REACTION":
+                rate_s = None
+                if cons.rate_expr is not None:
+                    rate_s, _ = _expr_to_si_str(cons.rate_expr, g.seps)
+                g.reactions.append(
+                    ReactionLaw(
+                        lhs=cons.lhs_species,
+                        rhs=cons.rhs_species,
+                        rate_expr=rate_s,
+                        line=cons.span.line if cons.span else 0,
+                    )
+                )
+            elif cons.lhs_expr and cons.rhs_expr:
+                ls, lv = _expr_to_si_str(cons.lhs_expr, g.seps)
+                rs, rv = _expr_to_si_str(cons.rhs_expr, g.seps)
+                g.pacts.append(
+                    PactEdge(
+                        lhs_expr=ls,
+                        rhs_expr=rs,
+                        residual_expr=f"(({ls}) - ({rs}))",
+                        kind="identity",
+                        vars_involved=sorted(lv | rv),
+                        line=cons.span.line if cons.span else 0,
+                    )
+                )
+
+        for ps in realm.passes:
+            lhs_s, lhs_v = _expr_to_si_str(ps.condition.left, g.seps)
+            lhs_unit = _infer_lhs_unit(ps.condition.left, g.seps)
+            rhs_s, _ = _expr_to_si_str(ps.condition.right, g.seps, default_unit=lhs_unit)
+            thr_si = float(g.parse_sympy(rhs_s).eval_float({})) if not _expr_has_vars(ps.condition.right) else 0.0
+            if ps.transition_width is not None:
+                tu = parse_unit(ps.transition_unit) if ps.transition_unit else lhs_unit
+                tw_si = abs(tu.to_si(ps.transition_width, is_delta=True))
+            else:
+                tw_si = max(abs(thr_si) * 0.05, 1e-3)
+            g.passes.append(
+                PassRegime(
+                    regime_name=ps.regime_name,
+                    condition_lhs=lhs_s,
+                    op=ps.condition.op,
+                    threshold_si=thr_si,
+                    transition_width_si=tw_si,
+                    actions=[{"actor": a.actor, "verb": a.verb, "target": a.target_text} for a in ps.actions],
+                    line=ps.span.line if ps.span else 0,
+                )
+            )
+
+        for w in realm.walls:
+            wall_counter += 1
+            lhs_s, lhs_v = _expr_to_si_str(w.condition.left, g.seps)
+            lhs_unit = _infer_lhs_unit(w.condition.left, g.seps)
+            rhs_s, rhs_v = _expr_to_si_str(w.condition.right, g.seps, default_unit=lhs_unit)
+            # Remember: WALL forbids the condition!
+            # 'below' forbids lhs < rhs  => constraint is rhs - lhs <= 0
+            # 'above' forbids lhs > rhs  => constraint is lhs - rhs <= 0
+            if w.condition.op in {"below", "at most"}:
+                g_expr = f"(({rhs_s}) - ({lhs_s}))"
+            else:
+                g_expr = f"(({lhs_s}) - ({rhs_s}))"
+            g.walls.append(
+                WallConstraint(
+                    id=f"WALL_{wall_counter}",
+                    expr_str=g_expr,
+                    lhs_str=lhs_s,
+                    op=w.condition.op,
+                    rhs_str=rhs_s,
+                    reason=w.reason or f"wall_{wall_counter}",
+                    vars_involved=sorted(lhs_v | rhs_v),
+                    display_unit=lhs_unit.name,
+                    display_scale=lhs_unit.scale,
+                    line=w.span.line if w.span else 0,
+                )
+            )
+
+        for st in realm.stases:
+            snode = g.seps.get(st.target)
+            target_si: Optional[float] = None
+            if st.target_value is not None:
+                if st.unit_text:
+                    su = parse_unit(st.unit_text)
+                    target_si = su.to_si(st.target_value)
+                elif snode is not None:
+                    target_si = snode.to_si(st.target_value)
+                else:
+                    target_si = st.target_value
+            g.stases.append(
+                StasisObjective(
+                    target=st.target,
+                    goal_kind=st.goal_kind,
+                    target_si=target_si,
+                    priority=st.priority,
+                    weight=st.weight,
+                    line=st.span.line if st.span else 0,
+                )
+            )
+
+        for r in realm.rhythms:
+            snode = g.seps.get(r.target)
+            s_unit = Unit(snode.unit_name, snode.unit_dim, snode.unit_scale, snode.unit_offset) if snode else UNIT_DIMENSIONLESS
+            if r.kind == "periodic":
+                pu = parse_unit(r.period_unit) if r.period_unit else parse_unit("seconds")
+                per_s = pu.to_si(r.period_value or 3600.0, is_delta=True)
+                au = parse_unit(r.amplitude_unit) if r.amplitude_unit else s_unit
+                amp_si = au.to_si(r.amplitude or 0.0, is_delta=True)
+                bu = parse_unit(r.baseline_unit) if r.baseline_unit else s_unit
+                base_si = bu.to_si(r.baseline) if r.baseline is not None else (snode.si_nominal or 0.0 if snode else 0.0)
+                g.rhythms.append(
+                    RhythmForcing(
+                        target=r.target,
+                        kind="periodic",
+                        period_s=per_s,
+                        amplitude_si=amp_si,
+                        baseline_si=base_si,
+                        phase=r.phase,
+                        line=r.span.line if r.span else 0,
+                    )
+                )
+            else:
+                du = parse_unit(r.drift_unit) if r.drift_unit else parse_unit("per second")
+                drift_s = (r.drift_rate or 0.0) * du.scale
+                g.rhythms.append(
+                    RhythmForcing(
+                        target=r.target,
+                        kind="drift",
+                        drift_per_s=drift_s,
+                        line=r.span.line if r.span else 0,
+                    )
+                )
+
+        for pr in realm.probes:
+            what_ifs_si: Dict[str, float] = {}
+            for sname, val, utxt in pr.what_ifs:
+                snode = g.seps.get(sname)
+                if utxt:
+                    what_ifs_si[sname] = parse_unit(utxt).to_si(val)
+                elif snode is not None:
+                    what_ifs_si[sname] = snode.to_si(val)
+                else:
+                    what_ifs_si[sname] = val
+            expects_list: List[Dict[str, Any]] = []
+            for cond in pr.expects_conditions:
+                lhs_s, _ = _expr_to_si_str(cond.left, g.seps)
+                lu = _infer_lhs_unit(cond.left, g.seps)
+                rhs_s, _ = _expr_to_si_str(cond.right, g.seps, default_unit=lu)
+                expects_list.append({"lhs": lhs_s, "op": cond.op, "rhs": rhs_s})
+            g.probes.append(
+                ProbeSpec(
+                    name=pr.name,
+                    what_ifs_si=what_ifs_si,
+                    expects=expects_list,
+                    expect_no_wall_violated=pr.expect_no_wall_violated,
+                    expect_strain=pr.expect_strain,
+                )
+            )
+
+    # 3. Bridges -> equality Pacts + metadata
+    all_bridges = list(prog.bridges)
+    for r in prog.realms:
+        all_bridges.extend(r.bridges)
+    for br in all_bridges:
+        by_s = None
+        if br.by_expr is not None:
+            by_s, _ = _expr_to_si_str(br.by_expr, g.seps)
+        res = f"(({br.left_sep}) - ({by_s}) * ({br.right_sep}))" if by_s else f"(({br.left_sep}) - ({br.right_sep}))"
+        g.pacts.append(
+            PactEdge(
+                lhs_expr=br.left_sep,
+                rhs_expr=br.right_sep,
+                residual_expr=res,
+                kind="bidirectional",
+                by_expr=by_s,
+                vars_involved=sorted({br.left_sep, br.right_sep}),
+                line=br.span.line if br.span else 0,
+            )
+        )
+        g.bridges.append(
+            {
+                "left_realm": br.left_realm,
+                "left_sep": br.left_sep,
+                "right_realm": br.right_realm,
+                "right_sep": br.right_sep,
+                "by_expr": by_s,
+            }
+        )
+
+    # 4. Lower additive v2.0 sections (A2-A9)
+    for realm in prog.realms:
+        for sdecl in realm.seps:
+            if getattr(sdecl, "correlated_with", None):
+                g.correlations.append(
+                    {
+                        "sep": sdecl.name,
+                        "with": sdecl.correlated_with,
+                        "rho": float(getattr(sdecl, "correlation", 0.0)),
+                        "distribution": getattr(sdecl, "distribution", "normal"),
+                    }
+                )
+        for exp in getattr(realm, "explores", []):
+            g.explores.append(
+                {
+                    "axes": [
+                        {
+                            "sep": ax.sep_name,
+                            "low": ax.low,
+                            "high": ax.high,
+                            "steps": ax.steps,
+                            "unit": ax.unit_text,
+                        }
+                        for ax in exp.axes
+                    ],
+                    "reports": list(exp.reports),
+                    "sparse_grid": exp.sparse_grid,
+                }
+            )
+        for sc in getattr(realm, "scenarios", []):
+            g.scenarios.append(
+                {
+                    "name": sc.name,
+                    "overrides": [
+                        {"sep": sn, "value": val, "unit": ut}
+                        for sn, val, ut in sc.overrides
+                    ],
+                }
+            )
+        for asym in getattr(realm, "assimilations", []):
+            g.assimilations.append(
+                {
+                    "sensor": asym.sensor_name,
+                    "target": asym.target_name,
+                    "source_path": asym.source_path,
+                    "window": asym.window,
+                    "decay_rate": asym.decay_rate,
+                    "decay_unit": asym.decay_unit,
+                }
+            )
+        for sens in getattr(realm, "sensitivities", []):
+            g.sensitivities.append(
+                {
+                    "target": sens.target_name,
+                    "inputs": list(sens.inputs),
+                }
+            )
+        scfg = getattr(realm, "settle_config", None)
+        if scfg is not None:
+            g.settle_config = {
+                "horizon_value": scfg.horizon_value,
+                "horizon_unit": scfg.horizon_unit,
+                "step_value": scfg.step_value,
+                "step_unit": scfg.step_unit,
+                "tolerance": scfg.tolerance,
+                "profile": scfg.profile,
+            }
+        pcfg = getattr(realm, "pareto", None)
+        if pcfg is not None:
+            g.pareto_points = int(pcfg.points)
+
+    return g
+
+
+def _infer_lhs_unit(expr: Expr, seps: Dict[str, SepNode]) -> Unit:
+    if isinstance(expr, IdentExpr) and expr.name in seps:
+        s = seps[expr.name]
+        return Unit(s.unit_name, s.unit_dim, s.unit_scale, s.unit_offset)
+    return UNIT_DIMENSIONLESS
+
+
+def _expr_has_vars(expr: Expr) -> bool:
+    if isinstance(expr, IdentExpr):
+        return True
+    if isinstance(expr, UnaryExpr):
+        return _expr_has_vars(expr.operand)
+    if isinstance(expr, BinaryExpr):
+        return _expr_has_vars(expr.left) or _expr_has_vars(expr.right)
+    if isinstance(expr, CallExpr):
+        return any(_expr_has_vars(a) for a in expr.args)
+    return False
+
+
+def compile_to_pgir(source: str, filename: str = "<input>") -> Tuple[PhenomenonGraph, AnalysisResult]:
+    """Full frontend pipeline: Source -> AST -> Semantic Analysis -> PGIR."""
+    analysis = analyze_source(source, filename=filename)
+    pgir = lower_to_pgir(analysis)
+    return pgir, analysis

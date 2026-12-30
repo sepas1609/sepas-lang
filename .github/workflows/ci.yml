@@ -1,0 +1,40 @@
+name: SEPAS v2.0 Spectrum CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run zero-dependency SEPAS test suite
+        run: ./bin/sepas-boot test
+
+      - name: Run GUI Workbench headless self-test
+        run: ./bin/sepas-gui --self-test
+
+      - name: Check all flagship, atlas, lesson, and stdlib Realms
+        run: |
+          for f in examples/*.sepas examples/atlas/*.sepas examples/lessons/*.sepas std/*.sepas; do
+            ./bin/sepas check "$f"
+          done
+
+      - name: Verify dual-mode Resonance Tracer CLI
+        run: |
+          ./bin/sepas-debug examples/08_strain_conflict_demo.sepas --json > /dev/null
+          ./bin/sepasc examples/08_strain_conflict_demo.sepas -o /tmp/conflict.sepc
+          ./bin/sepas-debug /tmp/conflict.sepc --json > /dev/null

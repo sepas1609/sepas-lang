@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# SEPAS Native Sanctuary Launcher (100% SEPAS-Exclusive Extensions: .sepas / .sepc / .sepk / .sept)
+set -e
+SEPAS_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BOOT="${SEPAS_HOME}/bin/sepas-boot"
+
+cmd="${1:-}"
+if [ -z "$cmd" ]; then
+  echo "=============================================================="
+  echo "  ◎ SEPAS Native Sanctuary Launcher (Self-Contained Core)"
+  echo "=============================================================="
+  echo "  1) Open SEPAS Native Workbench        (./bin/sepas-gui)"
+  echo "  2) Crystalize .sepas -> .sepc Seal    (./bin/sepasc)"
+  echo "  3) Settle a .sepc Harmonic Seal       (./bin/sepas-vm)"
+  echo "  4) Trace Strain in a .sepc Seal       (./bin/sepas-debug)"
+  echo "  5) Open SEPAS Live Chamber            (./bin/sepas repl)"
+  echo "  6) Run Full .sept Verification Suite  (./bin/sepas-test)"
+  echo "  7) Exit"
+  echo "=============================================================="
+  read -r -p "Select an option [1-7]: " choice
+  case "$choice" in
+    1) exec "$BOOT" gui ;;
+    2) read -r -p "Path to .sepas realm: " f; exec "$BOOT" seal "$f" --disassemble ;;
+    3) read -r -p "Path to .sepc seal: " f; exec "$BOOT" settle "$f" ;;
+    4) read -r -p "Path to .sepc seal: " f; exec "$BOOT" trace "$f" ;;
+    5) exec "$BOOT" cli repl ;;
+    6) exec "$BOOT" test ;;
+    *) exit 0 ;;
+  esac
+fi
+
+shift
+exec "$BOOT" "$cmd" "$@"

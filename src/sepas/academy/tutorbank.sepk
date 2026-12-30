@@ -1,0 +1,69 @@
+"""SEPAS Academy — 40-Item Glyph & Concept Tutor Bank (`academy/tutorbank.sepk`)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+_GLYPH_META = [
+    ("◎", "@", "Declares a physical quantity (Sep) with units and mode."),
+    ("↗", "~+>", "Positive Sway: driving influence raising a target Sep."),
+    ("↘", "~->", "Negative Sway: draining influence lowering a target Sep."),
+    ("≡", "===", "Identity Pact: simultaneous exact mathematical law."),
+    ("⇄", "<=>", "Bidirectional Pact: coupled exchange between two sides."),
+    ("⫶", "|||", "Pass: smooth continuous operating regime transition."),
+    ("⊘", "!!", "Wall: hard safety or physical invariant that cannot break."),
+    ("✦", "**", "Stasis: equilibrium attractor or optimization goal."),
+    ("◉", "(?)", "Observe: derived telemetry quantity."),
+    ("⟳", "<~>", "Feedback: closed-loop regulation toward a setpoint."),
+    ("⬡", "<<>>", "Envelope: two-sided safe operating band."),
+    ("◫", "##", "Field: 1D/2D spatial continuum domain."),
+    ("∿", "~~", "Rhythm: periodic forcing or slow drift over time."),
+    ("⤺", "<<~", "Echo: transport delay or time lag."),
+    ("±", "+/-", "Uncertainty: measurement or epistemic error envelope."),
+    ("⇌", "<>", "Bridge: cross-realm coupling link."),
+    ("◇", "*?*", "Spectrum: declarative parameter sweep axis."),
+    ("⇢", "-->", "Pulse-Step: range step operator inside EXPLORE."),
+    ("≋", "~~=", "Assimilation: live stream fused into Sep state."),
+]
+
+QUIZ_ITEMS: List[Dict[str, Any]] = []
+
+for idx, (uni, asc, desc) in enumerate(_GLYPH_META, start=1):
+    alt_u1 = _GLYPH_META[(idx) % len(_GLYPH_META)][0]
+    alt_u2 = _GLYPH_META[(idx + 2) % len(_GLYPH_META)][0]
+    alt_u3 = _GLYPH_META[(idx + 5) % len(_GLYPH_META)][0]
+    QUIZ_ITEMS.append(
+        {
+            "id": f"q-t1-{idx:02d}",
+            "glyph": uni,
+            "tier": 1,
+            "prompt": f"Which SEPAS glyph matches: {desc}",
+            "choices": [uni, alt_u1, alt_u2, alt_u3],
+            "answer_index": 0,
+            "explanation": f"{uni} (ASCII alias `{asc}`): {desc}",
+        }
+    )
+    alt_a1 = _GLYPH_META[(idx + 1) % len(_GLYPH_META)][1]
+    alt_a2 = _GLYPH_META[(idx + 3) % len(_GLYPH_META)][1]
+    alt_a3 = _GLYPH_META[(idx + 6) % len(_GLYPH_META)][1]
+    QUIZ_ITEMS.append(
+        {
+            "id": f"q-t2-{idx:02d}",
+            "glyph": uni,
+            "tier": 2,
+            "prompt": f"What is the exact ASCII alias for Unicode glyph '{uni}'?",
+            "choices": [asc, alt_a1, alt_a2, alt_a3],
+            "answer_index": 0,
+            "explanation": f"By the Bijective Glyph Law, `{asc}` parses identically to `{uni}`.",
+        }
+    )
+
+# Tier 3 synthesis questions (>= 40 items total: 38 + 4 = 42)
+_TIER3 = [
+    ("q-t3-01", "⊘", "What happens when a settled Realm violates a WALL (⊘)?", ["A Strain Report is emitted with causal blame", "An exception crashes the VM", "The Wall is silently dropped", "The Realm skips to the next loop"], 0, "SEPAS never throws exceptions; violations surface in a Strain Report."),
+    ("q-t3-02", "◇", "How does `EXPLORE` sweep parameters without loops?", ["Declares ◇ axes with ⇢ ranges lowered inside the seal", "Uses a for-loop", "Mutates global state", "Skips static unit checking"], 0, "Spectrum sweeps are purely declarative grids evaluated by the native VM."),
+    ("q-t3-03", "≋", "How does `ASSIMILATE` handle older sensor samples?", ["Applies exponential decay weighting over the rolling window", "Deletes the entire file", "Ignores timestamps", "Converts units to dimensionless"], 0, "Streaming weighted least-squares decays older observations smoothly."),
+    ("q-t3-04", "≡", "Why are v1.0 `.sepc` SHA-256 digests unchanged in v2.0?", ["Additive v2.0 sections are omitted when empty", "Checksums are disabled", "Magic bytes were removed", "Compression is random"], 0, "Omitting empty v2.0 fields preserves bit-exact v1.0 Harmonic Seals."),
+]
+for qid, g, prompt, choices, ans, exp in _TIER3:
+    QUIZ_ITEMS.append({"id": qid, "glyph": g, "tier": 3, "prompt": prompt, "choices": choices, "answer_index": ans, "explanation": exp})

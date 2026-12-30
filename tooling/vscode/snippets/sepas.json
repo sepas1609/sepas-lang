@@ -1,0 +1,14 @@
+{
+  "Sep Declaration": { "prefix": "\\sep", "body": ["◎ ${1:Quantity_Name} in ${2:watts} ${3|sensed live,tunable 0 to 100,fixed 1.0,derived|}"], "description": "Insert a SEPAS Sep (◎)" },
+  "Positive Sway": { "prefix": "\\sway+", "body": ["${1:Source} ↗ ${2:Target}"], "description": "Insert a Positive Sway (↗)" },
+  "Negative Sway": { "prefix": "\\sway-", "body": ["${1:Source} ↘ ${2:Target}"], "description": "Insert a Negative Sway (↘)" },
+  "Identity Pact": { "prefix": "\\pact", "body": ["${1:LHS} ≡ ${2:RHS}"], "description": "Insert an Identity Pact (≡)" },
+  "Bidirectional Pact": { "prefix": "\\bidir", "body": ["${1:LHS} ⇄ ${2:RHS}"], "description": "Insert a Bidirectional Pact (⇄)" },
+  "Hard Wall": { "prefix": "\\wall", "body": ["⊘ ${1:Quantity} ${2|above,below|} ${3:Limit} because ${4:physical_reason}"], "description": "Insert a Hard Wall (⊘)" },
+  "Stasis Goal": { "prefix": "\\stasis", "body": ["✦ ${1:Quantity} ${2|held near,held below,held above,minimized,maximized|} ${3:Target} ${4|primary,secondary|}"], "description": "Insert a Stasis Goal (✦)" },
+  "Observe Telemetry": { "prefix": "\\observe", "body": ["◉ ${1:Metric} in ${2:watts} ≡ ${3:Expr}"], "description": "Insert an Observe declaration (◉)" },
+  "Feedback Regulation": { "prefix": "\\feedback", "body": ["⟳ ${1:Actuator} regulates ${2:Target} toward ${3:Value} ${4:unit}"], "description": "Insert a Feedback loop (⟳)" },
+  "Safety Envelope": { "prefix": "\\envelope", "body": ["⬡ ${1:Band} holds ${2:Target} within ${3:Low} to ${4:High} ${5:unit}"], "description": "Insert a two-sided Envelope (⬡)" },
+  "Spectrum Sweep": { "prefix": "\\spectrum", "body": ["EXPLORE", "  ◇ ${1:Param} ⇢ ${2:Low} to ${3:High} ${4:unit} in ${5:10} steps", "  ◉ report ${6:Output}"], "description": "Insert a declarative Spectrum sweep (◇ / ⇢)" },
+  "Assimilation Stream": { "prefix": "\\assimilate", "body": ["ASSIMILATE", "  ◉ ${1:Sensor} ≋ ${2:Target} from ${3:data/stream.csv} window ${4:120} samples decay ${5:0.05} per hour"], "description": "Insert a live Assimilation Stream (≋)" }
+}

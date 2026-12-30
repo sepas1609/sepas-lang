@@ -1,0 +1,48 @@
+"""Tests for SEPAS v2.0 Packaging, Version Stamp & New CLI Subcommands."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestPackagingV2(unittest.TestCase):
+    def test_version_2_0_0_and_cli_commands(self) -> None:
+        v = subprocess.run([str(REPO_ROOT / "bin" / "sepas"), "--version"], capture_output=True, text=True, check=True)
+        self.assertIn("2.0.0", v.stdout)
+
+        exp = subprocess.run(
+            [str(REPO_ROOT / "bin" / "sepas"), "explore", str(REPO_ROOT / "examples" / "atlas" / "09_spectrum_sweep.sepas"), "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(exp.stdout)["point_count"], 10)
+
+        sens = subprocess.run(
+            [str(REPO_ROOT / "bin" / "sepas"), "sensitivity", str(REPO_ROOT / "examples" / "01_lunar_greenhouse.sepas"), "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertGreater(len(json.loads(sens.stdout)["ranking"]), 0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bd = subprocess.run(
+                [str(REPO_ROOT / "bin" / "sepas"), "--bundle-desktop", "--out", tmpdir],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("BUNDLED", bd.stdout)
+            self.assertTrue((Path(tmpdir) / "sepas-workbench.desktop").is_file())
+            self.assertTrue((Path(tmpdir) / "SEPAS_Workbench.app" / "Contents" / "Info.plist").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

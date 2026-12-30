@@ -1,0 +1,9 @@
+REALM Conflicting_Walls
+  ◎ Load in watts tunable 0 to 100
+
+  WALL
+    ⊘ Load below 60 watts because minimum_floor
+    ⊘ Load above 40 watts because maximum_ceiling
+
+  STASIS
+    ✦ Load held near 50 watts primary

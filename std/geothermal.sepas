@@ -1,0 +1,17 @@
+-- SEPAS Standard Library: Geothermal Reservoir & Borehole (v2.0)
+REALM   Std_Geothermal
+  DOMAIN   geothermal-energy
+  PROFILE  SEPAS
+
+  PUBLIC ◎ Wellhead_Temp_K    in kelvin              tunable 350 to 550
+  PUBLIC ◎ Ambient_Sink_K     in kelvin              fixed 290.0
+  PUBLIC ◎ Mass_Flow_KgS      in kg per second       tunable 10 to 120
+  PUBLIC ◎ Specific_Heat_MJ   in megajoules per kg per kelvin fixed 0.00418
+  PUBLIC ◎ Thermal_Power_MW   in megawatts           derived
+  PUBLIC ◎ Subsidence_Limit   in megapascals         fixed 18.0
+
+  PACT
+    Thermal_Power_MW  ≡  Mass_Flow_KgS * Specific_Heat_MJ * (Wellhead_Temp_K - Ambient_Sink_K)
+
+  WALL
+    ⊘ Wellhead_Temp_K above 580 kelvin  because casing_thermal_limit

@@ -1,0 +1,84 @@
+"""SEPAS Plain-English Scientific Explainer & Publication-Ready LaTeX Generator."""
+
+from __future__ import annotations
+
+from typing import List
+
+from sepas.ir import PhenomenonGraph
+from sepas.settler import Settler
+
+
+def explain_realm(pgir: PhenomenonGraph) -> str:
+    """Translate a compiled SEPAS PGIR into a plain-English scientific specification + LaTeX summary."""
+    res = Settler(pgir).settle()
+    lines: List[str] = [
+        f"# Scientific Specification: {pgir.name}",
+    ]
+    if pgir.metadata:
+        meta_bits = [f"**{k.title()}**: {v}" for k, v in sorted(pgir.metadata.items())]
+        lines.append(" · ".join(meta_bits))
+    lines.append("")
+
+    # 1. State Variables (Seps)
+    lines.append("## 1. Physical & Biological Quantities (Seps)")
+    for name in pgir.sep_order():
+        s = pgir.seps[name]
+        val = res.values_display.get(name, 0.0)
+        unc = res.uncertainties_display.get(name, 0.0)
+        unc_str = f" ± {unc:.3g}" if unc > 1e-9 else ""
+        frame_str = f" [Frame: {s.frame}]" if s.frame else ""
+        lines.append(
+            f"- **{name}** ({s.mode.replace('_', ' ')}): settled at **{val:.4g}{unc_str} {s.unit_name}**{frame_str}."
+        )
+    lines.append("")
+
+    # 2. Governing Simultaneous Laws (Pacts & Reactions) + LaTeX
+    if pgir.pacts or pgir.reactions:
+        lines.append("## 2. Governing Simultaneous Laws (LaTeX)")
+        for p in pgir.pacts:
+            try:
+                lhs_tex = pgir.parse_sympy(p.lhs_expr).to_latex()
+                rhs_tex = pgir.parse_sympy(p.rhs_expr).to_latex()
+            except Exception:
+                lhs_tex, rhs_tex = p.lhs_expr, p.rhs_expr
+            sym = "=" if p.kind == "identity" else r"\rightleftharpoons"
+            lines.append(f"$$ {lhs_tex} {sym} {rhs_tex} $$")
+        for rx in pgir.reactions:
+            lhs = " + ".join(f"{c:g}\\,\\mathrm{{{s}}}" if c != 1 else f"\\mathrm{{{s}}}" for c, s in rx.lhs)
+            rhs = " + ".join(f"{c:g}\\,\\mathrm{{{s}}}" if c != 1 else f"\\mathrm{{{s}}}" for c, s in rx.rhs)
+            lines.append(f"$$ {lhs} \\rightleftharpoons {rhs} $$")
+        lines.append("")
+
+    # 3. Continuous Sways
+    if pgir.sways:
+        lines.append("## 3. Continuous Couplings (Sways)")
+        for sw in pgir.sways:
+            verb = "positively drives (↗)" if sw.direction > 0 else "inhibits / drains (↘)"
+            extra = []
+            if sw.lag_seconds > 0:
+                extra.append(f"with transport/incubation lag of {sw.lag_seconds:g} s")
+            if sw.learned_from:
+                extra.append(f"learned empirically from `{sw.learned_from}`")
+            ext_str = f" ({', '.join(extra)})" if extra else ""
+            lines.append(f"- `{sw.source_expr}` {verb} **{sw.target}**{ext_str}.")
+        lines.append("")
+
+    # 4. Hard Safety Invariants (Walls)
+    if pgir.walls:
+        lines.append("## 4. Hard Physical & Safety Invariants (Walls)")
+        for w, ws in zip(pgir.walls, res.wall_statuses):
+            status = "VIOLATED" if ws.violated else ("UNCERTAINTY WARNING" if ws.uncertainty_hazard else "SAFE")
+            lines.append(
+                f"- **{w.reason}** (`{status}`): forbids `{w.lhs_str} {w.op} {w.rhs_str}` "
+                f"(safety margin: {ws.margin_display:.4g} {ws.display_unit})."
+            )
+        lines.append("")
+
+    # 5. Stasis Equilibrium Targets
+    if pgir.stases:
+        lines.append("## 5. Equilibrium Harmony Objectives (Stasis)")
+        for st in pgir.stases:
+            lines.append(f"- **{st.target}** ({st.priority}): `{st.goal_kind}`.")
+        lines.append("")
+
+    return "\n".join(lines)

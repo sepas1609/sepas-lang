@@ -1,0 +1,7 @@
+REALM L06_Pass
+  ◎ Temp in celsius tunable 10 to 50
+  PASS
+    Temp above 30 celsius ⫶ Cooling_Active
+      Temp holds steady
+  STASIS
+    ✦ Temp held near 25 celsius primary

@@ -1,0 +1,698 @@
+"""SEPAS Static Semantic, Unit, Frame, Stoichiometry & Feasibility Analyzer."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+from sepas.diagnostics import DiagnosticBag, SourceSpan
+from sepas.parser import parse_source
+from sepas.parser.ast_nodes import (
+    BinaryExpr,
+    CallExpr,
+    Condition,
+    ConserveDecl,
+    Expr,
+    IdentExpr,
+    NumberExpr,
+    PactDecl,
+    Program,
+    RealmDecl,
+    SepDecl,
+    UnaryExpr,
+    StasisDecl,
+    WallDecl,
+)
+from sepas.units import (
+    DIM_ZERO,
+    UNIT_DIMENSIONLESS,
+    DimVec,
+    Unit,
+    UnitError,
+    check_stoichiometry,
+    dim_add,
+    dim_name,
+    dim_scale,
+    dim_sub,
+    frames_compatible,
+    parse_unit,
+)
+
+
+@dataclass
+class ResolvedSep:
+    decl: SepDecl
+    unit: Unit
+    frame: Optional[str]
+    realm_name: str
+    # Canonical SI bounds (if known)
+    si_low: Optional[float] = None
+    si_high: Optional[float] = None
+    si_nominal: Optional[float] = None
+    si_uncertainty: float = 0.0
+
+
+@dataclass
+class AnalysisResult:
+    program: Program
+    diagnostics: DiagnosticBag
+    seps: Dict[str, ResolvedSep] = field(default_factory=dict)  # Sep name -> ResolvedSep (active/merged)
+    realm_seps: Dict[str, Dict[str, ResolvedSep]] = field(default_factory=dict)
+    imported_files: List[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.diagnostics.has_errors
+
+
+def _find_std_root() -> Path:
+    # Locate repo-level std/ directory relative to this package
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        cand = parent / "std"
+        if cand.is_dir():
+            return cand
+    return Path.cwd() / "std"
+
+
+def _resolve_draw_path(module_path: str, source_file: Optional[str]) -> Optional[Path]:
+    clean = module_path.strip()
+    if not clean.endswith(".sepas"):
+        clean_sepas = clean + ".sepas"
+    else:
+        clean_sepas = clean
+
+    candidates: List[Path] = []
+    if source_file and source_file != "<input>":
+        base = Path(source_file).resolve().parent
+        candidates.append(base / clean_sepas)
+        candidates.append(base.parent / clean_sepas)
+    std_root = _find_std_root()
+    if clean_sepas.startswith("std/"):
+        candidates.append(std_root.parent / clean_sepas)
+    else:
+        candidates.append(std_root / clean_sepas)
+    candidates.append(Path.cwd() / clean_sepas)
+
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+class SemanticAnalyzer:
+    """Runs dimensional, frame, stoichiometric, and static feasibility checks."""
+
+    def __init__(self, program: Program, diagnostics: DiagnosticBag) -> None:
+        self.program = program
+        self.diags = diagnostics
+        self.result = AnalysisResult(program=program, diagnostics=diagnostics)
+        self._loaded_paths: Set[str] = set()
+
+    def analyze(self) -> AnalysisResult:
+        # 1. Resolve DRAW FROM imports first
+        for realm in self.program.realms:
+            self._resolve_imports(realm)
+
+        # 1b. Desugar OBSERVE (◉), FEEDBACK (⟳), and ENVELOPE (⬡) into first-class Seps, Pacts, Walls, and Stases
+        for realm in self.program.realms:
+            existing_seps = {s.name for s in realm.seps}
+            for obs in realm.observes:
+                if obs.name not in existing_seps:
+                    realm.seps.append(SepDecl(name=obs.name, unit_text=obs.unit_text, mode="derived", span=obs.span))
+                    existing_seps.add(obs.name)
+                realm.pacts.append(PactDecl(lhs=IdentExpr(name=obs.name, span=obs.span), kind="identity", rhs=obs.expr, span=obs.span))
+            for fb in realm.feedbacks:
+                realm.stases.append(
+                    StasisDecl(
+                        target=fb.target,
+                        goal_kind="near",
+                        target_value=fb.setpoint,
+                        unit_text=fb.unit_text,
+                        priority="primary",
+                        weight=max(10.0, fb.gain * 50.0),
+                        span=fb.span,
+                    )
+                )
+            for env in realm.envelopes:
+                realm.walls.append(
+                    WallDecl(
+                        condition=Condition(
+                            left=IdentExpr(name=env.target, span=env.span),
+                            op="below",
+                            right=NumberExpr(value=env.low, unit_text=env.unit_text, span=env.span),
+                            unit_text=env.unit_text,
+                            span=env.span,
+                        ),
+                        reason=f"{env.name}_low",
+                        span=env.span,
+                    )
+                )
+                realm.walls.append(
+                    WallDecl(
+                        condition=Condition(
+                            left=IdentExpr(name=env.target, span=env.span),
+                            op="above",
+                            right=NumberExpr(value=env.high, unit_text=env.unit_text, span=env.span),
+                            unit_text=env.unit_text,
+                            span=env.span,
+                        ),
+                        reason=f"{env.name}_high",
+                        span=env.span,
+                    )
+                )
+
+        # 2. Register all Seps with parsed Units & Frames
+        for realm in self.program.realms:
+            default_frame = realm.metadata.get("FRAME")
+            r_map: Dict[str, ResolvedSep] = {}
+            for sep in realm.seps:
+                unit = UNIT_DIMENSIONLESS
+                if sep.unit_text:
+                    try:
+                        unit = parse_unit(sep.unit_text)
+                    except UnitError as exc:
+                        self.diags.error(
+                            code="SEP201",
+                            title=f"Unrecognized unit '{sep.unit_text}' on Sep '{sep.name}'",
+                            message=str(exc),
+                            span=sep.span,
+                            suggestion="Use natural SI units like 'grams per liter', 'watts per m2', 'celsius', 'percent', or 'ppm'.",
+                        )
+                frame = sep.frame if sep.frame is not None else default_frame
+                si_lo = unit.to_si(sep.low) if sep.low is not None else None
+                si_hi = unit.to_si(sep.high) if sep.high is not None else None
+                si_nom = unit.to_si(sep.nominal) if sep.nominal is not None else None
+                si_unc = unit.to_si(sep.uncertainty, is_delta=True) if sep.uncertainty is not None else 0.0
+
+                if si_lo is not None and si_hi is not None and si_lo > si_hi:
+                    self.diags.error(
+                        code="SEP202",
+                        title=f"Inverted tunable bounds on '{sep.name}'",
+                        message=f"Lower bound ({sep.low}) is greater than upper bound ({sep.high}).",
+                        span=sep.span,
+                        suggestion=f"Swap the bounds to 'tunable {sep.high} to {sep.low}'.",
+                    )
+
+                rsep = ResolvedSep(
+                    decl=sep,
+                    unit=unit,
+                    frame=frame,
+                    realm_name=realm.name,
+                    si_low=si_lo,
+                    si_high=si_hi,
+                    si_nominal=si_nom,
+                    si_uncertainty=abs(si_unc),
+                )
+                r_map[sep.name] = rsep
+                self.result.seps[sep.name] = rsep
+                self.result.seps[f"{realm.name}.{sep.name}"] = rsep
+            self.result.realm_seps[realm.name] = r_map
+
+        # 3. Validate each Realm's Pacts, Sways, Conserves, Passes, Walls, Stases
+        for realm in self.program.realms:
+            self._check_realm(realm)
+
+        # 4. Validate top-level and realm-level Bridges (A1: unit/frame checks + unified coupling)
+        all_bridges = list(self.program.bridges)
+        for realm in self.program.realms:
+            all_bridges.extend(realm.bridges)
+        for br in all_bridges:
+            lkey = f"{br.left_realm}.{br.left_sep}" if br.left_realm else br.left_sep
+            rkey = f"{br.right_realm}.{br.right_sep}" if br.right_realm else br.right_sep
+            lsep = self.result.seps.get(lkey)
+            rsep = self.result.seps.get(rkey)
+            if lsep and rsep and br.by_expr is None:
+                if lsep.unit.dim != rsep.unit.dim:
+                    self.diags.error(
+                        code="SEP210",
+                        title="Dimensional mismatch across BRIDGE",
+                        message=(
+                            f"Cannot bridge '{lkey}' ({lsep.unit.name}, {dim_name(lsep.unit.dim)}) "
+                            f"directly to '{rkey}' ({rsep.unit.name}, {dim_name(rsep.unit.dim)})."
+                        ),
+                        span=br.span,
+                        suggestion="Ensure both bridged Seps share physical dimensions or provide a conversion factor with 'by <factor>'.",
+                    )
+                elif not frames_compatible(lsep.frame, rsep.frame):
+                    self.diags.error(
+                        code="SEP211",
+                        title="Frame mismatch across BRIDGE",
+                        message=(
+                            f"Cannot bridge '{lkey}' (frame '{lsep.frame}') "
+                            f"directly to '{rkey}' (frame '{rsep.frame}')."
+                        ),
+                        span=br.span,
+                        suggestion="Align both bridged Seps to the same frame or provide a transform factor with 'by <factor>'.",
+                    )
+
+        return self.result
+
+    def _resolve_imports(self, realm: RealmDecl) -> None:
+        for draw in realm.draws:
+            path = _resolve_draw_path(draw.module_path, self.program.filename)
+            if path is None:
+                self.diags.error(
+                    code="SEP200",
+                    title=f"Could not locate imported library '{draw.module_path}'",
+                    message=f"No SEPAS file found for 'DRAW FROM {draw.module_path}'.",
+                    span=draw.span,
+                    suggestion="Check the library path (for example, 'DRAW FROM std/astro' or 'DRAW FROM std/bio').",
+                )
+                continue
+            pstr = str(path)
+            if pstr in self._loaded_paths:
+                continue
+            self._loaded_paths.add(pstr)
+            self.result.imported_files.append(pstr)
+            src = path.read_text(encoding="utf-8")
+            sub_prog, _ = parse_source(src, filename=pstr, diagnostics=self.diags)
+            existing_names = {s.name for s in realm.seps}
+            for sub_realm in sub_prog.realms:
+                for s in sub_realm.seps:
+                    if getattr(s, "visibility", "public") == "private":
+                        continue
+                    import_name = f"{draw.alias}_{s.name}" if draw.alias else s.name
+                    if import_name not in existing_names:
+                        if draw.alias:
+                            aliased = SepDecl(
+                                name=import_name,
+                                unit_text=s.unit_text,
+                                frame=s.frame,
+                                mode=s.mode,
+                                nominal=s.nominal,
+                                uncertainty=s.uncertainty,
+                                low=s.low,
+                                high=s.high,
+                                start_value=s.start_value,
+                                confidence_percent=s.confidence_percent,
+                                visibility="public",
+                                span=s.span,
+                            )
+                            realm.seps.append(aliased)
+                        else:
+                            realm.seps.append(s)
+                        existing_names.add(import_name)
+                if not draw.alias:
+                    realm.pacts.extend(sub_realm.pacts)
+                    realm.conserves.extend(sub_realm.conserves)
+
+    # ------------------------------------------------------------------
+    # Expression Dimension & Frame Inference
+    # ------------------------------------------------------------------
+
+    def _infer_expr(
+        self,
+        expr: Expr,
+        realm: RealmDecl,
+        allow_frame_mix: bool = False,
+    ) -> Tuple[Optional[DimVec], Optional[str]]:
+        if isinstance(expr, NumberExpr):
+            if expr.unit_text:
+                try:
+                    u = parse_unit(expr.unit_text)
+                    return u.dim, None
+                except UnitError as exc:
+                    self.diags.error(
+                        code="SEP201",
+                        title=f"Unrecognized unit '{expr.unit_text}'",
+                        message=str(exc),
+                        span=expr.span,
+                        suggestion="Use a valid SI or domain unit name.",
+                    )
+                    return None, None
+            return DIM_ZERO, None
+
+        if isinstance(expr, IdentExpr):
+            rsep = self._lookup_sep(expr.full_name, realm)
+            if rsep is None:
+                return None, None
+            return rsep.unit.dim, rsep.frame
+
+        if isinstance(expr, UnaryExpr):
+            return self._infer_expr(expr.operand, realm, allow_frame_mix=allow_frame_mix)
+
+        if isinstance(expr, CallExpr):
+            if expr.func.lower() in {"gradient_of", "flux_across"}:
+                return None, None
+            if expr.func.lower() in {"sqrt"} and expr.args:
+                d, f = self._infer_expr(expr.args[0], realm, allow_frame_mix=allow_frame_mix)
+                if d is not None and all(x % 2 == 0 for x in d):
+                    return tuple(x // 2 for x in d), f  # type: ignore[return-value]
+                return None, f
+            if expr.func.lower() in {"exp", "log", "ln", "sin", "cos", "tan", "tanh", "abs"}:
+                if expr.args:
+                    d, f = self._infer_expr(expr.args[0], realm, allow_frame_mix=allow_frame_mix)
+                    if expr.func.lower() == "abs":
+                        return d, f
+                    if d is not None and d != DIM_ZERO:
+                        self.diags.error(
+                            code="SEP203",
+                            title=f"Dimensional argument to '{expr.func}'",
+                            message=f"Transcendental function '{expr.func}' requires a dimensionless argument, but received {dim_name(d)}.",
+                            span=expr.span,
+                            suggestion="Divide by a characteristic reference quantity to make the argument dimensionless.",
+                        )
+                return DIM_ZERO, None
+            return None, None
+
+        if isinstance(expr, BinaryExpr):
+            ld, lf = self._infer_expr(expr.left, realm, allow_frame_mix=allow_frame_mix)
+            rd, rf = self._infer_expr(expr.right, realm, allow_frame_mix=allow_frame_mix)
+
+            if not allow_frame_mix and not frames_compatible(lf, rf):
+                self.diags.error(
+                    code="SEP204",
+                    title="Coordinate frame mismatch",
+                    message=f"Cannot combine a quantity in frame '{lf}' with a quantity in frame '{rf}' directly.",
+                    span=expr.span,
+                    suggestion=f"Introduce an explicit coordinate transformation Pact ('transforms {lf} to {rf}') before combining these Seps.",
+                )
+
+            out_frame = lf if lf is not None else rf
+
+            if expr.op in {"+", "-"}:
+                if ld is not None and rd is not None and ld != rd:
+                    # Allow adding a bare dimensionless scalar literal only if not both dimensional
+                    if not (isinstance(expr.left, NumberExpr) and expr.left.unit_text is None) and not (
+                        isinstance(expr.right, NumberExpr) and expr.right.unit_text is None
+                    ):
+                        self.diags.error(
+                            code="SEP205",
+                            title="Incompatible physical units in addition/subtraction",
+                            message=(
+                                f"Cannot combine {dim_name(ld)} with {dim_name(rd)} using '{expr.op}'. "
+                                "Physical quantities must share the same dimensions to be added or subtracted."
+                            ),
+                            span=expr.span,
+                            suggestion="Verify unit declarations or multiply by a physical conversion constant.",
+                        )
+                        return None, out_frame
+                return (ld if ld is not None else rd), out_frame
+
+            if expr.op == "*":
+                if ld is not None and rd is not None:
+                    return dim_add(ld, rd), out_frame
+                return None, out_frame
+
+            if expr.op == "/":
+                if ld is not None and rd is not None:
+                    return dim_sub(ld, rd), out_frame
+                return None, out_frame
+
+            if expr.op == "^":
+                if rd is not None and rd != DIM_ZERO:
+                    self.diags.error(
+                        code="SEP206",
+                        title="Exponent must be dimensionless",
+                        message=f"Cannot raise a physical quantity to a dimensional power ({dim_name(rd)}).",
+                        span=expr.span,
+                        suggestion="Use a pure number as the exponent.",
+                    )
+                if ld is not None and isinstance(expr.right, NumberExpr) and float(expr.right.value).is_integer():
+                    return dim_scale(ld, int(expr.right.value)), out_frame
+                return None, out_frame
+
+        return None, None
+
+    def _lookup_sep(self, name: str, realm: RealmDecl) -> Optional[ResolvedSep]:
+        rmap = self.result.realm_seps.get(realm.name, {})
+        if name in rmap:
+            return rmap[name]
+        return self.result.seps.get(name)
+
+    def _collect_idents(self, expr: Expr) -> Set[str]:
+        if isinstance(expr, IdentExpr):
+            return {expr.name}
+        if isinstance(expr, UnaryExpr):
+            return self._collect_idents(expr.operand)
+        if isinstance(expr, BinaryExpr):
+            return self._collect_idents(expr.left) | self._collect_idents(expr.right)
+        if isinstance(expr, CallExpr):
+            out: Set[str] = set()
+            for a in expr.args:
+                out |= self._collect_idents(a)
+            return out
+        return set()
+
+    # ------------------------------------------------------------------
+    # Realm-level Checks
+    # ------------------------------------------------------------------
+
+    def _check_realm(self, realm: RealmDecl) -> None:
+        # 1. PACT dimensional, frame, and cyclic-identity checks
+        id_edges: Dict[str, Set[str]] = {}
+        for pact in realm.pacts:
+            allow_mix = pact.transforms is not None
+            ld, lf = self._infer_expr(pact.lhs, realm, allow_frame_mix=allow_mix)
+            rd, rf = self._infer_expr(pact.rhs, realm, allow_frame_mix=allow_mix)
+
+            if not allow_mix and not frames_compatible(lf, rf):
+                self.diags.error(
+                    code="SEP204",
+                    title="Coordinate frame mismatch in PACT",
+                    message=f"Left side is in frame '{lf}' while right side is in frame '{rf}'.",
+                    span=pact.span,
+                    suggestion=f"Add 'transforms {lf} to {rf}' to this Pact if it defines a frame transformation.",
+                )
+
+            if pact.kind == "identity" and pact.by_expr is None:
+                if ld is not None and rd is not None and ld != rd:
+                    # Only flag if both sides have explicit non-zero or declared mismatched dims
+                    self.diags.error(
+                        code="SEP207",
+                        title="Dimensional mismatch across Identity Pact (≡)",
+                        message=(
+                            f"Left side has dimension {dim_name(ld)}, but right side has dimension {dim_name(rd)}."
+                        ),
+                        span=pact.span,
+                        suggestion="Ensure both sides of ≡ have matching physical units or include an explicit physical constant.",
+                    )
+
+            # Record direct identity dependencies for cycle detection
+            if pact.kind == "identity" and isinstance(pact.lhs, IdentExpr):
+                rhs_vars = self._collect_idents(pact.rhs)
+                id_edges.setdefault(pact.lhs.name, set()).update(rhs_vars)
+
+        self._check_identity_cycles(id_edges, realm)
+
+        # 2. SWAY checks
+        for sway in realm.sways:
+            self._infer_expr(sway.source, realm)
+            if sway.lag_unit:
+                try:
+                    lu = parse_unit(sway.lag_unit)
+                    if lu.dim != (0, 0, 1, 0, 0, 0, 0):
+                        self.diags.error(
+                            code="SEP208",
+                            title="Echo lag must have time units",
+                            message=f"Lag unit '{sway.lag_unit}' has dimension {dim_name(lu.dim)}, not time.",
+                            span=sway.span,
+                            suggestion="Use time units such as 'seconds', 'minutes', or 'hours'.",
+                        )
+                except UnitError as exc:
+                    self.diags.error(code="SEP201", title="Invalid lag unit", message=str(exc), span=sway.span)
+
+        # 3. CONSERVE stoichiometry & mass/energy checks
+        for cons in realm.conserves:
+            if cons.kind == "REACTION":
+                try:
+                    balanced, imbal = check_stoichiometry(cons.lhs_species, cons.rhs_species)
+                    if not balanced:
+                        details = ", ".join(
+                            f"{el}: {lc:g} on left vs {rc:g} on right" for el, (lc, rc) in imbal.items()
+                        )
+                        self.diags.error(
+                            code="SEP209",
+                            title="Unbalanced chemical stoichiometry in CONSERVE REACTION",
+                            message=f"Atomic conservation is violated ({details}).",
+                            span=cons.span,
+                            suggestion="Adjust the stoichiometric coefficients so every element has identical atom counts on both sides.",
+                        )
+                except ValueError as exc:
+                    self.diags.error(
+                        code="SEP209",
+                        title="Invalid chemical formula in CONSERVE REACTION",
+                        message=str(exc),
+                        span=cons.span,
+                        suggestion="Use standard chemical formulas like H2O, CO2, CH4, O2, C6H12O6.",
+                    )
+            elif cons.lhs_expr and cons.rhs_expr:
+                ld, _ = self._infer_expr(cons.lhs_expr, realm)
+                rd, _ = self._infer_expr(cons.rhs_expr, realm)
+                if ld is not None and rd is not None and ld != rd:
+                    self.diags.error(
+                        code="SEP207",
+                        title=f"Dimensional mismatch in CONSERVE {cons.kind}",
+                        message=f"Left side ({dim_name(ld)}) does not match right side ({dim_name(rd)}).",
+                        span=cons.span,
+                        suggestion="Check that all terms in the conservation law share identical physical dimensions.",
+                    )
+
+        # 4. WALL dimensional checks & static feasibility / contradiction detection
+        # Track implied allowed intervals per Sep: [min_allowed, max_allowed] in canonical SI
+        wall_min: Dict[str, Tuple[float, WallDecl]] = {}
+        wall_max: Dict[str, Tuple[float, WallDecl]] = {}
+
+        for wall in realm.walls:
+            self._check_condition_dims(wall.condition, realm, "WALL")
+            if isinstance(wall.condition.left, IdentExpr) and isinstance(wall.condition.right, NumberExpr):
+                sname = wall.condition.left.name
+                rsep = self._lookup_sep(sname, realm)
+                if rsep is not None:
+                    rhs_unit = parse_unit(wall.condition.right.unit_text) if wall.condition.right.unit_text else rsep.unit
+                    if rhs_unit.dim == rsep.unit.dim:
+                        rhs_si = rhs_unit.to_si(wall.condition.right.value)
+                        # Remember WALL forbids the condition!
+                        # '⊘ X below 20' forbids X < 20  => X >= 20 (lower bound)
+                        # '⊘ X above 15' forbids X > 15  => X <= 15 (upper bound)
+                        if wall.condition.op in {"below"}:
+                            prev = wall_min.get(sname)
+                            if prev is None or rhs_si > prev[0]:
+                                wall_min[sname] = (rhs_si, wall)
+                        elif wall.condition.op in {"above"}:
+                            prev = wall_max.get(sname)
+                            if prev is None or rhs_si < prev[0]:
+                                wall_max[sname] = (rhs_si, wall)
+
+        # Check impossible WALL pairs (e.g., X >= 20 AND X <= 15)
+        for sname in set(wall_min) & set(wall_max):
+            lo_si, lo_w = wall_min[sname]
+            hi_si, hi_w = wall_max[sname]
+            if lo_si > hi_si + 1e-12:
+                rsep = self._lookup_sep(sname, realm)
+                lo_disp = rsep.unit.from_si(lo_si) if rsep else lo_si
+                hi_disp = rsep.unit.from_si(hi_si) if rsep else hi_si
+                uname = rsep.unit.name if rsep else ""
+                self.diags.warning(
+                    code="SEP211",
+                    title=f"Contradictory WALL limits on '{sname}'",
+                    message=(
+                        f"Your WALLs forbid '{sname}' from being below {lo_disp:g} {uname} "
+                        f"AND forbid it from being above {hi_disp:g} {uname}. No physical value can satisfy both simultaneously."
+                    ),
+                    span=hi_w.span,
+                    suggestion="Relax one of the conflicting WALL limits or inspect this contradiction with 'sepas strain'.",
+                )
+
+        # Check tunable bounds vs WALLs
+        for sname, rsep in self.result.realm_seps.get(realm.name, {}).items():
+            if rsep.decl.mode == "tunable" and rsep.si_low is not None and rsep.si_high is not None:
+                if sname in wall_min and rsep.si_high < wall_min[sname][0] - 1e-12:
+                    self.diags.warning(
+                        code="SEP212",
+                        title=f"Tunable range of '{sname}' cannot satisfy WALL",
+                        message=f"'{sname}' is tunable up to {rsep.decl.high}, which is strictly below its mandatory WALL floor.",
+                        span=rsep.decl.span,
+                        suggestion="Expand the tunable upper bound or relax the WALL.",
+                    )
+                if sname in wall_max and rsep.si_low > wall_max[sname][0] + 1e-12:
+                    self.diags.warning(
+                        code="SEP212",
+                        title=f"Tunable range of '{sname}' cannot satisfy WALL",
+                        message=f"'{sname}' has tunable minimum {rsep.decl.low}, which exceeds its mandatory WALL ceiling.",
+                        span=rsep.decl.span,
+                        suggestion="Lower the tunable minimum bound or relax the WALL.",
+                    )
+
+        # 5. PASS dimensional & reachability checks
+        for p in realm.passes:
+            self._check_condition_dims(p.condition, realm, "PASS")
+            if isinstance(p.condition.left, IdentExpr) and isinstance(p.condition.right, NumberExpr):
+                rsep = self._lookup_sep(p.condition.left.name, realm)
+                if rsep is not None and rsep.decl.mode == "tunable" and rsep.si_low is not None and rsep.si_high is not None:
+                    rhs_u = parse_unit(p.condition.right.unit_text) if p.condition.right.unit_text else rsep.unit
+                    if rhs_u.dim == rsep.unit.dim:
+                        rhs_si = rhs_u.to_si(p.condition.right.value)
+                        if p.condition.op == "below" and rhs_si < rsep.si_low:
+                            self.diags.warning(
+                                code="SEP213",
+                                title=f"Unreachable PASS regime '{p.regime_name}'",
+                                message=f"Regime triggers below {p.condition.right.value}, which is below the tunable minimum ({rsep.decl.low}) of '{rsep.decl.name}'.",
+                                span=p.span,
+                                suggestion="Adjust the PASS threshold or the tunable range.",
+                            )
+                        elif p.condition.op == "above" and rhs_si > rsep.si_high:
+                            self.diags.warning(
+                                code="SEP213",
+                                title=f"Unreachable PASS regime '{p.regime_name}'",
+                                message=f"Regime triggers above {p.condition.right.value}, which exceeds the tunable maximum ({rsep.decl.high}) of '{rsep.decl.name}'.",
+                                span=p.span,
+                                suggestion="Adjust the PASS threshold or the tunable range.",
+                            )
+
+        # 6. STASIS unit checks
+        for st in realm.stases:
+            rsep = self._lookup_sep(st.target, realm)
+            if rsep and st.unit_text:
+                try:
+                    su = parse_unit(st.unit_text)
+                    if su.dim != rsep.unit.dim:
+                        self.diags.error(
+                            code="SEP207",
+                            title=f"Unit mismatch in STASIS goal for '{st.target}'",
+                            message=f"'{st.target}' has dimension {dim_name(rsep.unit.dim)}, but STASIS target uses '{st.unit_text}' ({dim_name(su.dim)}).",
+                            span=st.span,
+                            suggestion=f"Express the STASIS target in '{rsep.unit.name}' or a dimensionally equivalent unit.",
+                        )
+                except UnitError as exc:
+                    self.diags.error(code="SEP201", title="Invalid STASIS unit", message=str(exc), span=st.span)
+
+    def _check_condition_dims(self, cond: Condition, realm: RealmDecl, ctx_name: str) -> None:
+        ld, lf = self._infer_expr(cond.left, realm)
+        rd, rf = self._infer_expr(cond.right, realm)
+        if not frames_compatible(lf, rf):
+            self.diags.error(
+                code="SEP204",
+                title=f"Coordinate frame mismatch in {ctx_name}",
+                message=f"Condition compares frame '{lf}' against frame '{rf}'.",
+                span=cond.span,
+                suggestion="Transform both quantities into the same coordinate frame first.",
+            )
+        if ld is not None and rd is not None and ld != rd:
+            # Allow bare unitless number right-hand side (inherits LHS unit)
+            if not (isinstance(cond.right, NumberExpr) and cond.right.unit_text is None):
+                self.diags.error(
+                    code="SEP207",
+                    title=f"Incompatible units in {ctx_name} condition",
+                    message=f"Cannot compare {dim_name(ld)} against {dim_name(rd)}.",
+                    span=cond.span,
+                    suggestion="Use matching physical units on both sides of the comparison.",
+                )
+
+    def _check_identity_cycles(self, edges: Dict[str, Set[str]], realm: RealmDecl) -> None:
+        visited: Set[str] = set()
+        stack: Set[str] = set()
+
+        def dfs(node: str) -> bool:
+            visited.add(node)
+            stack.add(node)
+            for nxt in edges.get(node, ()):
+                if nxt in stack:
+                    self.diags.error(
+                        code="SEP214",
+                        title=f"Cyclic Identity Pact loop involving '{node}' and '{nxt}'",
+                        message=f"'{node}' and '{nxt}' define each other circularly via Identity Pacts (≡).",
+                        span=realm.span,
+                        suggestion="Break the circular identity or replace one Identity Pact (≡) with a bidirectional equilibrium Pact (⇄).",
+                    )
+                    return True
+                if nxt not in visited and dfs(nxt):
+                    return True
+            stack.remove(node)
+            return False
+
+        for n in list(edges.keys()):
+            if n not in visited:
+                dfs(n)
+
+
+def analyze_source(
+    source: str,
+    filename: str = "<input>",
+) -> AnalysisResult:
+    """Parse and statically analyze a SEPAS source string."""
+    program, diags = parse_source(source, filename=filename)
+    analyzer = SemanticAnalyzer(program, diags)
+    return analyzer.analyze()

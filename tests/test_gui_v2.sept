@@ -1,0 +1,92 @@
+"""Tests for Modular 10-File `sepas-gui` v2.0 Workbench & 14 Inline SVG Charts."""
+
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+from sepas.compiler import compile_sepas
+from sepas.gui import create_gui_server
+from sepas.gui.app import DEFAULT_TEMPLATE
+from sepas.gui.charts import CHART_CATALOG
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class TestGUIV2(unittest.TestCase):
+    def test_v2_endpoints_security_headers_and_14_charts(self) -> None:
+        self.assertEqual(len(CHART_CATALOG), 14)
+        server = create_gui_server(host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+        op = _opener()
+
+        def get(path: str) -> dict:
+            with op.open(f"{base}{path}", timeout=5) as r:
+                self.assertIn("Content-Security-Policy", r.headers)
+                return json.loads(r.read().decode("utf-8"))
+
+        def post(path: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with op.open(req, timeout=5) as r:
+                self.assertIn("Content-Security-Policy", r.headers)
+                return json.loads(r.read().decode("utf-8"))
+
+        try:
+            self.assertTrue(get("/api/health")["ok"])
+            self.assertEqual(len(get("/api/tutor/tour")["steps"]), 10)
+            self.assertGreaterEqual(len(get("/api/tutor/quiz")["items"]), 40)
+            self.assertEqual(len(get("/api/builder/steps")["steps"]), 7)
+            self.assertGreater(len(get("/api/editor/completions")["items"]), 15)
+
+            bld = post("/api/builder/generate", {"name": "Test_Lab", "domain": "thermo"})
+            self.assertTrue(bld["ok"])
+
+            snap = post("/api/journal/snapshot", {"source": DEFAULT_TEMPLATE, "filename": "lab.sepas"})
+            self.assertTrue(snap["ok"])
+            sid = snap["entry"]["id"]
+            self.assertTrue(post("/api/journal/restore", {"id": sid})["ok"])
+            self.assertTrue(post("/api/journal/report", {"source": DEFAULT_TEMPLATE, "filename": "lab.sepas"})["ok"])
+
+            repl_out = post("/api/repl", {"command": ":check", "source": DEFAULT_TEMPLATE})
+            self.assertTrue(repl_out["ok"])
+            self.assertIn("OK:", repl_out["output"])
+
+            toks = post("/api/editor/tokens", {"source": DEFAULT_TEMPLATE})
+            self.assertGreater(len(toks["tokens"]), 10)
+
+            mod, _ = compile_sepas(DEFAULT_TEMPLATE, filename="lab.sepas")
+            assert mod is not None
+            b64 = base64.b64encode(mod.to_bytes()).decode("ascii")
+            insp = post("/api/seal/inspect", {"sepc_b64": b64})
+            self.assertTrue(insp["verified"])
+            self.assertIn("<svg", insp["pulse_svg"])
+            diff = post("/api/seal/diff", {"old_b64": b64, "new_b64": b64})
+            self.assertTrue(diff["diff"]["identical_bytes"])
+
+            conflict = (REPO_ROOT / "examples" / "atlas" / "17_autoheal_conflict.sepas").read_text(encoding="utf-8")
+            suite = post("/api/debug/suite", {"source": conflict, "sep_a": "Heater_Power", "vals_a": [600.0, 900.0], "sep_b": "Cooling_Capacity", "vals_b": [600.0, 900.0]})
+            self.assertTrue(suite["ok"])
+            self.assertIn("<svg", suite["whatif_matrix_svg"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

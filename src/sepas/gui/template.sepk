@@ -1,0 +1,458 @@
+"""SEPAS Native Workbench v2.0 HTML/CSS/Inline Script Template (`gui/template.sepk`).
+
+Zero external fonts, zero CDNs, pure SEPAS canon terminology, Crystal Light &
+Abyss Dark themes, keyboard-accessible Command Palette, and inline SVG charts.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from typing import Dict, List
+
+from sepas import __version__
+
+
+def render_workbench_html(
+    initial_source: str,
+    initial_filename: str,
+    examples: List[Dict[str, str]],
+) -> str:
+    init_src_js = json.dumps(initial_source)
+    init_file_js = json.dumps(initial_filename)
+    examples_js = json.dumps(examples)
+
+    glyphs = [
+        ("◎", "@", "Sep (quantity)"),
+        ("↗", "~+>", "Positive Sway"),
+        ("↘", "~->", "Negative Sway"),
+        ("≡", "===", "Identity Pact"),
+        ("⇄", "<=>", "Bidirectional Pact"),
+        ("⫶", "|||", "Pass (regime)"),
+        ("⊘", "!!", "Wall (hard limit)"),
+        ("✦", "**", "Stasis (goal)"),
+        ("◉", "(?)", "Observe (telemetry)"),
+        ("⟳", "<~>", "Feedback (control)"),
+        ("⬡", "<<>>", "Envelope (safe band)"),
+        ("◫", "##", "Field (space)"),
+        ("∿", "~~", "Rhythm (cycle)"),
+        ("⤺", "<<~", "Echo (lag)"),
+        ("±", "+/-", "Uncertainty"),
+        ("⇌", "<>", "Bridge (link)"),
+        ("◇", "*?*", "Spectrum (sweep)"),
+        ("⇢", "-->", "Pulse-Step (increment)"),
+        ("≋", "~~=", "Assimilation (stream)"),
+    ]
+    glyph_buttons = "".join(
+        f'<button type="button" class="gbtn" title="{html.escape(lbl)} (ASCII: {html.escape(asc)})" '
+        f'aria-label="Insert {html.escape(lbl)}" onclick="insertGlyph(\'{g} \')">'
+        f'{g}<span>{html.escape(lbl.split(" ")[0])}</span></button>'
+        for g, asc, lbl in glyphs
+    )
+    cheat_rows = "".join(
+        f"<tr><td class='glyph-cell'>{g}</td><td><code>{html.escape(asc)}</code></td><td>{html.escape(lbl)}</td></tr>"
+        for g, asc, lbl in glyphs
+    )
+
+    return f"""<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SEPAS Native Workbench v{html.escape(__version__)}</title>
+<style>
+:root {{
+  --bg: #f4f7f9;
+  --panel: #ffffff;
+  --ink: #0f172a;
+  --muted: #475569;
+  --border: #cbd5e1;
+  --accent: #0e7490;
+  --accent-soft: #e0f2fe;
+  --ok: #0f766e;
+  --bad: #dc2626;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+}}
+[data-theme="dark"] {{
+  --bg: #0b1220;
+  --panel: #111a2e;
+  --ink: #e2e8f0;
+  --muted: #94a3b8;
+  --border: #26344f;
+  --accent: #22d3ee;
+  --accent-soft: #0f2940;
+  --ok: #2dd4bf;
+  --bad: #f87171;
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0; font-family: var(--sans); background: var(--bg); color: var(--ink);
+  display: flex; flex-direction: column; min-height: 100vh;
+}}
+header {{
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+}}
+header h1 {{ font-size: 1rem; margin: 0; letter-spacing: 0.02em; }}
+.badge {{ font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-weight: 600; }}
+.toolbar {{ display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }}
+button, select {{
+  font-family: var(--sans); font-size: 0.82rem; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--panel); color: var(--ink); cursor: pointer;
+}}
+button:hover, button:focus-visible {{ border-color: var(--accent); outline: 2px solid var(--accent-soft); }}
+button.primary {{ background: var(--accent); color: #ffffff; border-color: var(--accent); font-weight: 600; }}
+[data-theme="dark"] button.primary {{ color: #06202a; }}
+.glyph-bar {{
+  display: flex; gap: 4px; flex-wrap: wrap; padding: 6px 16px;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+}}
+.gbtn {{ display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; font-size: 0.78rem; }}
+.gbtn span {{ font-size: 0.68rem; color: var(--muted); }}
+main {{
+  display: grid; grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.15fr);
+  gap: 12px; padding: 12px 16px; flex: 1;
+}}
+@media (max-width: 900px) {{ main {{ grid-template-columns: 1fr; }} }}
+.card {{
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  display: flex; flex-direction: column; overflow: hidden;
+}}
+.card-head {{
+  padding: 8px 12px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 8px; font-size: 0.84rem; font-weight: 600;
+}}
+textarea#editor {{
+  flex: 1; min-height: 460px; width: 100%; border: 0; padding: 12px;
+  font-family: var(--mono); font-size: 0.85rem; line-height: 1.5;
+  background: var(--panel); color: var(--ink); resize: vertical;
+}}
+.tabs {{ display: flex; gap: 4px; flex-wrap: wrap; padding: 6px 10px; border-bottom: 1px solid var(--border); }}
+.tab.active {{ background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }}
+.pane {{ padding: 12px; overflow: auto; max-height: 540px; font-size: 0.84rem; }}
+.pane.hidden {{ display: none; }}
+.dropzone {{
+  border: 2px dashed var(--border); border-radius: 8px; padding: 16px; text-align: center;
+  margin-bottom: 10px; color: var(--muted);
+}}
+.dropzone.over {{ border-color: var(--accent); background: var(--accent-soft); }}
+pre {{ background: var(--bg); padding: 10px; border-radius: 6px; overflow: auto; font-family: var(--mono); font-size: 0.78rem; }}
+table {{ width: 100%; border-collapse: collapse; font-size: 0.8rem; }}
+th, td {{ border-bottom: 1px solid var(--border); padding: 5px 7px; text-align: left; }}
+.glyph-cell {{ font-size: 1.05rem; text-align: center; font-weight: 700; }}
+.status-ok {{ color: var(--ok); font-weight: 600; }}
+.status-bad {{ color: var(--bad); font-weight: 600; }}
+.sepas-chart {{ max-width: 100%; height: auto; display: block; margin: 8px 0; }}
+.modal-bg {{
+  position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45);
+  display: none; align-items: flex-start; justify-content: center; padding-top: 8vh; z-index: 40;
+}}
+.modal-bg.open {{ display: flex; }}
+.modal {{
+  width: min(560px, 92vw); background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px;
+}}
+.modal input {{ width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px; }}
+footer {{
+  padding: 6px 16px; font-size: 0.75rem; color: var(--muted);
+  border-top: 1px solid var(--border); background: var(--panel); display: flex; gap: 14px;
+}}
+</style>
+</head>
+<body>
+<header role="banner">
+  <h1>SEPAS Native Workbench</h1>
+  <span class="badge">v{html.escape(__version__)} Spectrum</span>
+  <select id="example-select" aria-label="Load example Realm" onchange="loadExample(this.value)">
+    <option value="">Open Example Realm…</option>
+  </select>
+  <div class="toolbar">
+    <button type="button" id="btn-format" onclick="formatRealm('unicode')">Format</button>
+    <button type="button" id="btn-compile" class="primary" onclick="compileRealm()">Crystalize (.sepc)</button>
+    <button type="button" id="btn-run" class="primary" onclick="settleRealm()">Settle Realm</button>
+    <button type="button" id="btn-probes" onclick="runProbes()">Run Probes</button>
+    <button type="button" id="btn-prove" onclick="proveRealm()">Prove Walls</button>
+    <button type="button" id="btn-palette" onclick="togglePalette()" title="Ctrl+K / Cmd+K">Commands</button>
+    <button type="button" id="btn-theme" onclick="toggleTheme()">Theme</button>
+  </div>
+</header>
+
+<nav class="glyph-bar" aria-label="SEPAS 19-Glyph Palette">
+  {glyph_buttons}
+</nav>
+
+<main>
+  <section class="card" aria-label="Realm Source Editor">
+    <div class="card-head">
+      <span id="filename-label">{html.escape(initial_filename)}</span>
+      <span id="status-pill" class="status-ok" style="margin-left:auto;">Realm ready</span>
+    </div>
+    <textarea id="editor" spellcheck="false" aria-label="SEPAS Realm source code"></textarea>
+    <div id="diag-box" style="padding:6px 12px;font-size:0.78rem;border-top:1px solid var(--border);"></div>
+  </section>
+
+  <section class="card" aria-label="Workbench Inspection Panels">
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tab-guide" class="tab active" onclick="showTab('guide')">Start Here (Guide)</button>
+      <button type="button" role="tab" id="tab-settle" class="tab" onclick="showTab('settle')">Settle & Charts</button>
+      <button type="button" role="tab" id="tab-seal" class="tab" onclick="showTab('seal')">Harmonic Seal (.sepc)</button>
+      <button type="button" role="tab" id="tab-tracer" class="tab" onclick="showTab('tracer')">Resonance Tracer</button>
+      <button type="button" role="tab" id="tab-builder" class="tab" onclick="showTab('builder')">Realm Builder</button>
+      <button type="button" role="tab" id="tab-journal" class="tab" onclick="showTab('journal')">Journal & Receipts</button>
+      <button type="button" role="tab" id="tab-repl" class="tab" onclick="showTab('repl')">REPL</button>
+    </div>
+
+    <div id="pane-guide" class="pane" role="tabpanel">
+      <h2>Newcomer Guide — Pure Declarative Modeling</h2>
+      <p>Declare physical quantities (<strong>Seps</strong>), laws (<strong>Pacts</strong>), safety boundaries (<strong>Walls</strong>), and goals (<strong>Stasis</strong>). Zero loops, zero branches, zero imperative assignments.</p>
+      <p>Press <strong>Ctrl+K</strong> (or <strong>Cmd+K</strong>) to open the Command Palette, click <strong>Crystalize (.sepc)</strong> to compile a SHA-256 verified Harmonic Seal, and press <strong>Settle Realm</strong> to resolve equilibrium.</p>
+      <h3>19 Bijective SEPAS Glyphs</h3>
+      <table><thead><tr><th>Glyph</th><th>ASCII</th><th>Role</th></tr></thead><tbody>{cheat_rows}</tbody></table>
+    </div>
+
+    <div id="pane-settle" class="pane hidden" role="tabpanel">
+      <div id="settle-summary">Run <strong>Settle Realm</strong> to compute equilibrium values, Wall Margin Gauges, and charts.</div>
+      <div id="settle-svg"></div>
+      <div id="settle-extra"></div>
+    </div>
+
+    <div id="pane-seal" class="pane hidden" role="tabpanel">
+      <div id="seal-drop" class="dropzone" tabindex="0">Drop a compiled <code>.sepc</code> Harmonic Seal here to inspect pulses and run Resonance Tracer without source.</div>
+      <div id="seal-output">Click <strong>Crystalize (.sepc)</strong> to build and inspect the Seal Matrix &amp; Pulse Frequency.</div>
+    </div>
+
+    <div id="pane-tracer" class="pane hidden" role="tabpanel">
+      <button type="button" class="primary" onclick="runTracer()">Run Dual-Mode Resonance Tracer</button>
+      <div id="tracer-output" style="margin-top:8px;">Traces strain backward through raw source or compiled <code>.sepc</code> seals (Tornado Trace, Causal Bloom, Gradient Rose, Auto-Heal).</div>
+    </div>
+
+    <div id="pane-builder" class="pane hidden" role="tabpanel">
+      <h3>7-Step Guided Realm Builder</h3>
+      <label>Realm Name: <input id="bld-name" value="Thermal_Lab"></label>
+      <label>Domain: <input id="bld-domain" value="thermo-control"></label>
+      <button type="button" class="primary" onclick="runBuilder()">Generate &amp; Verify Realm</button>
+      <div id="builder-output" style="margin-top:8px;"></div>
+    </div>
+
+    <div id="pane-journal" class="pane hidden" role="tabpanel">
+      <button type="button" onclick="saveSnapshot()">Save Snapshot</button>
+      <button type="button" onclick="buildReport()">Build Lab Report</button>
+      <div id="journal-output" style="margin-top:8px;"></div>
+    </div>
+
+    <div id="pane-repl" class="pane hidden" role="tabpanel">
+      <div style="display:flex;gap:6px;">
+        <input id="repl-input" aria-label="REPL command (:settle, :check, :seps, :walls, :help)" title=":settle | :check | :seps | :walls | :help" style="flex:1;padding:6px 8px;">
+        <button type="button" class="primary" onclick="runRepl()">Send</button>
+      </div>
+      <pre id="repl-output" style="margin-top:8px;">Ready.</pre>
+    </div>
+  </section>
+</main>
+
+<div id="cmd-palette" class="modal-bg" role="dialog" aria-modal="true" aria-label="Command Palette">
+  <div class="modal">
+    <input id="cmd-filter" aria-label="Filter commands" title="Jump to command…" oninput="filterCommands(this.value)">
+    <div id="cmd-list" style="display:flex;flex-direction:column;gap:4px;"></div>
+    <button type="button" style="margin-top:8px;" onclick="togglePalette()">Close (Esc)</button>
+  </div>
+</div>
+
+<footer>
+  <span>Zero-Dependency Local Workbench</span>
+  <span>svgHBarChart • Deterministic Inline SVG</span>
+  <span id="theme-label">Theme: Crystal Light</span>
+</footer>
+
+<script>
+const INIT_SRC = {init_src_js};
+const INIT_FILE = {init_file_js};
+const EXAMPLES = {examples_js};
+const COMMANDS = [
+  {{ label: "Crystalize (.sepc)", run: () => compileRealm() }},
+  {{ label: "Settle Realm", run: () => settleRealm() }},
+  {{ label: "Run Dual-Mode Resonance Tracer", run: () => {{ showTab("tracer"); runTracer(); }} }},
+  {{ label: "Run Probes", run: () => runProbes() }},
+  {{ label: "Prove Walls", run: () => proveRealm() }},
+  {{ label: "Format Unicode", run: () => formatRealm("unicode") }},
+  {{ label: "Format ASCII", run: () => formatRealm("ascii") }},
+  {{ label: "Toggle Theme (Crystal Light / Abyss Dark)", run: () => toggleTheme() }},
+  {{ label: "Save Session Snapshot", run: () => {{ showTab("journal"); saveSnapshot(); }} }},
+];
+
+const editor = document.getElementById("editor");
+editor.value = INIT_SRC;
+let currentFile = INIT_FILE;
+
+(function populateExamples() {{
+  const sel = document.getElementById("example-select");
+  for (const ex of EXAMPLES) {{
+    const opt = document.createElement("option");
+    opt.value = ex.path; opt.textContent = ex.name;
+    sel.appendChild(opt);
+  }}
+}})();
+
+function showTab(name) {{
+  for (const el of document.querySelectorAll(".pane")) el.classList.add("hidden");
+  for (const el of document.querySelectorAll(".tab")) el.classList.remove("active");
+  const pane = document.getElementById("pane-" + name);
+  const tab = document.getElementById("tab-" + name);
+  if (pane) pane.classList.remove("hidden");
+  if (tab) tab.classList.add("active");
+}}
+
+function insertGlyph(txt) {{
+  const s = editor.selectionStart, e = editor.selectionEnd;
+  editor.value = editor.value.slice(0, s) + txt + editor.value.slice(e);
+  editor.selectionStart = editor.selectionEnd = s + txt.length;
+  editor.focus();
+}}
+
+function toggleTheme() {{
+  const htmlEl = document.documentElement;
+  const dark = htmlEl.getAttribute("data-theme") === "dark";
+  htmlEl.setAttribute("data-theme", dark ? "light" : "dark");
+  document.getElementById("theme-label").textContent = dark ? "Theme: Crystal Light" : "Theme: Abyss Dark";
+  try {{ localStorage.setItem("sepas_theme", dark ? "light" : "dark"); }} catch (_e) {{}}
+}}
+
+function togglePalette() {{
+  const m = document.getElementById("cmd-palette");
+  m.classList.toggle("open");
+  if (m.classList.contains("open")) {{
+    filterCommands("");
+    document.getElementById("cmd-filter").focus();
+  }}
+}}
+
+function filterCommands(q) {{
+  const list = document.getElementById("cmd-list");
+  list.innerHTML = "";
+  const ql = (q || "").toLowerCase();
+  for (const c of COMMANDS) {{
+    if (ql && !c.label.toLowerCase().includes(ql)) continue;
+    const b = document.createElement("button");
+    b.textContent = c.label;
+    b.onclick = () => {{ togglePalette(); c.run(); }};
+    list.appendChild(b);
+  }}
+}}
+
+document.addEventListener("keydown", (ev) => {{
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {{
+    ev.preventDefault(); togglePalette();
+  }} else if (ev.key === "Escape") {{
+    document.getElementById("cmd-palette").classList.remove("open");
+  }}
+}});
+
+async function postJson(path, body) {{
+  const res = await fetch(path, {{
+    method: "POST", headers: {{ "Content-Type": "application/json" }},
+    body: JSON.stringify(body),
+  }});
+  return await res.json();
+}}
+
+async function loadExample(path) {{
+  if (!path) return;
+  const data = await postJson("/api/load", {{ path }});
+  if (data.ok) {{
+    editor.value = data.source;
+    currentFile = data.filename;
+    document.getElementById("filename-label").textContent = currentFile;
+  }}
+}}
+
+async function formatRealm(mode) {{
+  const data = await postJson("/api/format", {{ source: editor.value, mode }});
+  if (data.ok) editor.value = data.formatted;
+}}
+
+async function compileRealm() {{
+  const data = await postJson("/api/compile", {{ source: editor.value, filename: currentFile }});
+  showTab("seal");
+  const pill = document.getElementById("status-pill");
+  if (!data.ok) {{
+    pill.textContent = "Diagnostics found"; pill.className = "status-bad";
+    document.getElementById("diag-box").textContent = data.diagnostics || "Compile failed.";
+    document.getElementById("seal-output").innerHTML = "<pre>" + (data.diagnostics || "") + "</pre>";
+    return;
+  }}
+  pill.textContent = "Realm resonates"; pill.className = "status-ok";
+  document.getElementById("diag-box").textContent = "0 errors — Harmonic Seal ready (" + data.sepc_bytes + " bytes).";
+  document.getElementById("seal-output").innerHTML =
+    "<p class='status-ok'>SEPC verified • " + data.sepc_bytes + " bytes • " + data.binary_info.total_instructions + " pulses</p>" +
+    "<pre>" + data.binary_info.hex_preview + "</pre>" +
+    "<pre>" + data.binary_info.disassembly + "</pre>";
+}}
+
+async function settleRealm() {{
+  const data = await postJson("/api/run", {{ source: editor.value, filename: currentFile }});
+  showTab("settle");
+  if (!data.ok) {{
+    document.getElementById("settle-summary").innerHTML = "<pre>" + (data.diagnostics || data.error || "") + "</pre>";
+    return;
+  }}
+  const r = data.result;
+  document.getElementById("settle-summary").innerHTML =
+    "<p class='" + (r.is_strained ? "status-bad" : "status-ok") + "'>" +
+    (r.is_strained ? "STRAINED" : "STASIS REACHED") + " (" + r.bytecode_ops_executed + " pulses)</p>";
+  document.getElementById("settle-svg").innerHTML = data.svg || "";
+}}
+
+async function runTracer() {{
+  const data = await postJson("/api/debug", {{ source: editor.value, filename: currentFile }});
+  showTab("tracer");
+  if (!data.ok) {{
+    document.getElementById("tracer-output").innerHTML = "<pre>" + (data.diagnostics || "") + "</pre>";
+    return;
+  }}
+  const d = data.diagnosis;
+  const ah = d.auto_heal ? ("<p class='status-ok'>Auto-Heal: " + d.auto_heal.summary + "</p><pre>" + (d.auto_heal.sepas_snippet || "") + "</pre>") : "<p>No repair needed.</p>";
+  document.getElementById("tracer-output").innerHTML =
+    "<p>Mode: <strong>" + d.mode + "</strong> • Focus: <strong>" + d.focus_mode + "</strong></p>" +
+    ah + (d.causal_bloom && d.causal_bloom.svg ? d.causal_bloom.svg : "");
+}}
+
+async function runProbes() {{
+  const data = await postJson("/api/probes", {{ source: editor.value, filename: currentFile }});
+  showTab("settle");
+  document.getElementById("settle-extra").innerHTML = "<pre>" + JSON.stringify(data, null, 2) + "</pre>";
+}}
+
+async function proveRealm() {{
+  const data = await postJson("/api/prove", {{ source: editor.value, filename: currentFile }});
+  showTab("settle");
+  document.getElementById("settle-extra").innerHTML = "<pre>" + JSON.stringify(data, null, 2) + "</pre>";
+}}
+
+async function runBuilder() {{
+  const name = document.getElementById("bld-name").value;
+  const domain = document.getElementById("bld-domain").value;
+  const data = await postJson("/api/builder/generate", {{ name, domain }});
+  if (data.source) editor.value = data.source;
+  document.getElementById("builder-output").innerHTML = "<p class='" + (data.ok ? "status-ok" : "status-bad") + "'>" + (data.ok ? "Generated & verified!" : "Needs review") + "</p><pre>" + (data.source || "") + "</pre>";
+}}
+
+async function saveSnapshot() {{
+  const data = await postJson("/api/journal/snapshot", {{ source: editor.value, filename: currentFile, label: "Manual snapshot" }});
+  document.getElementById("journal-output").innerHTML = "<pre>" + JSON.stringify(data, null, 2) + "</pre>";
+}}
+
+async function buildReport() {{
+  const data = await postJson("/api/journal/report", {{ source: editor.value, filename: currentFile }});
+  document.getElementById("journal-output").innerHTML = "<pre>" + JSON.stringify(data, null, 2) + "</pre>";
+}}
+
+async function runRepl() {{
+  const inp = document.getElementById("repl-input");
+  const data = await postJson("/api/repl", {{ command: inp.value, source: editor.value, filename: currentFile }});
+  document.getElementById("repl-output").textContent = data.output || "";
+}}
+</script>
+</body>
+</html>
+"""

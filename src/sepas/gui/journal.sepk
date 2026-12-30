@@ -1,0 +1,76 @@
+"""SEPAS Native Workbench — Session Journal, Receipts & Lab Reports (`gui/journal.sepk`)."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from typing import Any, Dict, List
+
+from sepas.compiler import compile_sepas
+
+
+class SessionJournal:
+    """In-memory deterministic snapshot journal for the Workbench session."""
+
+    def __init__(self, max_entries: int = 32) -> None:
+        self.max_entries = max_entries
+        self.entries: List[Dict[str, Any]] = []
+
+    def snapshot(self, source: str, filename: str, label: str = "Snapshot") -> Dict[str, Any]:
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        entry = {
+            "id": f"snap-{len(self.entries) + 1:03d}",
+            "label": label,
+            "filename": filename,
+            "sha256": digest,
+            "timestamp": round(time.time(), 2),
+            "source": source,
+        }
+        self.entries.append(entry)
+        if len(self.entries) > self.max_entries:
+            self.entries = self.entries[-self.max_entries :]
+        return entry
+
+    def list_entries(self) -> List[Dict[str, Any]]:
+        return [
+            {k: v for k, v in e.items() if k != "source"}
+            for e in reversed(self.entries)
+        ]
+
+    def restore(self, snap_id: str) -> Dict[str, Any]:
+        for e in self.entries:
+            if e["id"] == snap_id:
+                return {"ok": True, "entry": e}
+        return {"ok": False, "error": f"Unknown snapshot '{snap_id}'."}
+
+
+def verify_receipt_inline(receipt_payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify an Experiment Receipt payload offline inside the Workbench."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from sepas.verifier import verify_experiment_receipt
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rp = Path(tmpdir) / "receipt.json"
+        rp.write_text(json.dumps(receipt_payload, indent=2, sort_keys=True), encoding="utf-8")
+        ok, mismatches = verify_experiment_receipt(rp)
+    return {"ok": ok, "verified": ok, "mismatches": mismatches}
+
+
+def build_lab_report(source: str, filename: str = "<workbench>") -> Dict[str, Any]:
+    """Generate a self-contained JSON Lab Report with compile status and seal digest."""
+    mod, analysis = compile_sepas(source, filename=filename)
+    if not analysis.ok or mod is None:
+        return {"ok": False, "realm_name": filename, "error": "Realm did not crystalize cleanly."}
+    return {
+        "ok": True,
+        "report_type": "SEPAS_LAB_REPORT_V2",
+        "realm_name": mod.realm_name,
+        "source_sha256": mod.source_sha256,
+        "sepc_bytes": len(mod.to_bytes()),
+        "seps_count": len(mod.seps),
+        "pacts_count": len(mod.pacts),
+        "walls_count": len(mod.walls),
+    }

@@ -1,0 +1,501 @@
+"""SEPAS Standalone Native Compiler (`sepasc`): AST -> Verified SEPAS Bytecode (.sepc)."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Dict, List, Optional, Set, Tuple
+
+from sepas.analyzer import AnalysisResult, analyze_source
+from sepas.compiler.bytecode import (
+    BUILTIN_FN_IDS,
+    BytecodeChunk,
+    CompiledModule,
+    CompiledPact,
+    CompiledPass,
+    CompiledProbe,
+    CompiledSep,
+    CompiledStasis,
+    CompiledSway,
+    CompiledWall,
+    OpCode,
+)
+from sepas.parser.ast_nodes import (
+    BinaryExpr,
+    CallExpr,
+    Expr,
+    IdentExpr,
+    NumberExpr,
+    UnaryExpr,
+)
+from sepas.units import UNIT_DIMENSIONLESS, Unit, parse_unit
+
+
+class CompilationError(RuntimeError):
+    """Raised when `.sepas` source fails static verification during compilation."""
+
+    def __init__(self, message: str, analysis: AnalysisResult) -> None:
+        super().__init__(message)
+        self.analysis = analysis
+
+
+class BytecodeCompiler:
+    """Compiles a statically verified SEPAS AnalysisResult into a native CompiledModule (.sepc)."""
+
+    def __init__(self, analysis: AnalysisResult, source: str) -> None:
+        self.analysis = analysis
+        self.source = source
+        self.slot_map: Dict[str, int] = {}
+        self.compiled_seps: List[CompiledSep] = []
+
+    def compile(self) -> CompiledModule:
+        prog = self.analysis.program
+        realm_name = prog.realms[0].name if prog.realms else "Unnamed_Realm"
+        merged_meta: Dict[str, str] = {}
+        for r in prog.realms:
+            merged_meta.update(r.metadata)
+
+        # 1. Assign deterministic integer slots to every unique Sep
+        unique_seps: Dict[str, CompiledSep] = {}
+        for r in prog.realms:
+            rmap = self.analysis.realm_seps.get(r.name, {})
+            for sname, rsep in rmap.items():
+                if sname not in unique_seps:
+                    unique_seps[sname] = CompiledSep(
+                        slot=0,
+                        name=sname,
+                        realm=r.name,
+                        unit_name=rsep.unit.name,
+                        unit_dim=list(rsep.unit.dim),
+                        unit_scale=rsep.unit.scale,
+                        unit_offset=rsep.unit.offset,
+                        mode=rsep.decl.mode,
+                        frame=rsep.frame,
+                        si_low=rsep.si_low,
+                        si_high=rsep.si_high,
+                        si_nominal=rsep.si_nominal,
+                        si_uncertainty=rsep.si_uncertainty,
+                        line=rsep.decl.span.line if rsep.decl.span else 0,
+                    )
+
+        for idx, sname in enumerate(sorted(unique_seps.keys())):
+            cs = unique_seps[sname]
+            cs.slot = idx
+            self.slot_map[sname] = idx
+            self.compiled_seps.append(cs)
+
+        mod = CompiledModule(
+            realm_name=realm_name,
+            source_file=prog.filename,
+            source_sha256=hashlib.sha256(self.source.encode("utf-8")).hexdigest(),
+            metadata=merged_meta,
+            seps=self.compiled_seps,
+        )
+
+        # 2. Compile Pacts, Conserves, Walls, Stases, Passes, Sways, Probes into stack-machine bytecode
+        wall_idx = 0
+        pact_idx = 0
+        for r in prog.realms:
+            for p in r.pacts:
+                pact_idx += 1
+                res_chunk = BytecodeChunk(name=f"pact_{pact_idx}_residual")
+                self._emit_expr(p.lhs, res_chunk)
+                if p.by_expr is not None:
+                    self._emit_expr(p.by_expr, res_chunk)
+                    self._emit_expr(p.rhs, res_chunk)
+                    res_chunk.emit(OpCode.MUL)
+                else:
+                    self._emit_expr(p.rhs, res_chunk)
+                res_chunk.emit(OpCode.SUB)
+                res_chunk.emit(OpCode.HALT)
+
+                explicit_slot: Optional[int] = None
+                rhs_chunk: Optional[BytecodeChunk] = None
+                if p.kind == "identity" and isinstance(p.lhs, IdentExpr) and p.lhs.name in self.slot_map:
+                    explicit_slot = self.slot_map[p.lhs.name]
+                    rhs_chunk = BytecodeChunk(name=f"pact_{pact_idx}_rhs_{p.lhs.name}")
+                    if p.by_expr is not None:
+                        self._emit_expr(p.by_expr, rhs_chunk)
+                        self._emit_expr(p.rhs, rhs_chunk)
+                        rhs_chunk.emit(OpCode.MUL)
+                    else:
+                        self._emit_expr(p.rhs, rhs_chunk)
+                    rhs_chunk.emit(OpCode.HALT)
+
+                mod.pacts.append(
+                    CompiledPact(
+                        kind=p.kind,
+                        explicit_slot=explicit_slot,
+                        rhs_chunk=rhs_chunk,
+                        residual_chunk=res_chunk,
+                        lhs_label=self._expr_label(p.lhs),
+                        rhs_label=self._expr_label(p.rhs),
+                        line=p.span.line if p.span else 0,
+                    )
+                )
+
+            for cons in r.conserves:
+                if cons.kind != "REACTION" and cons.lhs_expr and cons.rhs_expr:
+                    pact_idx += 1
+                    res_chunk = BytecodeChunk(name=f"conserve_{pact_idx}")
+                    self._emit_expr(cons.lhs_expr, res_chunk)
+                    self._emit_expr(cons.rhs_expr, res_chunk)
+                    res_chunk.emit(OpCode.SUB)
+                    res_chunk.emit(OpCode.HALT)
+                    mod.pacts.append(
+                        CompiledPact(
+                            kind="identity",
+                            explicit_slot=None,
+                            rhs_chunk=None,
+                            residual_chunk=res_chunk,
+                            lhs_label=self._expr_label(cons.lhs_expr),
+                            rhs_label=self._expr_label(cons.rhs_expr),
+                            line=cons.span.line if cons.span else 0,
+                        )
+                    )
+
+            for w in r.walls:
+                wall_idx += 1
+                lhs_unit = self._infer_lhs_unit(w.condition.left)
+                g_chunk = BytecodeChunk(name=f"wall_{wall_idx}_{w.reason or 'limit'}")
+                if w.condition.op in {"below", "at most"}:
+                    # Forbids lhs < rhs => rhs - lhs <= 0
+                    self._emit_expr(w.condition.right, g_chunk, default_unit=lhs_unit)
+                    self._emit_expr(w.condition.left, g_chunk)
+                    g_chunk.emit(OpCode.SUB)
+                else:
+                    # Forbids lhs > rhs => lhs - rhs <= 0
+                    self._emit_expr(w.condition.left, g_chunk)
+                    self._emit_expr(w.condition.right, g_chunk, default_unit=lhs_unit)
+                    g_chunk.emit(OpCode.SUB)
+                g_chunk.emit(OpCode.HALT)
+                mod.walls.append(
+                    CompiledWall(
+                        wall_id=f"WALL_{wall_idx}",
+                        reason=w.reason or f"wall_{wall_idx}",
+                        op=w.condition.op,
+                        constraint_chunk=g_chunk,
+                        display_unit=lhs_unit.name,
+                        display_scale=lhs_unit.scale,
+                        line=w.span.line if w.span else 0,
+                    )
+                )
+
+            for st in r.stases:
+                if st.target not in self.slot_map:
+                    continue
+                slot = self.slot_map[st.target]
+                csep = self.compiled_seps[slot]
+                target_si: Optional[float] = None
+                if st.target_value is not None:
+                    if st.unit_text:
+                        target_si = parse_unit(st.unit_text).to_si(st.target_value)
+                    else:
+                        target_si = csep.to_si(st.target_value)
+                mod.stases.append(
+                    CompiledStasis(
+                        target_slot=slot,
+                        goal_kind=st.goal_kind,
+                        target_si=target_si,
+                        priority=st.priority,
+                        weight=st.weight,
+                        line=st.span.line if st.span else 0,
+                    )
+                )
+
+            for ps in r.passes:
+                lhs_unit = self._infer_lhs_unit(ps.condition.left)
+                lhs_chunk = BytecodeChunk(name=f"pass_{ps.regime_name}")
+                self._emit_expr(ps.condition.left, lhs_chunk)
+                lhs_chunk.emit(OpCode.HALT)
+                thr_si = 0.0
+                if isinstance(ps.condition.right, NumberExpr):
+                    u = parse_unit(ps.condition.right.unit_text) if ps.condition.right.unit_text else lhs_unit
+                    thr_si = u.to_si(ps.condition.right.value)
+                if ps.transition_width is not None:
+                    tu = parse_unit(ps.transition_unit) if ps.transition_unit else lhs_unit
+                    tw_si = abs(tu.to_si(ps.transition_width, is_delta=True))
+                else:
+                    tw_si = max(abs(thr_si) * 0.05, 1e-3)
+                mod.passes.append(
+                    CompiledPass(
+                        regime_name=ps.regime_name,
+                        lhs_chunk=lhs_chunk,
+                        op=ps.condition.op,
+                        threshold_si=thr_si,
+                        transition_width_si=tw_si,
+                        actions=[{"actor": a.actor, "verb": a.verb, "target": a.target_text} for a in ps.actions],
+                        line=ps.span.line if ps.span else 0,
+                    )
+                )
+
+            for idx_sw, sw in enumerate(r.sways, start=1):
+                if sw.target not in self.slot_map:
+                    continue
+                src_chunk = BytecodeChunk(name=f"sway_{idx_sw}_to_{sw.target}")
+                self._emit_expr(sw.source, src_chunk)
+                src_chunk.emit(OpCode.HALT)
+                lag_s = 0.0
+                if sw.lag_value is not None:
+                    lu = parse_unit(sw.lag_unit) if sw.lag_unit else parse_unit("seconds")
+                    lag_s = lu.to_si(sw.lag_value, is_delta=True)
+                mod.sways.append(
+                    CompiledSway(
+                        source_chunk=src_chunk,
+                        direction=1 if sw.direction == "positive" else -1,
+                        target_slot=self.slot_map[sw.target],
+                        lag_seconds=lag_s,
+                        learned_from=sw.learned_from,
+                        learned_bounds=list(sw.learned_bounds) if sw.learned_bounds else None,
+                        line=sw.span.line if sw.span else 0,
+                    )
+                )
+
+            for pr in r.probes:
+                wif: Dict[int, float] = {}
+                for sname, val, utxt in pr.what_ifs:
+                    if sname in self.slot_map:
+                        slot = self.slot_map[sname]
+                        csep = self.compiled_seps[slot]
+                        wif[slot] = parse_unit(utxt).to_si(val) if utxt else csep.to_si(val)
+                exps = []
+                for cond in pr.expects_conditions:
+                    lu = self._infer_lhs_unit(cond.left)
+                    lc = BytecodeChunk(name=f"probe_{pr.name}_lhs")
+                    rc = BytecodeChunk(name=f"probe_{pr.name}_rhs")
+                    self._emit_expr(cond.left, lc)
+                    lc.emit(OpCode.HALT)
+                    self._emit_expr(cond.right, rc, default_unit=lu)
+                    rc.emit(OpCode.HALT)
+                    exps.append({
+                        "lhs_chunk": lc,
+                        "op": cond.op,
+                        "rhs_chunk": rc,
+                        "label": f"{self._expr_label(cond.left)} {cond.op} {self._expr_label(cond.right)}",
+                    })
+                mod.probes.append(
+                    CompiledProbe(
+                        name=pr.name,
+                        what_ifs_slot_si=wif,
+                        expects=exps,
+                        expect_no_wall_violated=pr.expect_no_wall_violated,
+                        expect_strain=pr.expect_strain,
+                    )
+                )
+
+        # 3. Compile Cross-Realm Bridges -> equality Pacts
+        all_bridges = list(prog.bridges)
+        for r in prog.realms:
+            all_bridges.extend(r.bridges)
+        for br in all_bridges:
+            if br.left_sep in self.slot_map and br.right_sep in self.slot_map:
+                pact_idx += 1
+                res_chunk = BytecodeChunk(name=f"bridge_{br.left_sep}_{br.right_sep}")
+                ls = self.slot_map[br.left_sep]
+                rs = self.slot_map[br.right_sep]
+                res_chunk.emit(OpCode.LOAD_SEP, ls)
+                if ls not in res_chunk.deps:
+                    res_chunk.deps.append(ls)
+                if br.by_expr is not None:
+                    self._emit_expr(br.by_expr, res_chunk)
+                    res_chunk.emit(OpCode.LOAD_SEP, rs)
+                    res_chunk.emit(OpCode.MUL)
+                else:
+                    res_chunk.emit(OpCode.LOAD_SEP, rs)
+                if rs not in res_chunk.deps:
+                    res_chunk.deps.append(rs)
+                res_chunk.emit(OpCode.SUB)
+                res_chunk.emit(OpCode.HALT)
+                mod.pacts.append(
+                    CompiledPact(
+                        kind="bidirectional",
+                        explicit_slot=None,
+                        rhs_chunk=None,
+                        residual_chunk=res_chunk,
+                        lhs_label=br.left_sep,
+                        rhs_label=br.right_sep,
+                        line=br.span.line if br.span else 0,
+                    )
+                )
+                mod.bridges.append(
+                    {
+                        "left_realm": br.left_realm,
+                        "left_sep": br.left_sep,
+                        "right_realm": br.right_realm,
+                        "right_sep": br.right_sep,
+                        "by": self._expr_label(br.by_expr) if br.by_expr is not None else None,
+                    }
+                )
+
+        # 3. Additive v2.0 sections (only attached when present in source -> v1.0 .sepc stays byte-identical)
+        for r in prog.realms:
+            for fl in r.fields:
+                if fl.segments > 1 or getattr(fl, "length_y", None) is not None or fl.kind == "continuum":
+                    mod.fields.append(
+                        {
+                            "name": fl.name,
+                            "kind": fl.kind,
+                            "low": fl.low,
+                            "high": fl.high,
+                            "length_y": getattr(fl, "length_y", None),
+                            "unit": fl.unit_text,
+                            "segments": fl.segments,
+                            "segments_y": getattr(fl, "segments_y", 1),
+                        }
+                    )
+            for rh in r.rhythms:
+                mod.rhythms.append(
+                    {
+                        "target": rh.target,
+                        "kind": rh.kind,
+                        "period_value": rh.period_value,
+                        "period_unit": rh.period_unit,
+                        "amplitude": rh.amplitude,
+                        "amplitude_unit": rh.amplitude_unit,
+                        "baseline": rh.baseline,
+                        "baseline_unit": rh.baseline_unit,
+                        "phase": rh.phase,
+                        "drift_rate": rh.drift_rate,
+                        "drift_unit": rh.drift_unit,
+                        "lag_value": getattr(rh, "lag_value", None),
+                        "lag_unit": getattr(rh, "lag_unit", None),
+                    }
+                )
+            for sdecl in r.seps:
+                if getattr(sdecl, "correlated_with", None):
+                    mod.correlations.append(
+                        {
+                            "sep": sdecl.name,
+                            "with": sdecl.correlated_with,
+                            "rho": float(getattr(sdecl, "correlation", 0.0)),
+                            "distribution": getattr(sdecl, "distribution", "normal"),
+                        }
+                    )
+            for exp in getattr(r, "explores", []):
+                mod.explores.append(
+                    {
+                        "axes": [
+                            {
+                                "sep": ax.sep_name,
+                                "low": ax.low,
+                                "high": ax.high,
+                                "steps": ax.steps,
+                                "unit": ax.unit_text,
+                            }
+                            for ax in exp.axes
+                        ],
+                        "reports": list(exp.reports),
+                        "sparse_grid": exp.sparse_grid,
+                    }
+                )
+            for sc in getattr(r, "scenarios", []):
+                mod.scenarios.append(
+                    {
+                        "name": sc.name,
+                        "overrides": [
+                            {"sep": sn, "value": val, "unit": ut}
+                            for sn, val, ut in sc.overrides
+                        ],
+                    }
+                )
+            for asym in getattr(r, "assimilations", []):
+                mod.assimilations.append(
+                    {
+                        "sensor": asym.sensor_name,
+                        "target": asym.target_name,
+                        "source_path": asym.source_path,
+                        "window": asym.window,
+                        "decay_rate": asym.decay_rate,
+                        "decay_unit": asym.decay_unit,
+                    }
+                )
+            for sens in getattr(r, "sensitivities", []):
+                mod.sensitivities.append(
+                    {
+                        "target": sens.target_name,
+                        "inputs": list(sens.inputs),
+                    }
+                )
+            scfg = getattr(r, "settle_config", None)
+            if scfg is not None:
+                mod.settle_config = {
+                    "horizon_value": scfg.horizon_value,
+                    "horizon_unit": scfg.horizon_unit,
+                    "step_value": scfg.step_value,
+                    "step_unit": scfg.step_unit,
+                    "tolerance": scfg.tolerance,
+                    "profile": scfg.profile,
+                }
+            pcfg = getattr(r, "pareto", None)
+            if pcfg is not None:
+                mod.pareto_points = int(pcfg.points)
+
+        return mod
+
+    def _emit_expr(self, expr: Expr, chunk: BytecodeChunk, default_unit: Optional[Unit] = None) -> None:
+        if isinstance(expr, NumberExpr):
+            if expr.unit_text:
+                val_si = parse_unit(expr.unit_text).to_si(expr.value)
+            elif default_unit is not None:
+                val_si = default_unit.to_si(expr.value)
+            else:
+                val_si = expr.value
+            cidx = chunk.add_const(val_si)
+            chunk.emit(OpCode.PUSH_CONST, cidx)
+        elif isinstance(expr, IdentExpr):
+            slot = self.slot_map.get(expr.name, -1)
+            if slot >= 0:
+                chunk.emit(OpCode.LOAD_SEP, slot)
+                if slot not in chunk.deps:
+                    chunk.deps.append(slot)
+            else:
+                cidx = chunk.add_const(0.0)
+                chunk.emit(OpCode.PUSH_CONST, cidx)
+        elif isinstance(expr, UnaryExpr):
+            self._emit_expr(expr.operand, chunk)
+            if expr.op == "-":
+                chunk.emit(OpCode.NEG)
+        elif isinstance(expr, BinaryExpr):
+            self._emit_expr(expr.left, chunk)
+            self._emit_expr(expr.right, chunk)
+            op_map = {
+                "+": OpCode.ADD,
+                "-": OpCode.SUB,
+                "*": OpCode.MUL,
+                "/": OpCode.DIV,
+                "^": OpCode.POW,
+            }
+            chunk.emit(op_map[expr.op])
+        elif isinstance(expr, CallExpr):
+            if expr.args:
+                self._emit_expr(expr.args[0], chunk)
+            fn_id = BUILTIN_FN_IDS.get(expr.func.lower(), 0)
+            chunk.emit(OpCode.CALL_FN, fn_id)
+
+    def _infer_lhs_unit(self, expr: Expr) -> Unit:
+        if isinstance(expr, IdentExpr) and expr.name in self.slot_map:
+            s = self.compiled_seps[self.slot_map[expr.name]]
+            return Unit(s.unit_name, tuple(s.unit_dim), s.unit_scale, s.unit_offset)  # type: ignore[arg-type]
+        return UNIT_DIMENSIONLESS
+
+    def _expr_label(self, expr: Expr) -> str:
+        if isinstance(expr, NumberExpr):
+            return f"{expr.value:g} {expr.unit_text}".strip() if expr.unit_text else f"{expr.value:g}"
+        if isinstance(expr, IdentExpr):
+            return expr.full_name
+        if isinstance(expr, UnaryExpr):
+            return f"-{self._expr_label(expr.operand)}"
+        if isinstance(expr, BinaryExpr):
+            return f"({self._expr_label(expr.left)} {expr.op} {self._expr_label(expr.right)})"
+        if isinstance(expr, CallExpr):
+            args = ", ".join(self._expr_label(a) for a in expr.args)
+            return f"{expr.func}({args})"
+        return "0"
+
+
+def compile_sepas(source: str, filename: str = "<input>") -> Tuple[Optional[CompiledModule], AnalysisResult]:
+    """Run full static verification + native bytecode compilation (`.sepas` -> `.sepc`)."""
+    analysis = analyze_source(source, filename=filename)
+    if not analysis.ok:
+        return None, analysis
+    compiler = BytecodeCompiler(analysis, source)
+    return compiler.compile(), analysis

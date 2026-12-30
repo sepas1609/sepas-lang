@@ -1,0 +1,262 @@
+"""Tests for the Standalone SEPAS Native Compiler (sepasc), Bytecode VM (sepas-vm),
+Resonance & Causal Backtrace Debugger (sepas-debug), Expanded Syntax (OBSERVE/FEEDBACK/ENVELOPE),
+Zero-Pip Native Launchers, and Upgraded Native GUI Workbench (sepas-gui)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+from sepas.compiler import (
+    CompiledModule,
+    ResonanceDebugger,
+    SepasVM,
+    compile_sepas,
+    disassemble,
+    inspect_binary,
+)
+from sepas.formatter import format_source
+from sepas.gui import create_gui_server
+from sepas.gui.app import DEFAULT_TEMPLATE
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXAMPLES_DIR = REPO_ROOT / "examples"
+
+
+class TestNativeCompilerAndGUI(unittest.TestCase):
+    def test_sepasc_and_sepas_vm_all_8_flagship_realms(self) -> None:
+        files = sorted(EXAMPLES_DIR.glob("*.sepas"))
+        self.assertEqual(len(files), 8)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            for f in files:
+                src = f.read_text(encoding="utf-8")
+                mod, analysis = compile_sepas(src, filename=str(f))
+                self.assertTrue(analysis.ok, f"Failed to compile {f.name}")
+                assert mod is not None
+
+                sepc_path = tmp / f.with_suffix(".sepc").name
+                mod.save(sepc_path)
+                raw = sepc_path.read_bytes()
+                self.assertTrue(raw.startswith(b"SEPC"))
+
+                reloaded = CompiledModule.load(sepc_path)
+                self.assertEqual(reloaded.realm_name, mod.realm_name)
+                self.assertEqual(reloaded.source_sha256, mod.source_sha256)
+
+                dis = disassemble(reloaded)
+                self.assertIn("SEPAS Native Bytecode Disassembly", dis)
+                self.assertIn(".seps", dis)
+
+                vm = SepasVM(reloaded)
+                res = vm.run()
+                self.assertGreater(res.bytecode_ops_executed, 0)
+
+                if "08_strain" in f.name:
+                    self.assertTrue(res.is_strained)
+                else:
+                    self.assertFalse(res.is_strained, f"Unexpected VM strain in {f.name}: {res.wall_statuses}")
+
+                for pr in vm.run_probes():
+                    self.assertTrue(pr["passed"], f"VM probe failed in {f.name}: {pr}")
+
+    def test_expanded_syntax_observe_feedback_envelope_unicode_and_ascii(self) -> None:
+        # 1. Unicode default template uses OBSERVE (◉), FEEDBACK (⟳), ENVELOPE (⬡)
+        mod, analysis = compile_sepas(DEFAULT_TEMPLATE, filename="default_template.sepas")
+        self.assertTrue(analysis.ok, analysis.diagnostics.format_all(DEFAULT_TEMPLATE))
+        assert mod is not None
+        res = SepasVM(mod).run()
+        self.assertFalse(res.is_strained)
+        self.assertIn("Thermal_Headroom", res.values_display)
+        ct = res.values_display["Chamber_Temp"]
+        self.assertGreaterEqual(ct, 24.0)
+        self.assertLessEqual(ct, 38.0)
+        self.assertAlmostEqual(ct, 32.0, delta=0.5)
+        self.assertAlmostEqual(res.values_display["Thermal_Headroom"], 38.0 - ct, places=2)
+
+        # 2. ASCII equivalent using (?), <~>, <<>>
+        ascii_src = format_source(DEFAULT_TEMPLATE, mode="ascii")
+        self.assertIn("(?)", ascii_src)
+        self.assertIn("<~>", ascii_src)
+        self.assertIn("<<>>", ascii_src)
+        mod2, analysis2 = compile_sepas(ascii_src, filename="ascii_expanded.sepas")
+        self.assertTrue(analysis2.ok, analysis2.diagnostics.format_all(ascii_src))
+        assert mod2 is not None
+        res2 = SepasVM(mod2).run()
+        self.assertFalse(res2.is_strained)
+        self.assertAlmostEqual(res2.values_display["Chamber_Temp"], ct, places=3)
+
+    def test_resonance_debugger_on_compiled_sepc(self) -> None:
+        f = EXAMPLES_DIR / "08_strain_conflict_demo.sepas"
+        mod, analysis = compile_sepas(f.read_text(encoding="utf-8"), filename=str(f))
+        self.assertTrue(analysis.ok)
+        assert mod is not None
+
+        binfo = inspect_binary(mod)
+        self.assertEqual(binfo["magic"], "SEPC")
+        self.assertGreater(binfo["size_bytes"], 50)
+        self.assertGreater(binfo["total_instructions"], 0)
+        self.assertIn("LOAD_SEP", binfo["opcode_histogram"])
+        self.assertIn("53 45 50 43", binfo["hex_preview"])  # 'SEPC' in hex
+
+        dbg = ResonanceDebugger(mod)
+        diag = dbg.diagnose()
+        self.assertTrue(diag["is_strained"])
+        self.assertEqual(diag["focus_mode"], "STRAIN_BACKTRACE")
+        self.assertGreater(len(diag["causal_chain"]), 0)
+        self.assertAlmostEqual(sum(c["blame_percent"] for c in diag["causal_chain"]), 100.0, delta=0.5)
+        self.assertIsNotNone(diag["auto_heal"])
+
+        # Verify Auto-Heal counterfactual actually heals the .sepc VM!
+        ah = diag["auto_heal"]
+        wi = dbg.what_if(ah["sep"], ah["to_value"])
+        self.assertTrue(wi["strained_before"])
+        self.assertFalse(wi["strained_after"])
+        self.assertTrue(wi["healed"])
+
+    def test_sepc_binary_corruption_detected(self) -> None:
+        f = EXAMPLES_DIR / "03_martian_sabatier_isru.sepas"
+        mod, _ = compile_sepas(f.read_text(encoding="utf-8"), filename=str(f))
+        assert mod is not None
+        raw = bytearray(mod.to_bytes())
+        raw[-1] ^= 0xFF
+        with self.assertRaises(ValueError):
+            CompiledModule.from_bytes(bytes(raw))
+
+    def test_zero_pip_native_launchers_clean_env(self) -> None:
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sepc = Path(tmpdir) / "sabatier.sepc"
+            c_res = subprocess.run(
+                [str(REPO_ROOT / "bin" / "sepasc"), str(EXAMPLES_DIR / "03_martian_sabatier_isru.sepas"), "-o", str(sepc), "--disasm"],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+            )
+            self.assertEqual(c_res.returncode, 0, c_res.stderr)
+            self.assertIn("COMPILED:", c_res.stdout)
+            self.assertTrue(sepc.is_file())
+
+            v_res = subprocess.run(
+                [str(REPO_ROOT / "bin" / "sepas-vm"), str(sepc), "--probes"],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+            )
+            self.assertEqual(v_res.returncode, 0, v_res.stdout + v_res.stderr)
+            self.assertIn("STASIS REACHED", v_res.stdout)
+            self.assertIn("PASS  Full_Throttle_Check", v_res.stdout)
+
+            # Debug conflict .sepc directly via zero-pip ./bin/sepas-debug
+            conflict_sepc = Path(tmpdir) / "conflict.sepc"
+            subprocess.run(
+                [str(REPO_ROOT / "bin" / "sepasc"), str(EXAMPLES_DIR / "08_strain_conflict_demo.sepas"), "-o", str(conflict_sepc)],
+                check=True,
+                capture_output=True,
+                env=clean_env,
+            )
+            d_res = subprocess.run(
+                [str(REPO_ROOT / "bin" / "sepas-debug"), str(conflict_sepc)],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+            )
+            self.assertEqual(d_res.returncode, 0, d_res.stderr)
+            self.assertIn("SEPAS RESONANCE DEBUGGER (.sepc)", d_res.stdout)
+            self.assertIn("AUTO-HEAL SUGGESTION", d_res.stdout)
+
+    def test_sepas_gui_workbench_end_to_end(self) -> None:
+        server = create_gui_server(host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # 1. GET / -> pure SEPAS GUI HTML with Newcomer Guide, Charts, .sepc Inspector, Resonance Debugger
+            with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+                page = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("SEPAS Native Workbench", page)
+                self.assertIn("Newcomer Guide", page)
+                self.assertIn("Start Here (Guide)", page)
+                self.assertIn("Harmonic Seal (.sepc)", page)
+                self.assertIn("Resonance Tracer", page)
+                self.assertIn("Crystalize (.sepc)", page)
+                self.assertIn("Settle Realm", page)
+                self.assertIn("svgHBarChart", page)
+                for forbidden in ("numpy", "scipy", "sympy", "Export C99", "Export Python", "C++", "Zero-Pip"):
+                    self.assertNotIn(forbidden, page)
+
+            def post(path: str, payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            src = (EXAMPLES_DIR / "01_lunar_greenhouse.sepas").read_text(encoding="utf-8")
+            fname = str(EXAMPLES_DIR / "01_lunar_greenhouse.sepas")
+
+            # 2. Compile via /api/compile -> returns full binary_info (hex, opcode histogram, sep table)
+            comp = post("/api/compile", {"source": src, "filename": fname})
+            self.assertTrue(comp["ok"])
+            self.assertGreater(comp["sepc_bytes"], 50)
+            self.assertIn("opcode_histogram", comp["binary_info"])
+            self.assertIn("53 45 50 43", comp["binary_info"]["hex_preview"])
+
+            # 3. Download raw .sepc binary via /api/download-sepc
+            dl_req = urllib.request.Request(
+                f"{base}/api/download-sepc",
+                data=json.dumps({"source": src, "filename": fname}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(dl_req, timeout=5) as dl_resp:
+                raw_sepc = dl_resp.read()
+                self.assertTrue(raw_sepc.startswith(b"SEPC"))
+
+            # 4. Run natively via /api/run
+            run = post("/api/run", {"source": src, "filename": fname})
+            self.assertTrue(run["ok"])
+            self.assertEqual(run["result"]["engine"], "SEPAS_NATIVE_VM_V1")
+            self.assertFalse(run["result"]["is_strained"])
+            self.assertIn("<svg", run["svg"])
+
+            # 5. Debug conflict realm directly on .sepc via /api/debug & /api/debug/whatif
+            c_src = (EXAMPLES_DIR / "08_strain_conflict_demo.sepas").read_text(encoding="utf-8")
+            dbg = post("/api/debug", {"source": c_src, "filename": "08_strain_conflict_demo.sepas"})
+            self.assertTrue(dbg["ok"])
+            self.assertTrue(dbg["diagnosis"]["is_strained"])
+            ah = dbg["diagnosis"]["auto_heal"]
+            self.assertIsNotNone(ah)
+
+            wi = post("/api/debug/whatif", {"source": c_src, "filename": "08_strain_conflict_demo.sepas", "sep": ah["sep"], "value": ah["to_value"]})
+            self.assertTrue(wi["ok"])
+            self.assertTrue(wi["what_if"]["healed"])
+
+            # 6. Run probes via /api/probes
+            pr = post("/api/probes", {"source": src, "filename": fname})
+            self.assertTrue(pr["ok"])
+            self.assertEqual(len(pr["probes"]), 1)
+            self.assertTrue(pr["probes"][0]["passed"])
+
+            # 7. Prove walls via /api/prove
+            prv = post("/api/prove", {"source": src, "filename": fname})
+            self.assertTrue(prv["ok"])
+            self.assertEqual(prv["certificate"]["overall_status"], "CERTIFIED_SAFE")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

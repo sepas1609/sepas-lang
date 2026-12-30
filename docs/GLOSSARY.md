@@ -1,0 +1,32 @@
+# SEPAS Canon Glossary
+
+- **Realm** — A declarative `.sepas` model file.
+- **Sep** (`◎`) — A declared physical or biological quantity with SI units and mode.
+- **Sway** (`↗` / `↘`) — A continuous driving or draining influence.
+- **Pact** (`≡` / `⇄`) — A simultaneous law or exchange identity.
+- **Pass** (`⫶`) — A smooth operating regime transition.
+- **Wall** (`⊘`) — A hard physical or safety invariant.
+- **Stasis** (`✦`) — An equilibrium attractor or optimization target.
+- **Observe** (`◉`) — Derived telemetry or spatial operator readout.
+- **Feedback** (`⟳`) — Closed-loop regulation toward a setpoint.
+- **Envelope** (`⬡`) — Two-sided safety band.
+- **Field** (`◫`) — 1D/2D spatial continuum domain.
+- **Rhythm** (`∿`) — Cyclic forcing or slow drift.
+- **Echo** (`⤺`) — Transport or incubation lag.
+- **Bridge** (`⇌`) — Cross-realm coupling boundary.
+- **Crystalizer** — The SEPAS compiler (`sepasc`).
+- **Harmonic Seal** — Compiled `.sepc` binary with SHA-256 checksum.
+- **Harmonic Pulse** — Stack-machine instruction inside a Harmonic Seal.
+- **Equilibrator Core** — First-party constrained equilibrium solver (`src/sepas/core/`).
+- **Resonance Tracer** — Dual-mode raw/compiled debugger (`sepas-debug`).
+- **Strain Report** — Causal infeasibility diagnosis when a Wall cannot be satisfied.
+- **Experiment Receipt** — Offline-verifiable cryptographic run provenance.
+- **Sep Spectrum** — Declarative `EXPLORE` parameter sweep.
+- **Scenario Constellation** — Named `SCENARIOS` overlay family.
+- **Assimilation Stream** — Live exponentially-decayed CSV fusion (`ASSIMILATE`).
+- **Sensitivity Prism** — Ranked influence coefficients across Walls.
+- **Pareto Cascade** — Multi-objective trade-off frontier.
+- **Causal Bloom** — Directed strain backtrace graph.
+- **Gradient Rose** — Polar chart of cheapest relief direction.
+- **Confidence Veil** — Seeded LHS/MC uncertainty quantile band.
+- **Trajectory Ribbon** — Time-history curve from Rhythm/Echo integration.

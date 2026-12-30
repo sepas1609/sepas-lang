@@ -1,0 +1,465 @@
+"""Closed-Form Analytic Bank (10 Mathematical Contracts) + Ill-Conditioning Lab (N10)."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+import unittest
+from pathlib import Path
+
+from sepas.core import (
+    WarmStartCache,
+    build_field_mesh,
+    compute_pulse_diff,
+    guarded_linear_solve,
+    integrate_trajectory,
+    multistart_settle,
+    norm2,
+    parallel_settle,
+    propagate_uncertainty,
+    solve_augmented_lagrangian,
+    solve_dense_field_reference,
+    solve_sparse_field,
+    sparse_field_grad,
+)
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "core_illcond"
+
+
+class TestCoreAnalyticBank(unittest.TestCase):
+    def test_01_linear_realm_box_bounds(self) -> None:
+        # Minimize 2*x0 - 5*x1 + 3*x2 on [1, 4] x [-2, 6] x [0, 3]
+        # Exact vertex solution: x* = (1.0, 6.0, 0.0), f* = 2 - 30 + 0 = -28.0
+        def obj(x):
+            return 2.0 * x[0] - 5.0 * x[1] + 3.0 * x[2]
+
+        bounds = [(1.0, 4.0), (-2.0, 6.0), (0.0, 3.0)]
+        res, info = solve_augmented_lagrangian(obj, [2.5, 2.0, 1.5], bounds, profile="strict")
+        self.assertTrue(res.success, info)
+        self.assertEqual(info["outer_iterations"], 1)
+        self.assertAlmostEqual(res.x[0], 1.0, places=7)
+        self.assertAlmostEqual(res.x[1], 6.0, places=7)
+        self.assertAlmostEqual(res.x[2], 0.0, places=7)
+        self.assertAlmostEqual(res.fun, -28.0, places=7)
+        self.assertIn(info["binding_needle"], ("primal_feasibility", "dual_stationarity", "complementarity"))
+
+    def test_02_strictly_convex_quadratic(self) -> None:
+        # 0.5 * (x - x*)^T Q (x - x*) with SPD Q = [[4, 1], [1, 3]], x* = [2.5, -1.25]
+        x_star = [2.5, -1.25]
+
+        def obj(x):
+            dx0 = x[0] - x_star[0]
+            dx1 = x[1] - x_star[1]
+            return 0.5 * (4.0 * dx0 * dx0 + 2.0 * dx0 * dx1 + 3.0 * dx1 * dx1)
+
+        bounds = [(-10.0, 10.0), (-10.0, 10.0)]
+        for prof in ("balanced", "strict"):
+            res, info = solve_augmented_lagrangian(obj, [-4.0, 5.0], bounds, profile=prof)
+            self.assertTrue(res.success, f"profile={prof} info={info}")
+            self.assertLess(norm2([a - b for a, b in zip(res.x, x_star)]), 1e-6)
+            self.assertLess(res.fun, 1e-12)
+
+    def test_03_active_wall_lp_exact_duals(self) -> None:
+        # Min -3*x - 2*y subject to:
+        #   g0: 4 - x - y >= 0       (x + y <= 4)
+        #   g1: 5 - 2*x - y >= 0     (2*x + y <= 5)
+        #   x >= 0, y >= 0
+        # Exact primal: x* = 1.0, y* = 3.0, f* = -9.0
+        # Stationarity: (-3, -2) - lam0 * (-1, -1) - lam1 * (-2, -1) = 0
+        #   => lam0 + 2*lam1 = 3, lam0 + lam1 = 2 => lam0 = 1.0, lam1 = 1.0
+        def obj(x):
+            return -3.0 * x[0] - 2.0 * x[1]
+
+        g0 = lambda x: 4.0 - x[0] - x[1]
+        g1 = lambda x: 5.0 - 2.0 * x[0] - x[1]
+        res, info = solve_augmented_lagrangian(
+            obj,
+            [0.5, 0.5],
+            [(0.0, 10.0), (0.0, 10.0)],
+            ineq_constraints=[g0, g1],
+            profile="strict",
+            constraint_labels=["cap_total", "cap_weighted"],
+        )
+        self.assertTrue(res.success, info)
+        self.assertAlmostEqual(res.x[0], 1.0, places=5)
+        self.assertAlmostEqual(res.x[1], 3.0, places=5)
+        self.assertAlmostEqual(abs(g0(res.x)), 0.0, places=5)
+        self.assertAlmostEqual(abs(g1(res.x)), 0.0, places=5)
+        self.assertAlmostEqual(info["lam_ineq"][0], 1.0, places=4)
+        self.assertAlmostEqual(info["lam_ineq"][1], 1.0, places=4)
+
+    def test_04_trajectory_sinusoid_steady_state(self) -> None:
+        # Forced damped harmonic oscillator: y'' + 2*zeta*omega*y' + omega^2*y = A*sin(omega_d*t)
+        omega = 2.0
+        zeta = 0.25
+        omega_d = 1.5
+        amp = 3.0
+
+        def rhs(t, y):
+            pos, vel = y[0], y[1]
+            acc = amp * math.sin(omega_d * t) - 2.0 * zeta * omega * vel - (omega ** 2) * pos
+            return [vel, acc]
+
+        # Sample steady-state period after transient decays (t in [30, 40])
+        sample_times = [30.0 + 0.01 * k for k in range(1001)]
+        out = integrate_trajectory(rhs, [0.0, 0.0], (0.0, 40.0), sample_times, profile="strict")
+        self.assertFalse(out["stiffness_flagged"])
+        self.assertEqual(len(out["samples"]), len(sample_times))
+
+        denom = math.sqrt((omega ** 2 - omega_d ** 2) ** 2 + (2.0 * zeta * omega * omega_d) ** 2)
+        analytic_amp = amp / denom
+        analytic_phase = math.atan2(2.0 * zeta * omega * omega_d, omega ** 2 - omega_d ** 2)
+
+        steady_vals = [pt[0] for pt in out["samples"]]
+        measured_amp = 0.5 * (max(steady_vals) - min(steady_vals))
+        self.assertAlmostEqual(measured_amp, analytic_amp, places=4)
+
+        # Verify pointwise analytic steady-state match at t = 35..40
+        max_pt_err = 0.0
+        for t_val, pt in zip(sample_times[500:], out["samples"][500:]):
+            y_exact = analytic_amp * math.sin(omega_d * t_val - analytic_phase)
+            max_pt_err = max(max_pt_err, abs(pt[0] - y_exact))
+        self.assertLess(max_pt_err, 5e-4)
+
+    def test_05_trajectory_stiff_decay_and_flagging(self) -> None:
+        # Moderately stiff decay: dy/dt = -60*y, y(0) = 1.0, irregular sample times
+        sample_times = [0.0, 0.005, 0.017, 0.05, 0.123, 0.3, 0.5]
+        out = integrate_trajectory(
+            lambda t, y: [-60.0 * y[0]],
+            [1.0],
+            (0.0, 0.5),
+            sample_times,
+            profile="balanced",
+        )
+        self.assertFalse(out["stiffness_flagged"])
+        self.assertLess(out["steps"], 250)
+        for ts, y_s in zip(sample_times, out["samples"]):
+            self.assertLess(abs(y_s[0] - math.exp(-60.0 * ts)), 1e-4)
+
+        # Extremely stiff decay: dy/dt = -5000*y triggers stiffness_flagged=True
+        out_stiff = integrate_trajectory(
+            lambda t, y: [-5000.0 * y[0]],
+            [1.0],
+            (0.0, 0.5),
+            [0.0, 0.01, 0.1, 0.5],
+            profile="balanced",
+        )
+        self.assertTrue(out_stiff["stiffness_flagged"])
+        self.assertIsNotNone(out_stiff["stiffness_reason"])
+
+    def test_06_veils_linear_propagation_and_correlation(self) -> None:
+        # y = 2*x1 - 3*x2, x1 ~ N(10, 2^2), x2 ~ N(4, 1^2), corr = 0.6
+        rho = 0.6
+        mu1, s1 = 10.0, 2.0
+        mu2, s2 = 4.0, 1.0
+        specs = [
+            {"name": "x1", "dist": "normal", "mean": mu1, "std": s1},
+            {"name": "x2", "dist": "normal", "mean": mu2, "std": s2},
+        ]
+        corr = [[1.0, rho], [rho, 1.0]]
+        res = propagate_uncertainty(
+            lambda d: 2.0 * d["x1"] - 3.0 * d["x2"],
+            specs,
+            seed=42,
+            method="lhs",
+            draws=2500,
+            corr_matrix=corr,
+            wall_fns={"upper_wall": lambda d: (2.0 * d["x1"] - 3.0 * d["x2"]) - 12.0},
+        )
+        analytic_mean = 2.0 * mu1 - 3.0 * mu2  # 8.0
+        analytic_std = math.sqrt(4.0 * s1 * s1 + 9.0 * s2 * s2 - 12.0 * rho * s1 * s2)  # sqrt(16 + 9 - 14.4) = sqrt(10.6)
+        analytic_q95 = analytic_mean + 1.6448536269514722 * analytic_std
+
+        q50 = res["quantiles"]["output"]["50"]
+        q95 = res["quantiles"]["output"]["95"]
+        mc_err = res["mc_error"]["output"]
+        self.assertLess(abs(q50 - analytic_mean), max(4.0 * mc_err, 0.25))
+        self.assertLess(abs(q95 - analytic_q95), max(6.0 * mc_err, 0.45))
+
+        # Check empirical input correlation reproduction
+        xs1 = [s["x1"] for s in res["samples"]]
+        xs2 = [s["x2"] for s in res["samples"]]
+        m1 = sum(xs1) / len(xs1)
+        m2 = sum(xs2) / len(xs2)
+        cov = sum((a - m1) * (b - m2) for a, b in zip(xs1, xs2)) / (len(xs1) - 1)
+        sd1 = math.sqrt(sum((a - m1) ** 2 for a in xs1) / (len(xs1) - 1))
+        sd2 = math.sqrt(sum((b - m2) ** 2 for b in xs2) / (len(xs2) - 1))
+        emp_rho = cov / (sd1 * sd2)
+        self.assertLess(abs(emp_rho - rho), 0.05)
+
+        # Also check uniform, triangular, lognormal families & wall probability
+        self.assertIn("upper_wall", res["wall_probabilities"])
+        self.assertGreater(res["wall_probabilities"]["upper_wall"]["p_safe"], 0.8)
+
+        non_gauss = propagate_uncertainty(
+            lambda d: d["u"] + d["t"] + d["ln"],
+            [
+                {"name": "u", "dist": "uniform", "low": 1.0, "high": 3.0},
+                {"name": "t", "dist": "triangular", "low": 0.0, "high": 4.0, "mode": 2.0},
+                {"name": "ln", "dist": "lognormal", "mu_log": 0.0, "sigma_log": 0.2},
+            ],
+            seed=7,
+            method="mc",
+            draws=400,
+        )
+        self.assertGreater(non_gauss["outputs"]["output"]["mean"], 4.5)
+        self.assertGreater(non_gauss["mc_error"]["output"], 0.0)
+
+    def test_07_basins_multibasin_and_unique_single_well(self) -> None:
+        # Symmetric double-well potential: f(x) = (x^2 - 1)^2 -> exact minima at x=+1 and x=-1
+        # stasis_tie_fn selects x=+1 with analytic separation 0.2
+        def double_well(x0):
+            return solve_augmented_lagrangian(
+                lambda z: (z[0] ** 2 - 1.0) ** 2,
+                x0,
+                [(-3.0, 3.0)],
+                profile="balanced",
+            )
+
+        mb = multistart_settle(
+            double_well,
+            [(-3.0, 3.0)],
+            seed=11,
+            n_starts=8,
+            stasis_tie_fn=lambda x, fun: fun + 0.1 * abs(x[0] - 1.0),
+            nonconvex_capable=True,
+        )
+        self.assertTrue(mb["is_multibasin"])
+        self.assertEqual(mb["note"], "multi-basin")
+        self.assertAlmostEqual(mb["best_basin"]["x"][0], 1.0, places=4)
+        self.assertAlmostEqual(mb["runner_up_gap"], 0.2, places=3)
+
+        # Strictly convex single-well -> unique-within-tolerance; linear skip -> starts_used=1
+        def single_well(x0):
+            return solve_augmented_lagrangian(
+                lambda z: (z[0] - 0.5) ** 2,
+                x0,
+                [(-3.0, 3.0)],
+                profile="balanced",
+            )
+
+        sb = multistart_settle(single_well, [(-3.0, 3.0)], seed=11, n_starts=6, nonconvex_capable=True)
+        self.assertFalse(sb["is_multibasin"])
+        self.assertEqual(sb["note"], "unique-within-tolerance")
+        self.assertEqual(sb["runner_up_gap"], 0.0)
+
+        lin = multistart_settle(single_well, [(-3.0, 3.0)], seed=11, n_starts=None, nonconvex_capable=False)
+        self.assertEqual(lin["starts_used"], 1)
+
+    def test_08_warmstart_equivalence_and_invalidation(self) -> None:
+        def make_prob(target):
+            return (
+                lambda x: (x[0] - target) ** 2 + (x[1] - 2.0) ** 2,
+                [lambda x: x[0] + x[1] - 6.0],
+            )
+
+        obj1, eq1 = make_prob(5.0)
+        bounds = [(0.0, 10.0), (0.0, 10.0)]
+        cold_res, cold_info = solve_augmented_lagrangian(obj1, [0.1, 0.1], bounds, eq_constraints=eq1, profile="strict")
+        self.assertTrue(cold_res.success)
+
+        cache = WarmStartCache(max_entries=8)
+        sig1 = {"pacts": ["x0+x1=6"], "walls": [], "stases": {"x0": 5.0}}
+        sig2_scalar = {"pacts": ["x0+x1=6"], "walls": [], "stases": {"x0": 5.05}}
+        sig3_struct = {"pacts": ["x0+2*x1=6"], "walls": [], "stases": {"x0": 5.05}}
+
+        cache.store(
+            "seal_abc",
+            sig1,
+            cold_res,
+            vitals=cold_info["vitals"],
+            seed=42,
+            lam_eq=cold_info["lam_eq"],
+            lam_ineq=cold_info["lam_ineq"],
+        )
+
+        # Scalar tweak -> valid warm start
+        diff_ok = compute_pulse_diff(sig1, sig2_scalar)
+        self.assertTrue(diff_ok["valid_warmstart"])
+        self.assertFalse(diff_ok["structural_change"])
+
+        # Receipt mode disables cache unless seed matches
+        self.assertIsNone(cache.lookup("seal_abc", diff_ok, receipt_mode=True, cached_seed=None))
+        self.assertIsNone(cache.lookup("seal_abc", diff_ok, receipt_mode=True, cached_seed=99))
+        hit = cache.lookup("seal_abc", diff_ok, receipt_mode=True, cached_seed=42)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["cache_status"], "hit")
+
+        # Warm re-settle on perturbed target matches cold re-settle in strictly fewer iterations
+        obj2, eq2 = make_prob(5.05)
+        cold2, _ = solve_augmented_lagrangian(obj2, [0.1, 0.1], bounds, eq_constraints=eq2, profile="strict")
+        warm2, warm2_info = solve_augmented_lagrangian(
+            obj2,
+            hit["x"],
+            bounds,
+            eq_constraints=eq2,
+            profile="strict",
+            warm_start=hit,
+        )
+        self.assertTrue(warm2.success)
+        self.assertEqual(warm2_info["vitals"].warm_start_status, "hit")
+        self.assertLess(norm2([a - b for a, b in zip(warm2.x, cold2.x)]), 1e-6)
+        self.assertLess(warm2.nit, cold2.nit)
+
+        # Structural change -> cache invalidation
+        diff_bad = compute_pulse_diff(sig1, sig3_struct)
+        self.assertTrue(diff_bad["structural_change"])
+        self.assertFalse(diff_bad["valid_warmstart"])
+        self.assertIsNone(cache.lookup("seal_abc", diff_bad))
+
+    def test_09_parallel_vs_serial_bit_identity(self) -> None:
+        def sweep_job(alpha: float):
+            res, info = solve_augmented_lagrangian(
+                lambda x: (x[0] - alpha) ** 2 + 2.0 * (x[1] - 0.5 * alpha) ** 2,
+                [0.0, 0.0],
+                [(-5.0, 15.0), (-5.0, 15.0)],
+                ineq_constraints=[lambda x: 10.0 - x[0] - x[1]],
+                profile="balanced",
+                seed=int(alpha * 10),
+            )
+            return (list(res.x), float(res.fun), bool(res.success), info["vitals_digest"])
+
+        jobs = [0.5 * k for k in range(1, 13)]
+        serial = [sweep_job(j) for j in jobs]
+        parallel = parallel_settle(sweep_job, jobs, workers=3, profile="balanced")
+        self.assertEqual(len(parallel), len(serial))
+        self.assertEqual(parallel, serial)
+
+    def test_10_sparse_vs_dense_field_equivalence_and_coloring(self) -> None:
+        src_fn = lambda x, y: math.sin(math.pi * x) * math.sin(math.pi * y) + 2.0
+        sp = solve_sparse_field(nx=12, ny=12, diffusivity=1.5, reaction=0.5, source_fn=src_fn, tol=1e-11)
+        dn = solve_dense_field_reference(nx=12, ny=12, diffusivity=1.5, reaction=0.5, source_fn=src_fn)
+        self.assertTrue(sp["success"])
+        self.assertTrue(dn["success"])
+        max_diff = max(abs(a - b) for a, b in zip(sp["u"], dn["u"]))
+        self.assertLess(max_diff, 1e-8)
+
+        # Verify O(N) colored sparse_field_grad matches brute-force central FD on 5x5 grid
+        nx, ny = 5, 5
+        mesh = build_field_mesh(nx, ny)
+        nbs = mesh["neighbors"]
+        x_vec = [0.1 * (i + 1) for i in range(nx * ny)]
+
+        def cell_res(idx, vec):
+            s = (vec[idx] - 1.0) ** 2
+            for nb in nbs[idx]:
+                s += 0.25 * (vec[idx] - vec[nb]) ** 2
+            return s
+
+        colored_g = sparse_field_grad(x_vec, mesh["graph"], cell_res, eps=1e-6)
+
+        def total_res(vec):
+            return sum(cell_res(k, vec) for k in range(nx * ny))
+
+        fd_g = []
+        for j in range(nx * ny):
+            xp = list(x_vec)
+            xm = list(x_vec)
+            xp[j] += 1e-6
+            xm[j] -= 1e-6
+            fd_g.append((total_res(xp) - total_res(xm)) / 2e-6)
+
+        for a, b in zip(colored_g, fd_g):
+            self.assertAlmostEqual(a, b, places=7)
+
+        # Scaling check on 20x20 grid (N=400): sparse CG faster than dense N^3 solve
+        t0 = time.perf_counter()
+        sp20 = solve_sparse_field(nx=20, ny=20, diffusivity=1.0, reaction=1.0, source_fn=src_fn, tol=1e-9)
+        t_sparse = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        dn20 = solve_dense_field_reference(nx=20, ny=20, diffusivity=1.0, reaction=1.0, source_fn=src_fn)
+        t_dense = time.perf_counter() - t1
+        self.assertTrue(sp20["success"] and dn20["success"])
+        self.assertLess(max(abs(a - b) for a, b in zip(sp20["u"], dn20["u"])), 1e-7)
+        self.assertLess(t_sparse, t_dense)
+
+    def test_11_illcond_corpus_all_cases(self) -> None:
+        corpus = json.loads((FIXTURES_DIR / "corpus.json").read_text(encoding="utf-8"))
+        by_id = {c["id"]: c for c in corpus["cases"]}
+
+        # 1. Near-singular linear Pact system
+        c1 = by_id["near_singular_pact_system"]
+        s1 = guarded_linear_solve(c1["A"], c1["b"])
+        self.assertTrue(s1["success"])
+        self.assertIn(s1["conditioning_flag"], c1["expected"]["conditioning_flags_allowed"])
+        self.assertLess(s1["residual_norm"], c1["expected"]["max_residual"])
+
+        # 2. Rank-deficient linear Pact system
+        c2 = by_id["rank_deficient_pact_system"]
+        s2 = guarded_linear_solve(c2["A"], c2["b"])
+        self.assertTrue(s2["success"])
+        self.assertTrue(s2["regularized"])
+        self.assertTrue(s2["rank_deficient"])
+        self.assertEqual(s2["conditioning_flag"], c2["expected"]["conditioning_flag"])
+
+        # 3. Degenerate bounds (lo ~= hi)
+        c3 = by_id["degenerate_bounds"]
+        b3 = [(lo, hi) for lo, hi in c3["bounds"]]
+        r3, i3 = solve_augmented_lagrangian(lambda z: (z[0] - 1.0) ** 2 + (z[1] - 4.0) ** 2, c3["x0"], b3)
+        self.assertTrue(r3.success, i3)
+        self.assertGreaterEqual(r3.x[0], c3["expected"]["x0_range"][0] - 1e-12)
+        self.assertLessEqual(r3.x[0], c3["expected"]["x0_range"][1] + 1e-12)
+        self.assertAlmostEqual(r3.x[1], 4.0, places=5)
+
+        # 4. Magnitude extremes (1e-6 vs 1e6)
+        c4 = by_id["magnitude_extremes"]
+        t0_val, t1_val = c4["targets"]
+        r4, i4 = solve_augmented_lagrangian(
+            lambda z: ((z[0] - t0_val) / 1e-6) ** 2 + ((z[1] - t1_val) / 1e6) ** 2,
+            [1e-6, 1e6],
+            [(1e-7, 1e-5), (1e5, 1e7)],
+            unit_scales=c4["unit_scales"],
+            profile="strict",
+        )
+        self.assertTrue(r4.success, i4)
+        self.assertGreaterEqual(i4["scale_report"]["scale_ratio"], c4["expected"]["min_scale_ratio"])
+        self.assertLess(abs(r4.x[0] - t0_val) / t0_val, c4["expected"]["rel_tol"])
+        self.assertLess(abs(r4.x[1] - t1_val) / t1_val, c4["expected"]["rel_tol"])
+
+        # 5. Near-parallel walls
+        r5, i5 = solve_augmented_lagrangian(
+            lambda z: (z[0] - 8.0) ** 2 + (z[1] - 8.0) ** 2,
+            [1.0, 1.0],
+            [(0.0, 20.0), (0.0, 20.0)],
+            ineq_constraints=[
+                lambda z: 10.0 - z[0] - z[1],
+                lambda z: 10.000001 - z[0] - (1.0 + 1e-7) * z[1],
+            ],
+            profile="balanced",
+        )
+        self.assertTrue(r5.success, i5)
+        self.assertLess(i5["primal_feasibility"], by_id["near_parallel_walls"]["expected"]["max_violation"])
+
+        # 6. Conflicting infeasible walls -> early strain detection
+        r6, i6 = solve_augmented_lagrangian(
+            lambda z: (z[0] - 7.5) ** 2,
+            [7.5],
+            [(0.0, 20.0)],
+            ineq_constraints=[lambda z: z[0] - 10.0, lambda z: 5.0 - z[0]],
+            profile="strict",
+            constraint_labels=["min_floor", "max_ceiling"],
+        )
+        self.assertFalse(r6.success)
+        self.assertTrue(i6["strained"])
+        self.assertGreaterEqual(len(i6["conflict_set"]), 1)
+        self.assertLess(i6["outer_iterations"], 14)  # Terminated early before strict max_outer=14
+
+        # 7. Compile & settle the 3 `.sepas` illcond fixture realms
+        for fname, expect_strained in [
+            ("near_singular_pacts.sepas", False),
+            ("magnitude_extremes.sepas", False),
+            ("conflicting_walls.sepas", True),
+        ]:
+            src = (FIXTURES_DIR / fname).read_text(encoding="utf-8")
+            pgir, analysis = compile_to_pgir(src, fname)
+            self.assertTrue(analysis.ok, f"{fname}: {analysis.diagnostics.format_all(src)}")
+            sres = Settler(pgir).settle()
+            self.assertEqual(sres.is_strained, expect_strained, fname)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,22 @@
+-- Example 09: Sep Spectrum Parameter Sweep (A5)
+REALM   Spectrum_Dome_Sweep
+  DOMAIN   astro-life-support
+  PROFILE  SEPAX
+
+  ◎ Dome_Radius      in meters            tunable 3 to 12 starting at 6
+  ◎ Solar_Factor     in watts per m2      fixed 120.0
+  ◎ Area_Coeff       in unitless          fixed 3.14159
+  ◎ Power_Draw       in watts             derived
+
+  PACT
+    Power_Draw  ≡  Dome_Radius * Dome_Radius * Area_Coeff * Solar_Factor
+
+  WALL
+    ⊘ Power_Draw above 60000 watts  because solar_array_ceiling
+
+  STASIS
+    ✦ Dome_Radius  held near 8 meters  primary
+
+  EXPLORE
+    ◇ Dome_Radius  ⇢  3 to 12 meters  in 10 steps
+    ◉ report Power_Draw and Dome_Radius

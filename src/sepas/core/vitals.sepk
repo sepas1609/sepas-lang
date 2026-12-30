@@ -1,0 +1,294 @@
+"""SEPAS Tolerance Profiles, Equilibrator Vitals Telemetry & Deterministic Parallel Settle."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import json
+import multiprocessing as mp
+import os
+import pickle
+import sys
+import threading
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+
+# ---------------------------------------------------------------------------
+# 1. Tolerance Profiles (N7)
+# ---------------------------------------------------------------------------
+
+TOLERANCE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "strict": {
+        "feas_tol": 1e-8,
+        "stat_tol": 1e-7,
+        "comp_tol": 1e-8,
+        "gtol": 1e-9,
+        "max_outer": 14,
+        "max_inner": 300,
+        "lbfgs_memory": 10,
+        "n_starts": 8,
+        "rtol": 1e-8,
+        "atol": 1e-10,
+        "max_ode_steps": 50000,
+        "mc_draws": 2000,
+        "veil_method": "lhs",
+        "workers": 4,
+    },
+    "balanced": {
+        "feas_tol": 1e-6,
+        "stat_tol": 1e-5,
+        "comp_tol": 1e-6,
+        "gtol": 1e-7,
+        "max_outer": 10,
+        "max_inner": 200,
+        "lbfgs_memory": 7,
+        "n_starts": 5,
+        "rtol": 1e-6,
+        "atol": 1e-8,
+        "max_ode_steps": 20000,
+        "mc_draws": 500,
+        "veil_method": "lhs",
+        "workers": 4,
+    },
+    "fast": {
+        "feas_tol": 1e-4,
+        "stat_tol": 1e-4,
+        "comp_tol": 1e-4,
+        "gtol": 1e-5,
+        "max_outer": 6,
+        "max_inner": 100,
+        "lbfgs_memory": 5,
+        "n_starts": 3,
+        "rtol": 1e-4,
+        "atol": 1e-6,
+        "max_ode_steps": 10000,
+        "mc_draws": 200,
+        "veil_method": "lhs",
+        "workers": 4,
+    },
+}
+
+
+def _canonicalize_value(val: Any) -> Any:
+    if isinstance(val, float):
+        if val != val:
+            return "NaN"
+        if val == float("inf"):
+            return "Inf"
+        if val == float("-inf"):
+            return "-Inf"
+        return float(val)
+    if isinstance(val, dict):
+        return {str(k): _canonicalize_value(val[k]) for k in sorted(val.keys(), key=str)}
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_value(x) for x in val]
+    return val
+
+
+# ---------------------------------------------------------------------------
+# 2. Equilibrator Vitals Telemetry Record (N9)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class EquilibratorVitals:
+    """Honest, deterministic solver telemetry record for a SEPAS settle."""
+
+    profile: str = "balanced"
+    converged: bool = False
+    strained: bool = False
+    seed: int = 0
+    outer_iterations: int = 0
+    inner_iterations: int = 0
+    primal_feasibility_history: List[float] = field(default_factory=list)
+    dual_stationarity_history: List[float] = field(default_factory=list)
+    complementarity_history: List[float] = field(default_factory=list)
+    penalty_trajectory: List[float] = field(default_factory=list)
+    line_search_stats: Dict[str, int] = field(default_factory=dict)
+    conditioning_estimate: float = 1.0
+    conditioning_flag: str = "well_conditioned"
+    scale_report: Dict[str, Any] = field(default_factory=dict)
+    stiffness_flagged: bool = False
+    stiffness_reason: Optional[str] = None
+    basin_report: Dict[str, Any] = field(default_factory=dict)
+    warm_start_status: str = "cold"
+    binding_needle: str = "none"
+    conflict_set: List[Dict[str, Any]] = field(default_factory=list)
+    mc_error_estimates: Dict[str, float] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "basin_report": _canonicalize_value(self.basin_report),
+            "binding_needle": str(self.binding_needle),
+            "complementarity_history": [float(v) for v in self.complementarity_history],
+            "conditioning_estimate": float(self.conditioning_estimate),
+            "conditioning_flag": str(self.conditioning_flag),
+            "conflict_set": _canonicalize_value(self.conflict_set),
+            "converged": bool(self.converged),
+            "dual_stationarity_history": [float(v) for v in self.dual_stationarity_history],
+            "inner_iterations": int(self.inner_iterations),
+            "line_search_stats": {str(k): int(self.line_search_stats[k]) for k in sorted(self.line_search_stats)},
+            "mc_error_estimates": {str(k): float(self.mc_error_estimates[k]) for k in sorted(self.mc_error_estimates)},
+            "outer_iterations": int(self.outer_iterations),
+            "penalty_trajectory": [float(v) for v in self.penalty_trajectory],
+            "primal_feasibility_history": [float(v) for v in self.primal_feasibility_history],
+            "profile": str(self.profile),
+            "scale_report": _canonicalize_value(self.scale_report),
+            "seed": int(self.seed),
+            "stiffness_flagged": bool(self.stiffness_flagged),
+            "stiffness_reason": self.stiffness_reason,
+            "strained": bool(self.strained),
+            "warm_start_status": str(self.warm_start_status),
+        }
+        return payload
+
+    def digest(self) -> str:
+        """Compute deterministic SHA-256 hex digest of the canonical Vitals record."""
+        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def format_human(self) -> str:
+        """Format Vitals in pure SEPAS scientific terminology."""
+        status = "STRAINED" if self.strained else ("CONVERGED" if self.converged else "INCOMPLETE")
+        p_last = self.primal_feasibility_history[-1] if self.primal_feasibility_history else 0.0
+        d_last = self.dual_stationarity_history[-1] if self.dual_stationarity_history else 0.0
+        c_last = self.complementarity_history[-1] if self.complementarity_history else 0.0
+        lines = [
+            "=== Equilibrator Vitals ===",
+            f"Profile:            {self.profile} (seed={self.seed})",
+            f"Outcome:            {status} (outer={self.outer_iterations}, inner={self.inner_iterations})",
+            f"Binding Needle:     {self.binding_needle}",
+            f"Primal Feasibility: {p_last:.3e}",
+            f"Dual Stationarity:  {d_last:.3e}",
+            f"Complementarity:    {c_last:.3e}",
+            f"Conditioning:       {self.conditioning_flag} (est={self.conditioning_estimate:.3e})",
+            f"Warm-Start:         {self.warm_start_status}",
+            f"Stiffness:          {'FLAGGED (' + str(self.stiffness_reason or 'collapse') + ')' if self.stiffness_flagged else 'clear'}",
+        ]
+        if self.penalty_trajectory:
+            lines.append(f"Penalty Trajectory: [{', '.join(f'{mu:g}' for mu in self.penalty_trajectory)}]")
+        if self.scale_report:
+            sr = self.scale_report
+            if "scale_ratio" in sr:
+                lines.append(f"Scale Report:       ratio={sr['scale_ratio']:.3e}")
+        if self.basin_report:
+            br = self.basin_report
+            note = br.get("note", "single")
+            gap = br.get("runner_up_gap", 0.0)
+            lines.append(f"Basin Certificate:  {note} (runner_up_gap={gap:.3e})")
+        if self.mc_error_estimates:
+            pairs = ", ".join(f"{k}={v:.3e}" for k, v in sorted(self.mc_error_estimates.items()))
+            lines.append(f"MC Error:           {pairs}")
+        if self.conflict_set:
+            labels = ", ".join(str(item.get("label", item.get("index", "?"))) for item in self.conflict_set)
+            lines.append(f"Strain Conflict Set:{' '}{labels}")
+        lines.append(f"Vitals Digest:      {self.digest()}")
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 3. Deterministic Stdlib-Only Parallel Settle (N8)
+# ---------------------------------------------------------------------------
+
+_FORK_LOCK = threading.Lock()
+_FORK_JOB_FN: Optional[Callable[[Any], Any]] = None
+
+
+def _fork_worker(item: Tuple[int, Any]) -> Tuple[int, Any]:
+    idx, job = item
+    assert _FORK_JOB_FN is not None
+    return idx, _FORK_JOB_FN(job)
+
+
+def _ensure_sepk_finder(src_root_str: str) -> None:
+    """Register `.sepk` module finder in spawned child workers."""
+    src_root = Path(src_root_str)
+
+    class _WorkerSepkFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname: str, path: Any, target: Any = None):
+            rel = Path(*fullname.split("."))
+            pkg_init = src_root / rel / "__init__.sepk"
+            if pkg_init.is_file():
+                loader = importlib.machinery.SourceFileLoader(fullname, str(pkg_init))
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    str(pkg_init),
+                    loader=loader,
+                    submodule_search_locations=[str(pkg_init.parent)],
+                )
+            mod_file = src_root / rel.with_suffix(".sepk")
+            if mod_file.is_file():
+                loader = importlib.machinery.SourceFileLoader(fullname, str(mod_file))
+                return importlib.util.spec_from_file_location(fullname, str(mod_file), loader=loader)
+            return None
+
+    if not any(type(f).__name__ in ("SepasKernelFinder", "_WorkerSepkFinder") for f in sys.meta_path):
+        sys.meta_path.insert(0, _WorkerSepkFinder())
+
+
+def _spawn_worker(payload: Tuple[int, Callable[[Any], Any], Any]) -> Tuple[int, Any]:
+    idx, fn, job = payload
+    return idx, fn(job)
+
+
+def parallel_settle(
+    job_fn: Callable[[Any], Any],
+    jobs: Iterable[Any],
+    workers: Optional[int] = None,
+    profile: str = "balanced",
+) -> List[Any]:
+    """Execute independent settle jobs across a bounded stdlib process pool.
+
+    Always returns results in exact submission order and bit-identical to serial execution.
+    """
+    jobs_list = list(jobs)
+    if not jobs_list:
+        return []
+
+    prof = TOLERANCE_PROFILES.get(profile, TOLERANCE_PROFILES["balanced"])
+    req_workers = workers if workers is not None else int(prof.get("workers", 4))
+    n_workers = max(1, min(int(req_workers), len(jobs_list), os.cpu_count() or 1))
+
+    if n_workers <= 1 or len(jobs_list) <= 1:
+        return [job_fn(j) for j in jobs_list]
+
+    methods = mp.get_all_start_methods()
+    # Prefer fork when available and single-threaded so closures and `.sepk` imports work seamlessly.
+    if "fork" in methods and threading.active_count() == 1:
+        global _FORK_JOB_FN
+        with _FORK_LOCK:
+            prev_fn = _FORK_JOB_FN
+            _FORK_JOB_FN = job_fn
+            try:
+                ctx = mp.get_context("fork")
+                with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
+                    indexed = list(pool.map(_fork_worker, list(enumerate(jobs_list))))
+                indexed.sort(key=lambda pair: pair[0])
+                return [val for _, val in indexed]
+            except Exception:
+                pass
+            finally:
+                _FORK_JOB_FN = prev_fn
+
+    # Fallback: spawn pool if callable and jobs are picklable, else deterministic serial
+    try:
+        pickle.dumps(job_fn)
+        pickle.dumps(jobs_list)
+        src_root = str(Path(__file__).resolve().parent.parent.parent)
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=ctx,
+            initializer=_ensure_sepk_finder,
+            initargs=(src_root,),
+        ) as pool:
+            payloads = [(idx, job_fn, j) for idx, j in enumerate(jobs_list)]
+            indexed = list(pool.map(_spawn_worker, payloads))
+        indexed.sort(key=lambda pair: pair[0])
+        return [val for _, val in indexed]
+    except Exception:
+        return [job_fn(j) for j in jobs_list]

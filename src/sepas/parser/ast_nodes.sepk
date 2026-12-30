@@ -1,0 +1,365 @@
+"""SEPAS Abstract Syntax Tree (AST) and Lossless Concrete Syntax Tree (CST) nodes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple, Union
+
+from sepas.diagnostics import SourceSpan
+
+
+# ---------------------------------------------------------------------------
+# Expressions
+# ---------------------------------------------------------------------------
+
+@dataclass
+class NumberExpr:
+    value: float
+    unit_text: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class IdentExpr:
+    name: str
+    realm_prefix: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.realm_prefix}.{self.name}" if self.realm_prefix else self.name
+
+
+@dataclass
+class UnaryExpr:
+    op: str
+    operand: "Expr"
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class BinaryExpr:
+    op: str  # '+', '-', '*', '/', '^'
+    left: "Expr"
+    right: "Expr"
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class CallExpr:
+    func: str
+    args: List["Expr"]
+    span: Optional[SourceSpan] = None
+
+
+Expr = Union[NumberExpr, IdentExpr, UnaryExpr, BinaryExpr, CallExpr]
+
+
+@dataclass
+class Condition:
+    left: Expr
+    op: str  # 'below', 'above', 'at least', 'at most', 'near'
+    right: Expr
+    unit_text: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+# ---------------------------------------------------------------------------
+# Declarations inside a REALM
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SepDecl:
+    name: str
+    unit_text: Optional[str] = None
+    frame: Optional[str] = None
+    mode: str = "observed"  # sensed_live, measured, tunable, fixed, derived, observed
+    nominal: Optional[float] = None
+    uncertainty: Optional[float] = None
+    low: Optional[float] = None
+    high: Optional[float] = None
+    start_value: Optional[float] = None
+    confidence_percent: Optional[float] = None
+    visibility: str = "public"  # 'public' or 'private' (A11)
+    correlated_with: Optional[str] = None  # (A3)
+    correlation: float = 0.0  # (A3)
+    distribution: str = "normal"  # normal, uniform, triangular, lognormal (A3)
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class FieldDecl:
+    name: str
+    kind: str  # 'continuum', 'barrier', 'compartment'
+    low: Optional[float] = None
+    high: Optional[float] = None
+    unit_text: Optional[str] = None
+    segments: int = 1
+    between: Optional[Tuple[str, str]] = None
+    gradient_kind: Optional[str] = None
+    volume: Optional[float] = None
+    length_y: Optional[float] = None  # 2D grid support (A2)
+    segments_y: int = 1
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class SwayDecl:
+    source: Expr
+    direction: str  # 'positive' (↗) or 'negative' (↘)
+    target: str
+    strength: Optional[Expr] = None
+    lag_value: Optional[float] = None
+    lag_unit: Optional[str] = None
+    learned_from: Optional[str] = None
+    learned_bounds: Optional[Tuple[float, float]] = None
+    across_field: Optional[str] = None
+    source_ref: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class PactDecl:
+    lhs: Expr
+    kind: str  # 'identity' (≡) or 'bidirectional' (⇄)
+    rhs: Expr
+    by_expr: Optional[Expr] = None
+    transforms: Optional[Tuple[str, str]] = None
+    source_ref: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class ConserveDecl:
+    kind: str  # 'REACTION', 'MASS', 'ENERGY', 'CHARGE'
+    # For REACTION:
+    lhs_species: List[Tuple[float, str]] = field(default_factory=list)
+    rhs_species: List[Tuple[float, str]] = field(default_factory=list)
+    rate_expr: Optional[Expr] = None
+    # For MASS/ENERGY/CHARGE:
+    lhs_expr: Optional[Expr] = None
+    rhs_expr: Optional[Expr] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class PassAction:
+    actor: str
+    verb: str
+    target_text: str
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class PassDecl:
+    condition: Condition
+    regime_name: str
+    transition_width: Optional[float] = None
+    transition_unit: Optional[str] = None
+    actions: List[PassAction] = field(default_factory=list)
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class WallDecl:
+    condition: Condition
+    reason: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class StasisDecl:
+    target: str
+    goal_kind: str  # 'near', 'below', 'above', 'minimized', 'maximized'
+    target_value: Optional[float] = None
+    uncertainty: Optional[float] = None
+    unit_text: Optional[str] = None
+    priority: str = "primary"  # 'primary', 'secondary', 'tertiary', 'balanced'
+    weight: float = 1.0
+    confidence_percent: Optional[float] = None  # (A3)
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class RhythmDecl:
+    target: str
+    kind: str  # 'periodic' or 'drift'
+    period_value: Optional[float] = None
+    period_unit: Optional[str] = None
+    amplitude: Optional[float] = None
+    amplitude_unit: Optional[str] = None
+    baseline: Optional[float] = None
+    baseline_unit: Optional[str] = None
+    phase: float = 0.0
+    drift_rate: Optional[float] = None
+    drift_unit: Optional[str] = None
+    lag_value: Optional[float] = None  # (A4)
+    lag_unit: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class BridgeDecl:
+    left_realm: Optional[str]
+    left_sep: str
+    right_realm: Optional[str]
+    right_sep: str
+    by_expr: Optional[Expr] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class ProbeDecl:
+    name: str
+    what_ifs: List[Tuple[str, float, Optional[str]]] = field(default_factory=list)
+    expects_conditions: List[Condition] = field(default_factory=list)
+    expect_no_wall_violated: bool = False
+    expect_strain: bool = False
+    scenario_ref: Optional[str] = None  # (A6, A12)
+    expect_probability: Optional[float] = None  # (A12)
+    expect_settles_within_days: Optional[float] = None  # (A12)
+    expect_trajectory: bool = False  # (A12)
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class ExploreAxisDecl:
+    sep_name: str
+    low: float
+    high: float
+    steps: int = 10
+    unit_text: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class ExploreDecl:
+    axes: List[ExploreAxisDecl] = field(default_factory=list)
+    reports: List[str] = field(default_factory=list)
+    sparse_grid: Optional[int] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class ScenarioDecl:
+    name: str
+    overrides: List[Tuple[str, float, Optional[str]]] = field(default_factory=list)
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class AssimilateDecl:
+    sensor_name: str
+    target_name: str
+    source_path: str
+    window: int = 120
+    decay_rate: float = 0.0
+    decay_unit: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class SensitivityDecl:
+    target_name: str
+    inputs: List[str] = field(default_factory=list)
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class SettleConfigDecl:
+    horizon_value: Optional[float] = None
+    horizon_unit: Optional[str] = None
+    step_value: Optional[float] = None
+    step_unit: Optional[str] = None
+    tolerance: Optional[float] = None
+    profile: str = "balanced"
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class ParetoDecl:
+    points: int = 20
+    span: Optional[SourceSpan] = None
+
+
+
+@dataclass
+class ObserveDecl:
+    name: str
+    expr: Expr
+    unit_text: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class FeedbackDecl:
+    actuator: str
+    target: str
+    setpoint: float
+    unit_text: Optional[str] = None
+    gain: float = 1.0
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class EnvelopeDecl:
+    name: str
+    target: str
+    low: float
+    high: float
+    unit_text: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class DrawDecl:
+    module_path: str
+    alias: Optional[str] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class RealmDecl:
+    name: str
+    metadata: Dict[str, str] = field(default_factory=dict)
+    draws: List[DrawDecl] = field(default_factory=list)
+    seps: List[SepDecl] = field(default_factory=list)
+    fields: List[FieldDecl] = field(default_factory=list)
+    sways: List[SwayDecl] = field(default_factory=list)
+    pacts: List[PactDecl] = field(default_factory=list)
+    conserves: List[ConserveDecl] = field(default_factory=list)
+    passes: List[PassDecl] = field(default_factory=list)
+    walls: List[WallDecl] = field(default_factory=list)
+    stases: List[StasisDecl] = field(default_factory=list)
+    rhythms: List[RhythmDecl] = field(default_factory=list)
+    bridges: List[BridgeDecl] = field(default_factory=list)
+    probes: List[ProbeDecl] = field(default_factory=list)
+    observes: List[ObserveDecl] = field(default_factory=list)
+    feedbacks: List[FeedbackDecl] = field(default_factory=list)
+    envelopes: List[EnvelopeDecl] = field(default_factory=list)
+    explores: List[ExploreDecl] = field(default_factory=list)
+    scenarios: List[ScenarioDecl] = field(default_factory=list)
+    assimilations: List[AssimilateDecl] = field(default_factory=list)
+    sensitivities: List[SensitivityDecl] = field(default_factory=list)
+    settle_config: Optional[SettleConfigDecl] = None
+    pareto: Optional[ParetoDecl] = None
+    span: Optional[SourceSpan] = None
+
+
+@dataclass
+class CSTLine:
+    """Lossless concrete line record preserving raw text, indentation, comments, and glyph style."""
+    line_number: int
+    raw_text: str
+    indent: int
+    is_blank: bool
+    is_comment: bool
+
+
+@dataclass
+class Program:
+    filename: str
+    realms: List[RealmDecl] = field(default_factory=list)
+    bridges: List[BridgeDecl] = field(default_factory=list)
+    cst_lines: List[CSTLine] = field(default_factory=list)
+    raw_source: str = ""

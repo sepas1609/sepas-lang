@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Electrical Grid & Frequency Envelope (v2.0)
+REALM   Std_Grid
+  DOMAIN   power-systems
+  PROFILE  SEPAS
+
+  PUBLIC ◎ Gen_Power_MW       in megawatts           tunable 10 to 500
+  PUBLIC ◎ Load_Power_MW      in megawatts           measured 320.0 ± 10.0
+  PUBLIC ◎ Net_Balance_MW     in megawatts           derived
+  PUBLIC ◎ Bus_Voltage_V      in volts               fixed 230.0
+
+  PACT
+    Net_Balance_MW  ≡  Gen_Power_MW - Load_Power_MW
+
+  WALL
+    ⊘ Net_Balance_MW below -25 megawatts  because underfrequency_trip

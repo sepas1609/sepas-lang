@@ -1,0 +1,5 @@
+REALM L18_PulseStep
+  ◎ Gain in ratio tunable 1 to 5
+  EXPLORE
+    ◇ Gain ⇢ 1 to 5 ratio in 4 steps
+    ◉ report Gain

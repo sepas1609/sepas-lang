@@ -1,0 +1,40 @@
+"""SEPAS Native Workbench — Embedded Interactive REPL Panel (`gui/replpanel.sepk`)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict
+
+from sepas.compiler import SepasVM, compile_sepas
+
+
+def eval_repl_command(command: str, source: str = "", filename: str = "<repl>") -> Dict[str, Any]:
+    """Evaluate a declarative REPL command safely against the active Workbench realm."""
+    cmd = command.strip()
+    if not cmd:
+        return {"ok": True, "output": ""}
+    if cmd.lower() in {"help", ":help"}:
+        return {
+            "ok": True,
+            "output": "Commands: :check | :settle | :status | :seps | :walls | :help",
+        }
+    if not source.strip():
+        return {"ok": False, "output": "No active Realm loaded in editor."}
+    mod, analysis = compile_sepas(source, filename=filename)
+    if not analysis.ok or mod is None:
+        return {"ok": False, "output": analysis.diagnostics.format_all(source)}
+    vm = SepasVM(mod)
+    if cmd.lower() == ":check":
+        return {"ok": True, "output": f"OK: {mod.realm_name} ({len(mod.seps)} Seps, {len(mod.pacts)} Pacts, {len(mod.walls)} Walls)"}
+    if cmd.lower() in {":settle", ":status"}:
+        res = vm.run()
+        status = "STRAINED" if res.is_strained else "STASIS REACHED"
+        lines = [f"{mod.realm_name} [{status}]"]
+        for s in mod.seps:
+            lines.append(f"  ◎ {s.name}: {res.values_display[s.name]:.4g} {s.unit_name}")
+        return {"ok": True, "output": "\n".join(lines)}
+    if cmd.lower() == ":seps":
+        return {"ok": True, "output": "\n".join(f"@{s.slot:02d} {s.name} ({s.mode}, {s.unit_name})" for s in mod.seps)}
+    if cmd.lower() == ":walls":
+        res = vm.run()
+        return {"ok": True, "output": "\n".join(f"⊘ {w['reason']}: margin={w['margin_display']:.4g} {w['display_unit']}" for w in res.wall_statuses)}
+    return {"ok": True, "output": f"Unknown REPL directive '{cmd}'. Type :help."}

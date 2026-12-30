@@ -1,0 +1,225 @@
+"""SEPAS Strain Report Engine (Terminal, JSON, and HTML).
+
+Whenever constraints conflict, sensor data contradicts a Pact, uncertainty touches
+a Wall, or an empirical AI Sway leaves its training envelope, SEPAS emits a
+plain-English Strain Report with residuals in the scientist's original units,
+root-cause attribution, and minimal corrective recommendations.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+from sepas.ir import PhenomenonGraph
+from sepas.settler import Settler, SettlerResult
+
+
+@dataclass
+class StrainItem:
+    category: str  # 'WALL_VIOLATION', 'PACT_CONTRADICTION', 'UNCERTAINTY_HAZARD', 'EPISTEMIC_OOD'
+    severity: str  # 'CRITICAL', 'WARNING'
+    source_line: int
+    identifier: str
+    residual_display: float
+    unit: str
+    explanation: str
+    root_cause: str
+    recommendation: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "category": self.category,
+            "severity": self.severity,
+            "source_line": self.source_line,
+            "identifier": self.identifier,
+            "residual_display": round(float(self.residual_display), 6),
+            "unit": self.unit,
+            "explanation": self.explanation,
+            "root_cause": self.root_cause,
+            "recommendation": self.recommendation,
+        }
+
+
+@dataclass
+class StrainReport:
+    realm_name: str
+    source_file: str
+    is_strained: bool
+    items: List[StrainItem] = field(default_factory=list)
+    equilibrium_snapshot: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "report_type": "SEPAS_STRAIN_REPORT_V1",
+            "realm_name": self.realm_name,
+            "source_file": self.source_file,
+            "is_strained": self.is_strained,
+            "num_findings": len(self.items),
+            "findings": [it.to_dict() for it in self.items],
+            "equilibrium_snapshot": self.equilibrium_snapshot,
+        }
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+    def format_terminal(self) -> str:
+        lines = [
+            f"=== SEPAS STRAIN REPORT: {self.realm_name} ===",
+            f"Source: {self.source_file}",
+            f"Status: {'STRAINED (action required)' if self.is_strained else 'HARMONIOUS (no hard violations)'}",
+        ]
+        if not self.items:
+            lines.append("All WALLs, PACTs, uncertainty envelopes, and empirical AI Sways are in equilibrium.")
+            return "\n".join(lines)
+
+        for idx, it in enumerate(self.items, start=1):
+            lines.append("")
+            lines.append(f"[{idx}] {it.severity} · {it.category} (line {it.source_line}): {it.identifier}")
+            lines.append(f"    Residual: {it.residual_display:g} {it.unit}")
+            lines.append(f"    Finding:  {it.explanation}")
+            lines.append(f"    Cause:    {it.root_cause}")
+            lines.append(f"    Fix:      {it.recommendation}")
+        return "\n".join(lines)
+
+    def format_html(self) -> str:
+        rows = []
+        for it in self.items:
+            badge_bg = "#dc2626" if it.severity == "CRITICAL" else "#d97706"
+            rows.append(
+                f"<div class='card'>"
+                f"<div class='hdr'><span class='badge' style='background:{badge_bg}'>{html.escape(it.severity)}</span> "
+                f"<strong>{html.escape(it.category)}</strong> · {html.escape(it.identifier)} (line {it.source_line})</div>"
+                f"<p><b>Residual:</b> {it.residual_display:g} {html.escape(it.unit)}</p>"
+                f"<p><b>Explanation:</b> {html.escape(it.explanation)}</p>"
+                f"<p><b>Root Cause:</b> {html.escape(it.root_cause)}</p>"
+                f"<p><b>Recommendation:</b> {html.escape(it.recommendation)}</p>"
+                f"</div>"
+            )
+        body = "\n".join(rows) if rows else "<p class='ok'>All constraints and uncertainty bounds are harmonious.</p>"
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            f"<title>SEPAS Strain Report — {html.escape(self.realm_name)}</title>"
+            "<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#111827}"
+            ".card{border:1px solid #e5e7eb;border-radius:10px;padding:1rem 1.25rem;margin:1rem 0;background:#fafafa}"
+            ".badge{color:#fff;padding:2px 8px;border-radius:999px;font-size:.75rem;font-weight:700}"
+            ".ok{color:#059669;font-weight:600}</style></head><body>"
+            f"<h1>SEPAS Strain Report: {html.escape(self.realm_name)}</h1>"
+            f"<p><b>Status:</b> {'STRAINED' if self.is_strained else 'HARMONIOUS'}</p>"
+            f"{body}</body></html>"
+        )
+
+
+def generate_strain_report(
+    pgir: PhenomenonGraph,
+    result: Optional[SettlerResult] = None,
+    overrides_display: Optional[Dict[str, float]] = None,
+) -> StrainReport:
+    """Analyze equilibrium result and produce an attributed plain-English Strain Report."""
+    if result is None:
+        result = Settler(pgir).settle(overrides_display=overrides_display)
+
+    items: List[StrainItem] = []
+
+    # 1. Violated Walls
+    for w, ws in zip(pgir.walls, result.wall_statuses):
+        if ws.violated:
+            shortfall = abs(ws.margin_display)
+            # Root-cause attribution: check conflicting walls or tight tunable bounds on involved vars
+            causes: List[str] = []
+            recs: List[str] = []
+            for v in w.vars_involved:
+                snode = pgir.seps.get(v)
+                if snode:
+                    v_disp = result.values_display.get(v, 0.0)
+                    causes.append(f"'{v}' settled at {v_disp:.4g} {snode.unit_name} (mode: {snode.mode})")
+                    if snode.mode == "tunable":
+                        recs.append(f"Expand tunable bounds of '{v}' by at least {shortfall:.4g} {ws.display_unit}")
+                    elif snode.mode in {"fixed", "sensed_live", "measured"}:
+                        recs.append(f"Check sensor/fixed assumption on '{v}' or relax WALL '{w.reason}' by {shortfall:.4g} {ws.display_unit}")
+            items.append(
+                StrainItem(
+                    category="WALL_VIOLATION",
+                    severity="CRITICAL",
+                    source_line=ws.line,
+                    identifier=f"{w.id} ({w.reason})",
+                    residual_display=shortfall,
+                    unit=ws.display_unit,
+                    explanation=(
+                        f"Hard safety invariant '{w.reason}' was breached by {shortfall:.4g} {ws.display_unit}. "
+                        "No physically feasible equilibrium satisfies all active WALLs and PACTs simultaneously."
+                    ),
+                    root_cause="; ".join(causes) if causes else "Over-constrained combination of active WALLs and PACTs.",
+                    recommendation="; ".join(recs) if recs else f"Relax conflicting constraints by at least {shortfall:.4g} {ws.display_unit}.",
+                )
+            )
+        elif ws.uncertainty_hazard:
+            items.append(
+                StrainItem(
+                    category="UNCERTAINTY_HAZARD",
+                    severity="WARNING",
+                    source_line=ws.line,
+                    identifier=f"{w.id} ({w.reason})",
+                    residual_display=ws.margin_display,
+                    unit=ws.display_unit,
+                    explanation=(
+                        f"Nominal state is inside WALL '{w.reason}' (margin {ws.margin_display:.4g} {ws.display_unit}), "
+                        "but the propagated ± measurement/epistemic uncertainty envelope crosses the WALL boundary."
+                    ),
+                    root_cause=f"Measurement or epistemic uncertainty on {', '.join(w.vars_involved)} exceeds the available safety margin.",
+                    recommendation="Tighten sensor calibration (± uncertainty) or shift STASIS targets further from the WALL.",
+                )
+            )
+
+    # 2. Unsatisfied Pacts
+    for p, ps in zip(pgir.pacts, result.pact_statuses):
+        if not ps.satisfied:
+            unit = "SI"
+            res_disp = abs(ps.residual_si)
+            if p.explicit_target and p.explicit_target in pgir.seps:
+                sn = pgir.seps[p.explicit_target]
+                unit = sn.unit_name
+                res_disp = abs(sn.from_si(ps.residual_si, is_delta=True))
+            items.append(
+                StrainItem(
+                    category="PACT_CONTRADICTION",
+                    severity="CRITICAL",
+                    source_line=ps.line,
+                    identifier=f"{p.lhs_expr} {'≡' if p.kind == 'identity' else '⇄'} {p.rhs_expr}",
+                    residual_display=res_disp,
+                    unit=unit,
+                    explanation=(
+                        f"Simultaneous physical law could not close (residual = {res_disp:.4g} {unit}) "
+                        "while respecting active WALLs and tunable bounds."
+                    ),
+                    root_cause=f"Conflicting constraints involving {', '.join(p.vars_involved)}.",
+                    recommendation="Verify sensor measurements for drift or check whether a tunable Sep is saturated at its limit.",
+                )
+            )
+
+    # 3. Epistemic OOD Warnings from AI Sways
+    for ew in result.epistemic_warnings:
+        items.append(
+            StrainItem(
+                category="EPISTEMIC_OOD",
+                severity="WARNING",
+                source_line=0,
+                identifier=f"AI Sway -> {ew['sway_target']} ({ew['dataset']})",
+                residual_display=ew["ood_distance"],
+                unit="training-span units",
+                explanation=ew["message"],
+                root_cause="Operating point lies outside the empirical dataset's observed feature hull.",
+                recommendation="Collect additional experimental trials covering this operating regime or add explicit physical PACTs.",
+            )
+        )
+
+    is_strained = result.is_strained or any(it.severity == "CRITICAL" for it in items)
+    return StrainReport(
+        realm_name=pgir.name,
+        source_file=pgir.source_file,
+        is_strained=is_strained,
+        items=items,
+        equilibrium_snapshot=result.to_dict(),
+    )

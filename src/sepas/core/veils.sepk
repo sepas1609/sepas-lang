@@ -1,0 +1,254 @@
+"""SEPAS Seeded Uncertainty Engine: Monte Carlo, Scrambled LHS & Gaussian Copula (N6)."""
+
+from __future__ import annotations
+
+import math
+import random
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+from sepas.core.algebra import cholesky_factor, quantile_linear
+from sepas.core.vitals import TOLERANCE_PROFILES
+
+
+_SQRT2 = math.sqrt(2.0)
+_SQRT2PI = math.sqrt(2.0 * math.pi)
+
+
+def _normal_cdf(z: float) -> float:
+    return 0.5 * (1.0 + math.erf(z / _SQRT2))
+
+
+def inv_normal_cdf(p: float) -> float:
+    """Pure-stdlib inverse standard normal CDF accurate to near machine precision."""
+    p_c = min(1.0 - 1e-15, max(1e-15, float(p)))
+    if p_c == 0.5:
+        return 0.0
+
+    # Rational initial estimate + Newton-Halley refinement on math.erf
+    q = p_c - 0.5
+    if abs(q) <= 0.425:
+        r = 0.180625 - q * q
+        num = ((((((2509.0809287301226727 * r + 33430.575583588128105) * r + 67265.770927008700853) * r + 45921.953931549871457) * r + 13731.693765509461125) * r + 1971.5909503065514427) * r + 133.14166789178437745) * r + 3.3871328727963666080
+        den = ((((((5226.4952788528545610 * r + 28729.085735721942674) * r + 39307.895800092710610) * r + 21213.794301586595867) * r + 5394.1960214247511077) * r + 687.18700749205790830) * r + 42.313330701600911252) * r + 1.0
+        z = q * num / den
+    else:
+        r = math.sqrt(-math.log(p_c if q < 0.0 else (1.0 - p_c)))
+        if r <= 5.0:
+            r -= 1.6
+            num = ((((((7.74545014278341407640e-4 * r + 0.0227238449892691845833) * r + 0.241780725177450611770) * r + 1.27045825245236838258) * r + 3.64784832476320460504) * r + 5.76949722146069140550) * r + 4.63033784615654529590) * r + 1.42343711074968357734
+            den = ((((((1.05075007164441684324e-9 * r + 5.47593808499534494600e-4) * r + 0.0151986665636164571966) * r + 0.148103976427480074590) * r + 0.689767334985100004550) * r + 1.67638483018380384940) * r + 2.05319162663775882187) * r + 1.0
+            z = (num / den) * (-1.0 if q < 0.0 else 1.0)
+        else:
+            r -= 5.0
+            num = ((((((2.01033439929228813265e-7 * r + 2.71155556874348757815e-5) * r + 0.00124266094738807843860) * r + 0.0265321895265761230930) * r + 0.296560571828504891230) * r + 1.78482653991729133580) * r + 5.46378491116411436990) * r + 6.65790464350110377720
+            den = ((((((2.04426310338993978564e-15 * r + 1.42151175831644588870e-7) * r + 1.84631831751005468180e-5) * r + 7.86869131145613259100e-4) * r + 0.0148753612908506148525) * r + 0.136929880922735805310) * r + 0.599832206555887937690) * r + 1.0
+            z = (num / den) * (-1.0 if q < 0.0 else 1.0)
+
+    # Two Newton refinements for full double precision
+    for _ in range(2):
+        err = _normal_cdf(z) - p_c
+        pdf = math.exp(-0.5 * z * z) / _SQRT2PI
+        if pdf > 1e-300:
+            z -= err / pdf
+    return z
+
+
+def _inv_marginal(u: float, spec: Dict[str, Any]) -> float:
+    u_c = min(1.0 - 1e-15, max(1e-15, float(u)))
+    family = str(spec.get("dist", spec.get("distribution", "normal"))).lower()
+
+    if family in ("normal", "gaussian"):
+        mu = float(spec.get("mean", spec.get("mu", 0.0)))
+        sigma = float(spec.get("std", spec.get("sigma", 1.0)))
+        return mu + sigma * inv_normal_cdf(u_c)
+
+    if family == "uniform":
+        lo = float(spec.get("low", spec.get("min", 0.0)))
+        hi = float(spec.get("high", spec.get("max", 1.0)))
+        return lo + u_c * (hi - lo)
+
+    if family == "triangular":
+        lo = float(spec.get("low", spec.get("min", 0.0)))
+        hi = float(spec.get("high", spec.get("max", 1.0)))
+        mode = float(spec.get("mode", 0.5 * (lo + hi)))
+        span = max(hi - lo, 1e-18)
+        fc = (mode - lo) / span
+        if u_c <= fc:
+            return lo + math.sqrt(max(0.0, u_c * span * (mode - lo)))
+        return hi - math.sqrt(max(0.0, (1.0 - u_c) * span * (hi - mode)))
+
+    if family in ("lognormal", "log_normal"):
+        if "mu_log" in spec or "log_mean" in spec:
+            mu_l = float(spec.get("mu_log", spec.get("log_mean", 0.0)))
+            sig_l = float(spec.get("sigma_log", spec.get("log_std", 1.0)))
+        else:
+            mu_l = float(spec.get("mean", spec.get("mu", 0.0)))
+            sig_l = float(spec.get("std", spec.get("sigma", 1.0)))
+        return math.exp(mu_l + sig_l * inv_normal_cdf(u_c))
+
+    raise ValueError(f"Unsupported uncertainty distribution family: {family}")
+
+
+def _normalize_spec(item: Any, idx: int) -> Dict[str, Any]:
+    if isinstance(item, dict):
+        out = dict(item)
+        out.setdefault("name", f"x_{idx}")
+        return out
+    raise TypeError("Each uncertainty specification must be a dictionary.")
+
+
+def propagate_uncertainty(
+    eval_fn: Callable[[Any], Any],
+    specs: Sequence[Dict[str, Any]],
+    seed: int = 0,
+    method: Optional[str] = None,
+    draws: Optional[int] = None,
+    profile: str = "balanced",
+    corr_matrix: Optional[Sequence[Sequence[float]]] = None,
+    wall_fns: Optional[Union[Dict[str, Callable[[Any], Any]], Sequence[Callable[[Any], Any]]]] = None,
+) -> Dict[str, Any]:
+    """Propagate seeded input uncertainties through `eval_fn` and optional `wall_fns`.
+
+    Supports independent or Gaussian-copula correlated draws across normal,
+    uniform, triangular, and lognormal marginals via scrambled LHS or plain MC.
+    """
+    prof_name = profile if profile in TOLERANCE_PROFILES else "balanced"
+    prof = TOLERANCE_PROFILES[prof_name]
+
+    use_method = str(method if method is not None else prof.get("veil_method", "lhs")).lower()
+    if use_method not in ("lhs", "mc"):
+        use_method = "lhs"
+    n_draws = max(1, int(draws if draws is not None else prof.get("mc_draws", 500)))
+
+    norm_specs = [_normalize_spec(sp, i) for i, sp in enumerate(specs)]
+    dim = len(norm_specs)
+    names = [str(sp["name"]) for sp in norm_specs]
+    rng = random.Random(int(seed))
+
+    # 1. Generate unit-hypercube draws U in (0, 1)^(n_draws x dim)
+    U_cols: List[List[float]] = []
+    if use_method == "lhs":
+        for _ in range(dim):
+            perm = list(range(n_draws))
+            rng.shuffle(perm)
+            col = [(perm[k] + rng.random()) / n_draws for k in range(n_draws)]
+            U_cols.append(col)
+    else:
+        for _ in range(dim):
+            U_cols.append([rng.random() for _ in range(n_draws)])
+
+    # 2. Apply Gaussian copula correlation if corr_matrix is provided
+    L: Optional[List[List[float]]] = None
+    if corr_matrix is not None and dim > 0:
+        L, _ = cholesky_factor(corr_matrix)
+
+    samples_vec: List[List[float]] = []
+    samples_dict: List[Dict[str, float]] = []
+    for k in range(n_draws):
+        if L is not None:
+            z_ind = [inv_normal_cdf(U_cols[d][k]) for d in range(dim)]
+            z_corr = [sum(L[d][j] * z_ind[j] for j in range(d + 1)) for d in range(dim)]
+            u_row = [_normal_cdf(z_corr[d]) for d in range(dim)]
+        else:
+            u_row = [U_cols[d][k] for d in range(dim)]
+        x_row = [_inv_marginal(u_row[d], norm_specs[d]) for d in range(dim)]
+        samples_vec.append(x_row)
+        samples_dict.append({names[d]: x_row[d] for d in range(dim)})
+
+    # 3. Evaluate eval_fn (auto-detect dict vs sequence calling convention)
+    use_dict_arg = True
+    raw_outputs: List[Any] = []
+    for k in range(n_draws):
+        arg = samples_dict[k] if use_dict_arg else samples_vec[k]
+        if k == 0:
+            try:
+                res = eval_fn(arg)
+            except TypeError:
+                use_dict_arg = False
+                res = eval_fn(samples_vec[k])
+        else:
+            res = eval_fn(arg)
+        raw_outputs.append(res)
+
+    # Normalize output columns deterministically
+    first = raw_outputs[0]
+    if isinstance(first, dict):
+        out_keys = sorted(first.keys(), key=str)
+        out_series: Dict[str, List[float]] = {
+            str(ok): [float(item[ok]) for item in raw_outputs] for ok in out_keys
+        }
+    elif isinstance(first, (list, tuple)):
+        out_len = len(first)
+        out_series = {
+            f"y_{j}": [float(item[j]) for item in raw_outputs] for j in range(out_len)
+        }
+    else:
+        out_series = {"output": [float(item) for item in raw_outputs]}
+
+    outputs_summary: Dict[str, Dict[str, float]] = {}
+    quantiles_out: Dict[str, Dict[str, float]] = {}
+    mc_error_out: Dict[str, float] = {}
+
+    for key in sorted(out_series.keys()):
+        vals = out_series[key]
+        mean_v = sum(vals) / n_draws
+        var_v = sum((v - mean_v) ** 2 for v in vals) / max(1, n_draws - 1) if n_draws > 1 else 0.0
+        std_v = math.sqrt(max(0.0, var_v))
+        mc_err = std_v / math.sqrt(n_draws)
+        q_band = {
+            "2.5": quantile_linear(vals, 0.025),
+            "5": quantile_linear(vals, 0.05),
+            "50": quantile_linear(vals, 0.50),
+            "95": quantile_linear(vals, 0.95),
+            "97.5": quantile_linear(vals, 0.975),
+        }
+        outputs_summary[key] = {
+            "mean": float(mean_v),
+            "std": float(std_v),
+            "min": float(min(vals)),
+            "max": float(max(vals)),
+        }
+        quantiles_out[key] = q_band
+        mc_error_out[key] = float(mc_err)
+
+    # 4. Evaluate Wall satisfaction probabilities
+    wall_probs: Dict[str, Dict[str, float]] = {}
+    if wall_fns:
+        if isinstance(wall_fns, dict):
+            wall_items = [(str(k), wall_fns[k]) for k in sorted(wall_fns.keys(), key=str)]
+        else:
+            wall_items = [(f"WALL_{idx + 1}", fn) for idx, fn in enumerate(wall_fns)]
+
+        for w_name, w_fn in wall_items:
+            safe_count = 0
+            w_use_dict = use_dict_arg
+            for k in range(n_draws):
+                w_arg = samples_dict[k] if w_use_dict else samples_vec[k]
+                if k == 0:
+                    try:
+                        w_val = w_fn(w_arg)
+                    except TypeError:
+                        w_use_dict = not w_use_dict
+                        w_val = w_fn(samples_dict[k] if w_use_dict else samples_vec[k])
+                else:
+                    w_val = w_fn(w_arg)
+                if isinstance(w_val, bool):
+                    if w_val:
+                        safe_count += 1
+                elif float(w_val) <= 0.0:
+                    safe_count += 1
+            p_safe = safe_count / n_draws
+            p_err = math.sqrt(max(0.0, p_safe * (1.0 - p_safe) / n_draws))
+            wall_probs[w_name] = {"p_safe": float(p_safe), "mc_error": float(p_err)}
+
+    return {
+        "method": use_method,
+        "draws": n_draws,
+        "seed": int(seed),
+        "profile": prof_name,
+        "outputs": outputs_summary,
+        "quantiles": quantiles_out,
+        "mc_error": mc_error_out,
+        "wall_probabilities": wall_probs,
+        "samples": samples_dict,
+    }

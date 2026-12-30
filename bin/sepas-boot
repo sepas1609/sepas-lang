@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""SEPAS Self-Contained Kernel Bootstrap — loads `.sepk` modules and `.sept` test suites natively."""
+
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+SEPAS_HOME = Path(__file__).resolve().parent.parent
+SRC_ROOT = SEPAS_HOME / "src"
+TESTS_ROOT = SEPAS_HOME / "tests"
+
+
+class SepasKernelFinder(importlib.abc.MetaPathFinder):
+    """Native module resolver for SEPAS `.sepk` kernel modules and `.sept` verification suites."""
+
+    def find_spec(self, fullname, path, target=None):
+        parts = fullname.split(".")
+        rel = Path(*parts)
+        pkg_init = SRC_ROOT / rel / "__init__.sepk"
+        if pkg_init.is_file():
+            loader = importlib.machinery.SourceFileLoader(fullname, str(pkg_init))
+            return importlib.util.spec_from_file_location(
+                fullname,
+                str(pkg_init),
+                loader=loader,
+                submodule_search_locations=[str(pkg_init.parent)],
+            )
+        mod_file = SRC_ROOT / rel.with_suffix(".sepk")
+        if mod_file.is_file():
+            loader = importlib.machinery.SourceFileLoader(fullname, str(mod_file))
+            return importlib.util.spec_from_file_location(fullname, str(mod_file), loader=loader)
+        return None
+
+
+sys.meta_path.insert(0, SepasKernelFinder())
+
+
+def _run_tests(verbosity: int = 2) -> int:
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite()
+    for sept in sorted(TESTS_ROOT.glob("test_*.sept")):
+        mod_name = sept.stem
+        mloader = importlib.machinery.SourceFileLoader(mod_name, str(sept))
+        spec = importlib.util.spec_from_file_location(mod_name, str(sept), loader=mloader)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        mloader.exec_module(mod)
+        suite.addTests(loader.loadTestsFromModule(mod))
+    res = unittest.TextTestRunner(verbosity=verbosity).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args:
+        print("Usage: sepas-boot <gui|seal|settle|trace|cli|test|bench> [args...]")
+        return 1
+    cmd, rest = args[0], args[1:]
+    if cmd == "gui":
+        from sepas.gui.app import main as m
+        return m(rest)
+    if cmd in ("seal", "compile"):
+        from sepas.compiler.cli import main_compiler as m
+        return m(rest)
+    if cmd in ("settle", "vm", "run"):
+        from sepas.compiler.cli import main_vm as m
+        return m(rest)
+    if cmd in ("trace", "debug"):
+        from sepas.compiler.debugger import main_debug as m
+        return m(rest)
+    if cmd == "cli":
+        from sepas.cli.main import main as m
+        return m(rest)
+    if cmd == "test":
+        return _run_tests(verbosity=2)
+    if cmd == "bench":
+        bp = SEPAS_HOME / "benchmarks" / "run_benchmarks.sepk"
+        mloader = importlib.machinery.SourceFileLoader("run_benchmarks", str(bp))
+        spec = importlib.util.spec_from_file_location("run_benchmarks", str(bp), loader=mloader)
+        mod = importlib.util.module_from_spec(spec)
+        mloader.exec_module(mod)
+        return 0
+    print(f"Unknown SEPAS kernel command: {cmd}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

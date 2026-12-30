@@ -1,0 +1,195 @@
+"""SEPAS Deterministic Multi-Start & Basin Certificates (N2)."""
+
+from __future__ import annotations
+
+import math
+import random
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from sepas.core.algebra import clamp, norm2, project_box
+from sepas.core.vitals import TOLERANCE_PROFILES
+
+
+_PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71)
+
+
+def _halton(index: int, base: int) -> float:
+    f = 1.0
+    r = 0.0
+    i = index
+    while i > 0:
+        f /= base
+        r += f * (i % base)
+        i //= base
+    return r
+
+
+def _generate_starts(
+    bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+    n_starts: int,
+    seed: int,
+) -> List[List[float]]:
+    dim = len(bounds)
+    if dim == 0:
+        return [[]]
+
+    # Start 0 is always deterministic midpoint (zero variance on linear/convex realms)
+    mid: List[float] = []
+    for lo, hi in bounds:
+        if lo is not None and hi is not None:
+            mid.append(0.5 * (lo + hi))
+        elif lo is not None:
+            mid.append(lo + 1.0)
+        elif hi is not None:
+            mid.append(hi - 1.0)
+        else:
+            mid.append(0.0)
+    starts: List[List[float]] = [project_box(mid, bounds)]
+
+    rng = random.Random(seed)
+    shifts = [rng.random() for _ in range(dim)]
+
+    for k in range(1, n_starts):
+        pt: List[float] = []
+        for d in range(dim):
+            base = _PRIMES[d % len(_PRIMES)]
+            u = (_halton(k, base) + shifts[d]) % 1.0
+            lo, hi = bounds[d]
+            if lo is not None and hi is not None:
+                val = lo + u * (hi - lo)
+            elif lo is not None:
+                val = lo + math.tan(0.45 * math.pi * u)
+            elif hi is not None:
+                val = hi - math.tan(0.45 * math.pi * u)
+            else:
+                val = math.tan(0.45 * math.pi * (2.0 * u - 1.0))
+            pt.append(clamp(val, lo, hi))
+        starts.append(pt)
+
+    return starts
+
+
+def _normalize_solve_output(raw: Any) -> Tuple[List[float], float, bool, float, Any, Dict[str, Any]]:
+    info: Dict[str, Any] = {}
+    res_obj = raw
+    if isinstance(raw, tuple) and len(raw) == 2 and isinstance(raw[1], dict):
+        res_obj, info = raw
+    if isinstance(res_obj, dict):
+        x = [float(v) for v in res_obj.get("x", [])]
+        fun = float(res_obj.get("fun", res_obj.get("objective", 0.0)))
+        success = bool(res_obj.get("success", True))
+        viol = float(res_obj.get("primal_feasibility", info.get("primal_feasibility", 0.0)))
+        return x, fun, success, viol, res_obj, info
+    x = [float(v) for v in getattr(res_obj, "x", [])]
+    fun = float(getattr(res_obj, "fun", 0.0))
+    success = bool(getattr(res_obj, "success", True))
+    viol = float(info.get("primal_feasibility", 0.0 if success else 1.0))
+    return x, fun, success, viol, res_obj, info
+
+
+def multistart_settle(
+    solve_fn: Callable[[List[float]], Any],
+    bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+    seed: int = 0,
+    n_starts: Optional[int] = None,
+    profile: str = "balanced",
+    stasis_tie_fn: Optional[Callable[[List[float], float], float]] = None,
+    basin_tol: float = 1e-4,
+    nonconvex_capable: bool = True,
+) -> Dict[str, Any]:
+    """Explore multiple deterministic low-discrepancy starting points and certify basins.
+
+    Linear or convex realms with `nonconvex_capable=False` and `n_starts=None`
+    execute a single deterministic start (zero extra overhead).
+    """
+    prof_name = profile if profile in TOLERANCE_PROFILES else "balanced"
+    prof = TOLERANCE_PROFILES[prof_name]
+
+    if not nonconvex_capable and n_starts is None:
+        k_starts = 1
+    else:
+        k_starts = max(1, int(n_starts if n_starts is not None else prof.get("n_starts", 5)))
+
+    starts = _generate_starts(bounds, k_starts, seed)
+    candidates: List[Dict[str, Any]] = []
+
+    for idx, x0 in enumerate(starts):
+        raw = solve_fn(x0)
+        x, fun, success, viol, res_obj, info = _normalize_solve_output(raw)
+        feasible = bool(success) and (viol <= float(prof["feas_tol"]) * 10.0)
+        tie_score = float(stasis_tie_fn(x, fun)) if stasis_tie_fn is not None else float(fun)
+        candidates.append({
+            "start_idx": idx,
+            "x0": x0,
+            "x": x,
+            "fun": float(fun),
+            "tie_score": tie_score,
+            "success": success,
+            "feasible": feasible,
+            "violation": float(viol),
+            "result": res_obj,
+            "info": info,
+        })
+
+    # Cluster nearby converged/settled equilibria into distinct basins
+    clusters: List[Dict[str, Any]] = []
+    for cand in candidates:
+        placed = False
+        for rep in clusters:
+            if norm2([a - b for a, b in zip(cand["x"], rep["x"])]) <= basin_tol:
+                cand_rank = (not cand["feasible"], cand["violation"], cand["tie_score"], cand["fun"], cand["start_idx"])
+                rep_rank = (not rep["feasible"], rep["violation"], rep["tie_score"], rep["fun"], rep["start_idx"])
+                if cand_rank < rep_rank:
+                    rep.update(cand)
+                rep["visit_count"] += 1
+                placed = True
+                break
+        if not placed:
+            entry = dict(cand)
+            entry["visit_count"] = 1
+            clusters.append(entry)
+
+    clusters.sort(key=lambda b: (not b["feasible"], round(b["violation"], 12), b["tie_score"], b["fun"], b["start_idx"]))
+    best = clusters[0]
+
+    if len(clusters) <= 1:
+        runner_up_gap = 0.0
+        note = "unique-within-tolerance"
+        is_multibasin = False
+    else:
+        runner = clusters[1]
+        obj_gap = abs(runner["tie_score"] - best["tie_score"])
+        x_dist = norm2([a - b for a, b in zip(runner["x"], best["x"])])
+        if x_dist <= basin_tol and obj_gap <= basin_tol:
+            runner_up_gap = 0.0
+            note = "unique-within-tolerance"
+            is_multibasin = False
+        else:
+            runner_up_gap = float(obj_gap)
+            note = "multi-basin"
+            is_multibasin = True
+
+    basins_summary = [
+        {
+            "x": b["x"],
+            "fun": b["fun"],
+            "tie_score": b["tie_score"],
+            "feasible": b["feasible"],
+            "violation": b["violation"],
+            "start_idx": b["start_idx"],
+            "visit_count": b["visit_count"],
+        }
+        for b in clusters
+    ]
+
+    return {
+        "best_result": best["result"],
+        "best_info": best["info"],
+        "best_basin": basins_summary[0],
+        "runner_up_gap": runner_up_gap,
+        "starts_used": len(starts),
+        "note": note,
+        "is_multibasin": is_multibasin,
+        "basins": basins_summary,
+        "seed": seed,
+    }

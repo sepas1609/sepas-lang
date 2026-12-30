@@ -1,0 +1,233 @@
+"""Equilibrator Core Determinism, PYTHONHASHSEED Invariance & Pre/Post-Split Equivalence."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from sepas.compiler import SepasVM, compile_sepas
+from sepas.core import (
+    integrate_trajectory,
+    multistart_settle,
+    propagate_uncertainty,
+    solve_augmented_lagrangian,
+    solve_sparse_field,
+)
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+
+
+SEPAS_ROOT = Path(__file__).resolve().parent.parent
+EXAMPLES_DIR = SEPAS_ROOT / "examples"
+
+
+# Exact pre-split v1.0 baseline values_si captured prior to N0 extraction
+BASELINE_FLAGSHIP_SETTLER = {
+    "01_lunar_greenhouse.sepas": {
+        "Algae_Biomass": 1.8031420554115865,
+        "Cabin_Oxygen": 0.20873613363723326,
+        "Net_CO2": 0.000505748635567073,
+        "Solar_Flux": 320.0,
+    },
+    "02_cell_free_insulin.sepas": {
+        "Heater_Duty": 0.0068693113922285946,
+        "Reactor_Temp": 297.15000001184734,
+    },
+    "03_martian_sabatier_isru.sepas": {
+        "CH4_Output_Rate": 0.8333333333740486,
+        "Reactor_Power": 600.000000029315,
+        "Reactor_Temp": 600.0,
+    },
+    "04_orbital_swarm_thermal.sepas": {
+        "Deck_Temp": 245.7806786492884,
+        "Payload_Power": 420.2069850815434,
+        "Radiator_Heat": 273.13454033774246,
+    },
+    "05_direct_air_capture.sepas": {
+        "CO2_Capture_Rate": 0.0005,
+        "Thermal_Energy": 2250.0,
+    },
+    "06_bioelectronic_prosthetic.sepas": {
+        "Actuator_Torque": 12.469506920415157,
+        "Grip_Force": 10.599080882352883,
+        "Slip_Margin": 2.4990808823528816,
+    },
+    "07_microfluidic_blood_filter.sepas": {
+        "Pump_Pressure": 16666.763888013727,
+        "Shear_Stress": 75.00043749606176,
+    },
+    "08_strain_conflict_demo.sepas": {
+        "Cryocooler_Power": 250.0,
+        "Net_Heat_In": 170.0,
+    },
+}
+
+BASELINE_FLAGSHIP_VM = {
+    "01_lunar_greenhouse.sepas": {
+        "Algae_Biomass": 1.8031420550465025,
+        "Cabin_Oxygen": 0.20873613363303478,
+        "Net_CO2": 0.0005057486355962798,
+    },
+    "02_cell_free_insulin.sepas": {
+        "Heater_Duty": 0.0068693113922285946,
+        "Reactor_Temp": 297.15000001184734,
+    },
+    "03_martian_sabatier_isru.sepas": {
+        "CH4_Output_Rate": 0.8333333333740486,
+        "Reactor_Power": 600.000000029315,
+    },
+    "04_orbital_swarm_thermal.sepas": {
+        "Deck_Temp": 245.78067864905398,
+        "Payload_Power": 420.2069850815875,
+    },
+    "05_direct_air_capture.sepas": {
+        "Thermal_Energy": 2250.0,
+    },
+    "06_bioelectronic_prosthetic.sepas": {
+        "Actuator_Torque": 12.469506920415157,
+        "Grip_Force": 10.599080882352883,
+    },
+    "07_microfluidic_blood_filter.sepas": {
+        "Pump_Pressure": 16666.763888013727,
+        "Shear_Stress": 75.00043749606176,
+    },
+    "08_strain_conflict_demo.sepas": {
+        "Cryocooler_Power": 250.0,
+        "Net_Heat_In": 170.0,
+    },
+}
+
+
+class TestCoreDeterminism(unittest.TestCase):
+    def test_run_twice_bit_exact_core_kernels(self) -> None:
+        def run_bundle():
+            res, info = solve_augmented_lagrangian(
+                lambda x: (x[0] - 3.0) ** 2 + (x[1] - 4.0) ** 2,
+                [0.2, 0.3],
+                [(0.0, 10.0), (0.0, 10.0)],
+                ineq_constraints=[lambda x: 5.0 - x[0] - x[1]],
+                profile="balanced",
+                seed=19,
+            )
+            mb = multistart_settle(
+                lambda x0: solve_augmented_lagrangian(
+                    lambda x: (x[0] ** 2 - 1.0) ** 2,
+                    x0,
+                    [(-2.5, 2.5)],
+                    profile="fast",
+                    seed=19,
+                ),
+                [(-2.5, 2.5)],
+                seed=19,
+                n_starts=4,
+            )
+            traj = integrate_trajectory(
+                lambda t, y: [-2.0 * y[0]],
+                [1.0],
+                (0.0, 1.0),
+                [0.0, 0.25, 0.5, 1.0],
+                profile="balanced",
+            )
+            veil = propagate_uncertainty(
+                lambda d: 1.5 * d["a"] - 0.5 * d["b"],
+                [
+                    {"name": "a", "dist": "normal", "mean": 2.0, "std": 0.3},
+                    {"name": "b", "dist": "uniform", "low": 0.0, "high": 2.0},
+                ],
+                seed=19,
+                draws=120,
+                corr_matrix=[[1.0, 0.4], [0.4, 1.0]],
+            )
+            fld = solve_sparse_field(nx=6, ny=6, diffusivity=1.0, reaction=0.2, boundary=1.0)
+            return {
+                "al_x": res.x,
+                "al_fun": res.fun,
+                "digest": info["vitals_digest"],
+                "mb_x": mb["best_basin"]["x"],
+                "traj_samples": traj["samples"],
+                "veil_q": veil["quantiles"],
+                "field_u": fld["u"],
+            }
+
+        a = run_bundle()
+        b = run_bundle()
+        self.assertEqual(a, b)
+
+    def test_pythonhashseed_invariance(self) -> None:
+        script = """
+import importlib.machinery, importlib.util, json
+from pathlib import Path
+bp = Path("bin/sepas-boot").resolve()
+spec = importlib.util.spec_from_file_location("sepas_boot", str(bp), loader=importlib.machinery.SourceFileLoader("sepas_boot", str(bp)))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+from sepas.core import solve_augmented_lagrangian, propagate_uncertainty, build_sparsity_graph, solve_sparse_field
+res, info = solve_augmented_lagrangian(
+    lambda x: (x[0] - 2.0) ** 2 + (x[1] - 3.0) ** 2,
+    [0.0, 0.0], [(0.0, 10.0), (0.0, 10.0)],
+    ineq_constraints=[lambda x: 4.0 - x[0] - x[1]],
+    seed=7,
+)
+veil = propagate_uncertainty(
+    lambda d: d["z"] + 2.0 * d["a"] - d["m"],
+    [
+        {"name": "z", "dist": "normal", "mean": 1.0, "std": 0.2},
+        {"name": "a", "dist": "triangular", "low": 0.0, "high": 3.0, "mode": 1.0},
+        {"name": "m", "dist": "lognormal", "mu_log": 0.0, "sigma_log": 0.1},
+    ],
+    seed=7, draws=64,
+    corr_matrix=[[1.0, 0.2, -0.1], [0.2, 1.0, 0.3], [-0.1, 0.3, 1.0]],
+)
+g = build_sparsity_graph([("z", "a"), ("a", "m"), ("m", "b")])
+fld = solve_sparse_field(nx=5, ny=5, reaction=1.0, boundary=2.0)
+print(json.dumps({
+    "x": res.x,
+    "digest": info["vitals_digest"],
+    "veil_q": veil["quantiles"],
+    "nodes": g.nodes,
+    "comps": g.components,
+    "field_u": fld["u"],
+}, sort_keys=True))
+"""
+        outputs = []
+        for hseed in ("0", "1"):
+            env = dict(os.environ)
+            env["PYTHONHASHSEED"] = hseed
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(SEPAS_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            outputs.append(proc.stdout.strip())
+        self.assertEqual(outputs[0], outputs[1])
+
+    def test_pre_post_split_8_flagship_equivalence(self) -> None:
+        for fname, expected_vals in sorted(BASELINE_FLAGSHIP_SETTLER.items()):
+            path = EXAMPLES_DIR / fname
+            src = path.read_text(encoding="utf-8")
+            pgir, analysis = compile_to_pgir(src, str(path))
+            self.assertTrue(analysis.ok, fname)
+            sres = Settler(pgir).settle()
+            expect_strain = (fname == "08_strain_conflict_demo.sepas")
+            self.assertEqual(sres.is_strained, expect_strain, fname)
+            self.assertEqual(sres.converged, not expect_strain, fname)
+            for var_name, baseline_v in expected_vals.items():
+                self.assertEqual(sres.values_si[var_name], baseline_v, f"{fname}:{var_name}")
+
+            cmod, _ = compile_sepas(src, str(path))
+            vres = SepasVM(cmod).run()
+            self.assertEqual(vres.is_strained, expect_strain, fname)
+            self.assertEqual(vres.converged, not expect_strain, fname)
+            for var_name, baseline_v in BASELINE_FLAGSHIP_VM[fname].items():
+                self.assertEqual(vres.values_si[var_name], baseline_v, f"VM {fname}:{var_name}")
+
+
+if __name__ == "__main__":
+    unittest.main()

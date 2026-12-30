@@ -1,0 +1,30 @@
+"""Tests for SEPAS Academy Modules & Documentation Integrity."""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+from sepas.academy import LESSONS_INDEX, QUICK_REFERENCE_TABLES, QUIZ_ITEMS, TOUR_STEPS
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestAcademyAndDocs(unittest.TestCase):
+    def test_academy_content_counts(self) -> None:
+        self.assertEqual(len(TOUR_STEPS), 10)
+        self.assertGreaterEqual(len(QUIZ_ITEMS), 40)
+        self.assertEqual(len(LESSONS_INDEX), 20)
+        self.assertEqual(QUICK_REFERENCE_TABLES["glyph_count"], 19)
+
+    def test_docs_links_resolve(self) -> None:
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        for target in re.findall(r"\]\(([^)#]+)\)", readme):
+            if target.startswith("http"):
+                continue
+            self.assertTrue((REPO_ROOT / target).exists(), f"Broken README link: {target}")
+
+
+if __name__ == "__main__":
+    unittest.main()

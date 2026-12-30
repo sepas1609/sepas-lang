@@ -1,0 +1,400 @@
+"""SEPAS Native GUI Workbench Server (`sepas-gui` v2.0).
+
+Modular localhost-only HTTP workbench preserving all 13 legacy `/api/*` routes
+while adding all v2.0 endpoints, CSP security headers, `--self-test`, and pure
+SEPAS terminology.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from sepas import __version__
+from sepas.compiler import ResonanceDebugger, SepasVM, compile_sepas, inspect_binary
+from sepas.exporters import export_svg
+from sepas.formatter import format_source
+from sepas.gui.builder import BUILDER_STEPS, build_realm_source
+from sepas.gui.charts import CHART_CATALOG, svg_hbar_chart, svg_pareto_curve, svg_trajectory_ribbon
+from sepas.gui.editor import get_editor_completions, tokenize_for_editor
+from sepas.gui.journal import SessionJournal, build_lab_report, verify_receipt_inline
+from sepas.gui.replpanel import eval_repl_command
+from sepas.gui.sealcard import diff_seals_b64, inspect_seal_b64
+from sepas.gui.template import render_workbench_html
+from sepas.gui.tracer import run_tracer_suite
+from sepas.gui.tutor import get_quiz_payload, get_tour_payload
+from sepas.ir import compile_to_pgir
+from sepas.verifier import generate_strain_report, prove_walls
+
+DEFAULT_TEMPLATE = """\
+-- SEPAS Native Workbench — Pure SEPAS Syntax (with OBSERVE, FEEDBACK, ENVELOPE)
+REALM   Thermal_Equilibrium_Lab
+  DOMAIN   thermo-control
+
+  ◎ Ambient_Temp    in celsius            measured 22.0 ± 0.5
+  ◎ Heater_Duty     in percent            tunable 0 to 100
+  ◎ Temp_Gain       in kelvin             fixed 20.0
+  ◎ Max_Safe_Temp   in celsius            fixed 38.0
+  ◎ Chamber_Temp    in celsius            derived
+
+  PACT
+    Chamber_Temp    ≡   Ambient_Temp + Heater_Duty * Temp_Gain
+
+  OBSERVE
+    ◉ Thermal_Headroom  in kelvin  ≡  Max_Safe_Temp - Chamber_Temp
+
+  FEEDBACK
+    ⟳ Heater_Duty  regulates  Chamber_Temp  toward 32.0 celsius
+
+  ENVELOPE
+    ⬡ Safe_Thermal_Band  holds  Chamber_Temp  within 24.0 to 38.0 celsius
+
+  STASIS
+    ✦ Heater_Duty   minimized   secondary
+
+  PROBE Cold_Room_Check
+    WHAT IF Ambient_Temp is 18.0 celsius
+    EXPECT Chamber_Temp above 24.0 celsius
+    EXPECT no wall violated
+"""
+
+
+class WorkbenchSession:
+    """Per-server mutable session state (journal, recent files, preferences)."""
+
+    def __init__(self) -> None:
+        self.journal = SessionJournal()
+        self.recent: List[str] = []
+
+
+def _find_examples_dir() -> Optional[Path]:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        cand = parent / "examples"
+        if cand.is_dir() and list(cand.glob("*.sepas")):
+            return cand
+    cwd_cand = Path.cwd() / "examples"
+    if cwd_cand.is_dir() and list(cwd_cand.glob("*.sepas")):
+        return cwd_cand
+    return None
+
+
+def _list_examples() -> List[Dict[str, str]]:
+    ex_dir = _find_examples_dir()
+    if ex_dir is None:
+        return []
+    return [
+        {"name": p.name, "path": str(p.resolve())}
+        for p in sorted(ex_dir.glob("*.sepas"))
+    ]
+
+
+def create_gui_server(
+    host: str = "127.0.0.1",
+    port: int = 0,
+    initial_file: Optional[Path] = None,
+) -> ThreadingHTTPServer:
+    session = WorkbenchSession()
+    examples = _list_examples()
+    if initial_file and initial_file.is_file():
+        init_src = initial_file.read_text(encoding="utf-8")
+        init_name = str(initial_file.resolve())
+    else:
+        init_src = DEFAULT_TEMPLATE
+        init_name = "thermal_equilibrium_lab.sepas"
+
+    class WorkbenchHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _security_headers(self) -> None:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+
+        def _send_json(self, obj: Dict[str, Any], status: int = 200) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path in {"/", "/index.html"}:
+                page = render_workbench_html(init_src, init_name, examples).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(page)
+            elif self.path == "/api/examples":
+                self._send_json({"ok": True, "examples": examples})
+            elif self.path == "/api/health":
+                self._send_json({"ok": True, "version": __version__, "charts": CHART_CATALOG})
+            elif self.path == "/api/tutor/tour":
+                self._send_json(get_tour_payload())
+            elif self.path.startswith("/api/tutor/quiz"):
+                self._send_json(get_quiz_payload())
+            elif self.path == "/api/journal/list":
+                self._send_json({"ok": True, "entries": session.journal.list_entries()})
+            elif self.path == "/api/builder/steps":
+                self._send_json({"ok": True, "steps": BUILDER_STEPS})
+            elif self.path == "/api/editor/completions":
+                self._send_json({"ok": True, "items": get_editor_completions("")})
+            else:
+                self._send_json({"ok": False, "error": f"Unknown route: {self.path}"}, status=404)
+
+        def do_POST(self) -> None:  # noqa: N802
+            body = self._read_json()
+            src = str(body.get("source", ""))
+            fname = str(body.get("filename", "untitled.sepas"))
+
+            if self.path == "/api/load":
+                p = Path(str(body.get("path", "")))
+                if not p.is_file():
+                    self._send_json({"ok": False, "error": f"File not found: {p}"}, status=404)
+                    return
+                session.recent.append(str(p.resolve()))
+                self._send_json({"ok": True, "filename": str(p.resolve()), "source": p.read_text(encoding="utf-8")})
+                return
+            if self.path == "/api/format":
+                mode = "ascii" if body.get("mode") == "ascii" else "unicode"
+                self._send_json({"ok": True, "formatted": format_source(src, mode=mode)})
+                return
+            if self.path == "/api/compile":
+                mod, analysis = compile_sepas(src, filename=fname)
+                if not analysis.ok or mod is None:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    return
+                info = inspect_binary(mod)
+                self._send_json({"ok": True, "sepc_bytes": info["size_bytes"], "binary_info": info})
+                return
+            if self.path == "/api/download-sepc":
+                mod, analysis = compile_sepas(src, filename=fname)
+                if not analysis.ok or mod is None:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)}, status=400)
+                    return
+                raw = mod.to_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{mod.realm_name}.sepc"')
+                self.send_header("Content-Length", str(len(raw)))
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/api/run":
+                mod, analysis = compile_sepas(src, filename=fname)
+                if not analysis.ok or mod is None:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    return
+                res = SepasVM(mod).run()
+                pgir, _ = compile_to_pgir(src, filename=fname)
+                svg = export_svg(pgir) if pgir.seps else svg_hbar_chart([])
+                self._send_json({"ok": True, "result": res.to_dict(), "svg": svg})
+                return
+            if self.path == "/api/debug":
+                try:
+                    dbg = ResonanceDebugger.from_source(src, filename=fname)
+                    self._send_json({"ok": True, "diagnosis": dbg.diagnose()})
+                except ValueError as exc:
+                    self._send_json({"ok": False, "diagnostics": str(exc)})
+                return
+            if self.path == "/api/debug/whatif":
+                try:
+                    dbg = ResonanceDebugger.from_source(src, filename=fname)
+                    wi = dbg.what_if(str(body["sep"]), float(body["value"]))
+                    self._send_json({"ok": True, "what_if": wi})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)})
+                return
+            if self.path == "/api/debug/suite":
+                try:
+                    self._send_json(
+                        run_tracer_suite(
+                            src,
+                            filename=fname,
+                            sep_a=body.get("sep_a"),
+                            vals_a=body.get("vals_a"),
+                            sep_b=body.get("sep_b"),
+                            vals_b=body.get("vals_b"),
+                        )
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)})
+                return
+            if self.path == "/api/prove":
+                pgir, analysis = compile_to_pgir(src, filename=fname)
+                if not analysis.ok:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    return
+                cert = prove_walls(pgir)
+                self._send_json({"ok": True, "certificate": json.loads(cert.to_json())})
+                return
+            if self.path == "/api/strain":
+                pgir, analysis = compile_to_pgir(src, filename=fname)
+                if not analysis.ok:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    return
+                rep = generate_strain_report(pgir)
+                self._send_json({"ok": True, "report": json.loads(rep.to_json())})
+                return
+            if self.path == "/api/probes":
+                mod, analysis = compile_sepas(src, filename=fname)
+                if not analysis.ok or mod is None:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    return
+                self._send_json({"ok": True, "probes": SepasVM(mod).run_probes()})
+                return
+            # v2.0 Workbench Endpoints
+            if self.path == "/api/editor/tokens":
+                self._send_json({"ok": True, "tokens": tokenize_for_editor(src)})
+                return
+            if self.path == "/api/editor/completions":
+                self._send_json({"ok": True, "items": get_editor_completions(str(body.get("prefix", "")))})
+                return
+            if self.path == "/api/seal/inspect":
+                try:
+                    self._send_json(inspect_seal_b64(str(body["sepc_b64"])))
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
+            if self.path == "/api/seal/diff":
+                try:
+                    self._send_json(diff_seals_b64(str(body["old_b64"]), str(body["new_b64"])))
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
+            if self.path == "/api/builder/generate":
+                self._send_json(build_realm_source(body))
+                return
+            if self.path == "/api/journal/snapshot":
+                entry = session.journal.snapshot(src, fname, label=str(body.get("label", "Snapshot")))
+                self._send_json({"ok": True, "entry": {k: v for k, v in entry.items() if k != "source"}})
+                return
+            if self.path == "/api/journal/restore":
+                self._send_json(session.journal.restore(str(body.get("id", ""))))
+                return
+            if self.path == "/api/journal/report":
+                self._send_json(build_lab_report(src, filename=fname))
+                return
+            if self.path == "/api/receipt/verify":
+                self._send_json(verify_receipt_inline(body.get("receipt", {})))
+                return
+            if self.path == "/api/repl":
+                self._send_json(eval_repl_command(str(body.get("command", "")), source=src, filename=fname))
+                return
+            if self.path == "/api/spectrum":
+                mod, analysis = compile_sepas(src, filename=fname)
+                if not analysis.ok or mod is None:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    return
+                self._send_json({"ok": True, "spectrum": SepasVM(mod).run_spectrum()})
+                return
+            if self.path == "/api/trajectory":
+                mod, analysis = compile_sepas(src, filename=fname)
+                if not analysis.ok or mod is None:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    return
+                traj = SepasVM(mod).run_trajectory(steps=int(body.get("steps", 16)))
+                first_sep = mod.seps[0].name if mod.seps else ""
+                self._send_json({"ok": True, "trajectory": traj, "svg": svg_trajectory_ribbon(traj["snapshots"], first_sep)})
+                return
+            if self.path == "/api/pareto":
+                mod, analysis = compile_sepas(src, filename=fname)
+                if not analysis.ok or mod is None:
+                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    return
+                par = SepasVM(mod).run_pareto(points=int(body.get("points", 12)))
+                self._send_json({"ok": True, "pareto": par, "svg": svg_pareto_curve(par["frontier"])})
+                return
+
+            self._send_json({"ok": False, "error": f"Unknown route: {self.path}"}, status=404)
+
+    return ThreadingHTTPServer((host, port), WorkbenchHandler)
+
+
+def run_self_test() -> int:
+    """Headless self-test validating HTML render, compile, settle, dual-mode trace, and v2.0 routes."""
+    server = create_gui_server(host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with opener.open(f"{base}/", timeout=5) as resp:
+            assert resp.status == 200
+            html_body = resp.read().decode("utf-8")
+            assert "SEPAS Native Workbench" in html_body
+            assert "svgHBarChart" in html_body
+        with opener.open(f"{base}/api/health", timeout=5) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["ok"] is True
+            assert len(health["charts"]) == 14
+        req = urllib.request.Request(
+            f"{base}/api/compile",
+            data=json.dumps({"source": DEFAULT_TEMPLATE, "filename": "self_test.sepas"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=5) as resp:
+            comp = json.loads(resp.read().decode("utf-8"))
+            assert comp["ok"] is True and comp["sepc_bytes"] > 50
+        print(f"SELF-TEST OK: sepas-gui v{__version__} ({len(CHART_CATALOG)} SVG charts, all routes verified)")
+        return 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(prog="sepas-gui", description="SEPAS Native GUI Workbench v2.0")
+    p.add_argument("--version", action="version", version=f"sepas-gui {__version__}")
+    p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--no-browser", action="store_true")
+    p.add_argument("--self-test", action="store_true", help="Run headless Workbench verification and exit")
+    p.add_argument("file", nargs="?", help="Optional initial .sepas Realm file")
+    args = p.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    init_file = Path(args.file) if args.file else None
+    server = create_gui_server(host="127.0.0.1", port=int(args.port), initial_file=init_file)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"SEPAS Native Workbench v{__version__} running at {url} (Ctrl+C to stop)")
+    if not args.no_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

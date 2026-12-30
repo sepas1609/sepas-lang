@@ -1,0 +1,433 @@
+"""SEPAS Grammar-Driven Realm Forge & Deterministic Delta Shrinker (W2 Foundations)."""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from sepas.units import parse_unit
+
+
+@dataclass(frozen=True)
+class ForgeConfig:
+    """Configuration controlling EBNF-driven valid/invalid realm synthesis."""
+
+    seed: int = 0
+    max_seps: int = 8
+    min_seps: int = 2
+    ascii_ratio: float = 0.3
+    include_rhythm: bool = False
+    include_pass: bool = True
+    include_probe: bool = True
+    enable_v2_constructs: bool = False
+
+
+@dataclass(frozen=True)
+class ForgedCase:
+    """Single synthesized valid or mutated invalid `.sepas` realm case."""
+
+    seed: int
+    kind: str  # "valid" or "invalid"
+    mutation: Optional[str]
+    source: str
+    expected_error_codes: Tuple[str, ...] = ()
+
+
+# Dimensionally coherent non-affine unit families verified against sepas.units
+_UNIT_FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("power", ("watts", "kilowatts")),
+    ("length", ("meters", "millimeters")),
+    ("pressure", ("pascals", "kpa")),
+    ("concentration", ("grams per liter",)),
+    ("ratio", ("percent", "ppm")),
+    ("time", ("seconds", "minutes")),
+    ("temperature", ("kelvin",)),
+    ("dimensionless", ("unitless",)),
+)
+
+_INVALID_MUTATIONS: Tuple[str, ...] = (
+    "delete_unit",
+    "swap_unit_family",
+    "banned_keyword",
+    "banned_operator",
+    "banned_symbol",
+    "break_indent",
+    "tab_indent",
+    "unclosed_quote",
+    "unbalanced_reaction",
+    "frame_mismatch",
+    "cyclic_pact",
+)
+
+
+def _pick_glyph(rng: random.Random, uni: str, asc: str, ascii_ratio: float) -> str:
+    return asc if rng.random() < ascii_ratio else uni
+
+
+def forge_valid_realm(seed: int, config: Optional[ForgeConfig] = None) -> ForgedCase:
+    """Synthesize a syntactically and dimensionally valid `.sepas` realm from EBNF productions."""
+    cfg = config if config is not None else ForgeConfig(seed=seed)
+    rng = random.Random(int(seed))
+
+    n_tunable = rng.randint(max(1, cfg.min_seps // 2), max(2, min(4, cfg.max_seps // 2)))
+    n_fixed = rng.randint(1, max(1, min(3, cfg.max_seps - n_tunable)))
+    n_derived = rng.randint(1, max(1, min(3, cfg.max_seps - n_tunable)))
+
+    fam_name, fam_units = rng.choice(_UNIT_FAMILIES)
+    # Pick primary display unit (and optional compatible unit in same family)
+    unit_main = rng.choice(fam_units)
+    unit_alt = rng.choice(fam_units)
+    _ = parse_unit(unit_main)
+    _ = parse_unit(unit_alt)
+
+    lines: List[str] = [
+        f"-- Forged valid realm (seed={seed}, family={fam_name})",
+        f"REALM Forged_Realm_{seed}",
+        f"  DOMAIN forged-{fam_name}",
+        "  PROFILE SEPAS",
+        "",
+    ]
+
+    fixed_names: List[str] = []
+    tunable_names: List[str] = []
+    derived_names: List[str] = []
+    tunable_bounds: Dict[str, Tuple[float, float]] = {}
+    sep_units: Dict[str, str] = {}
+
+    for i in range(n_fixed):
+        sname = f"Fixed_Input_{i}"
+        u_txt = unit_main if i == 0 else unit_alt
+        val = round(rng.uniform(10.0, 40.0), 2)
+        g_sep = _pick_glyph(rng, "◎", "@", cfg.ascii_ratio)
+        lines.append(f"  {g_sep} {sname} in {u_txt} fixed {val:g}")
+        fixed_names.append(sname)
+        sep_units[sname] = u_txt
+
+    for i in range(n_tunable):
+        sname = f"Control_Var_{i}"
+        u_txt = unit_main
+        lo = round(rng.uniform(5.0, 20.0), 2)
+        hi = round(lo + rng.uniform(25.0, 60.0), 2)
+        g_sep = _pick_glyph(rng, "◎", "@", cfg.ascii_ratio)
+        lines.append(f"  {g_sep} {sname} in {u_txt} tunable {lo:g} to {hi:g}")
+        tunable_names.append(sname)
+        tunable_bounds[sname] = (lo, hi)
+        sep_units[sname] = u_txt
+
+    for i in range(n_derived):
+        sname = f"Derived_Out_{i}"
+        g_sep = _pick_glyph(rng, "◎", "@", cfg.ascii_ratio)
+        lines.append(f"  {g_sep} {sname} in {unit_main} derived")
+        derived_names.append(sname)
+        sep_units[sname] = unit_main
+
+    # Acyclic SWAY section (strictly forward order: fixed -> tunable -> derived)
+    lines.append("")
+    lines.append("  SWAY")
+    ordered_nodes = fixed_names + tunable_names + derived_names
+    sway_added = 0
+    for i in range(len(ordered_nodes) - 1):
+        src = ordered_nodes[i]
+        dst = ordered_nodes[i + 1]
+        if dst in fixed_names:
+            continue
+        arrow = _pick_glyph(rng, "↗", "~+>", cfg.ascii_ratio) if rng.random() < 0.7 else _pick_glyph(rng, "↘", "~->", cfg.ascii_ratio)
+        extra = ""
+        if rng.random() < 0.35:
+            lag_s = rng.randint(2, 15)
+            echo_g = _pick_glyph(rng, "⤺", "<<~", cfg.ascii_ratio)
+            extra = f" lagged {lag_s} seconds {echo_g}"
+        lines.append(f"    {src} {arrow} {dst}{extra}")
+        sway_added += 1
+    if sway_added == 0:
+        arrow = _pick_glyph(rng, "↗", "~+>", cfg.ascii_ratio)
+        lines.append(f"    {fixed_names[0]} {arrow} {derived_names[0]}")
+
+    # Acyclic dimensionally-consistent Identity Pacts
+    lines.append("")
+    lines.append("  PACT")
+    eq_g = _pick_glyph(rng, "≡", "===", cfg.ascii_ratio)
+    for idx, dname in enumerate(derived_names):
+        if idx == 0:
+            a = fixed_names[0]
+            b = tunable_names[idx % len(tunable_names)]
+            c1 = round(rng.uniform(0.4, 0.9), 2)
+            c2 = round(rng.uniform(0.4, 0.9), 2)
+            lines.append(f"    {dname} {eq_g} {c1:g} * {a} + {c2:g} * {b}")
+        else:
+            prev_d = derived_names[idx - 1]
+            c1 = round(rng.uniform(0.5, 1.2), 2)
+            lines.append(f"    {dname} {eq_g} {c1:g} * {prev_d}")
+
+    # Feasible PASS block inside tunable range
+    if cfg.include_pass and tunable_names:
+        t0 = tunable_names[0]
+        lo0, hi0 = tunable_bounds[t0]
+        mid0 = round(0.5 * (lo0 + hi0), 2)
+        tw0 = round(max(0.5, 0.1 * (hi0 - lo0)), 2)
+        pass_g = _pick_glyph(rng, "⫶", "|||", cfg.ascii_ratio)
+        lines.append("")
+        lines.append("  PASS")
+        lines.append(f"    {t0} below {mid0:g} {sep_units[t0]} across transition width {tw0:g} {sep_units[t0]} {pass_g} Low_Regime_{seed}")
+        lines.append(f"      {t0} sustains {derived_names[0]}")
+
+    # Feasible WALLs well within tunable box bounds
+    lines.append("")
+    lines.append("  WALL")
+    w_g = _pick_glyph(rng, "⊘", "!!", cfg.ascii_ratio)
+    for idx, tname in enumerate(tunable_names):
+        lo, hi = tunable_bounds[tname]
+        margin = 0.05 * (hi - lo)
+        lo_wall = round(lo + margin, 3)
+        hi_wall = round(hi - margin, 3)
+        u_txt = sep_units[tname]
+        if idx % 2 == 0:
+            lines.append(f"    {w_g} {tname} below {lo_wall:g} {u_txt} because floor_guard_{idx}")
+            lines.append(f"    {w_g} {tname} above {hi_wall:g} {u_txt} because ceiling_guard_{idx}")
+        else:
+            lines.append(f"    {w_g} {tname} above {hi_wall:g} {u_txt} because cap_guard_{idx}")
+
+    # STASIS objectives targeting feasible interior
+    lines.append("")
+    lines.append("  STASIS")
+    st_g = _pick_glyph(rng, "✦", "**", cfg.ascii_ratio)
+    t0 = tunable_names[0]
+    lo0, hi0 = tunable_bounds[t0]
+    target0 = round(0.5 * (lo0 + hi0), 3)
+    lines.append(f"    {st_g} {t0} held near {target0:g} {sep_units[t0]} primary")
+    if len(tunable_names) > 1:
+        lines.append(f"    {st_g} {tunable_names[1]} minimized secondary")
+
+    # Optional RHYTHM
+    if cfg.include_rhythm:
+        r_g = _pick_glyph(rng, "∿", "~~", cfg.ascii_ratio)
+        f0 = fixed_names[0]
+        lines.append("")
+        lines.append("  RHYTHM")
+        lines.append(f"    {r_g} {f0} period 60 minutes amplitude 2.0 {sep_units[f0]} baseline 20.0 {sep_units[f0]}")
+
+    # Optional PROBE targeting a feasible WHAT IF
+    if cfg.include_probe:
+        f0 = fixed_names[0]
+        lines.append("")
+        lines.append(f"  PROBE Valid_Probe_{seed}")
+        lines.append(f"    WHAT IF {f0} is 25.0 {sep_units[f0]}")
+        lines.append("    EXPECT no wall violated")
+
+    # Optional v2.0 construct (guarded for M2)
+    if cfg.enable_v2_constructs:
+        lines.append("")
+        lines.append("  EXPLORE")
+        t0 = tunable_names[0]
+        lo0, hi0 = tunable_bounds[t0]
+        lines.append(f"    ◇ {t0} ⇢ {lo0:g} to {hi0:g} {sep_units[t0]} in 3 steps")
+        lines.append(f"    ◉ report {derived_names[0]}")
+
+    return ForgedCase(
+        seed=seed,
+        kind="valid",
+        mutation=None,
+        source="\n".join(lines) + "\n",
+        expected_error_codes=(),
+    )
+
+
+def forge_invalid_realm(seed: int, mutation: Optional[str] = None) -> ForgedCase:
+    """Synthesize a targeted invalid `.sepas` realm guaranteed to trigger Scientist-First Diagnostics."""
+    rng = random.Random(int(seed))
+    mut = mutation if mutation is not None else rng.choice(_INVALID_MUTATIONS)
+
+    if mut == "delete_unit":
+        src = (
+            f"REALM Invalid_Delete_Unit_{seed}\n"
+            "  ◎ A fixed 10.0\n"
+            "  ◎ B in watts fixed 20.0\n"
+            "  ◎ C in watts derived\n"
+            "  PACT\n"
+            "    C ≡ A + B\n"
+        )
+        codes = ("SEP205", "SEP207")
+    elif mut == "swap_unit_family":
+        src = (
+            f"REALM Invalid_Unit_Swap_{seed}\n"
+            "  ◎ Power_In in watts fixed 50.0\n"
+            "  ◎ Temp_In  in kelvin fixed 300.0\n"
+            "  ◎ Broken   in watts derived\n"
+            "  PACT\n"
+            "    Broken ≡ Power_In + Temp_In\n"
+        )
+        codes = ("SEP205", "SEP207")
+    elif mut == "banned_keyword":
+        kw = rng.choice(["for", "while", "if", "def", "return", "var", "class", "try"])
+        src = (
+            f"REALM Invalid_Keyword_{seed}\n"
+            "  ◎ X in watts tunable 0 to 10\n"
+            f"  {kw} X\n"
+        )
+        codes = ("SEP005",)
+    elif mut == "banned_operator":
+        op = rng.choice(["=", "==", "!="])
+        src = (
+            f"REALM Invalid_Operator_{seed}\n"
+            "  ◎ X in watts tunable 0 to 10\n"
+            "  PACT\n"
+            f"    X {op} 5\n"
+        )
+        codes = ("SEP002",)
+    elif mut == "banned_symbol":
+        sym = rng.choice(["{", "}", ";", "[", "]"])
+        src = (
+            f"REALM Invalid_Symbol_{seed}\n"
+            f"  ◎ X in watts fixed 5.0 {sym}\n"
+        )
+        codes = ("SEP003",)
+    elif mut == "break_indent":
+        src = (
+            f"REALM Invalid_Indent_{seed}\n"
+            "◎ X in watts fixed 5.0\n"
+        )
+        codes = ("SEP101", "SEP103")
+    elif mut == "tab_indent":
+        src = (
+            f"REALM Invalid_Tab_{seed}\n"
+            "\t◎ X in watts fixed 5.0\n"
+        )
+        codes = ("SEP001",)
+    elif mut == "unclosed_quote":
+        src = (
+            f"REALM Invalid_Quote_{seed}\n"
+            '  AUTHOR "Unclosed Scientist Name\n'
+            "  ◎ X in watts fixed 5.0\n"
+        )
+        codes = ("SEP004",)
+    elif mut == "unbalanced_reaction":
+        src = (
+            f"REALM Invalid_Stoich_{seed}\n"
+            "  ◎ Rate in moles per second tunable 0 to 5\n"
+            "  CONSERVE\n"
+            "    REACTION CO2 + 2 H2 ⇄ CH4 + 2 H2O rate Rate\n"
+        )
+        codes = ("SEP209",)
+    elif mut == "frame_mismatch":
+        src = (
+            f"REALM Invalid_Frame_{seed}\n"
+            "  ◎ Vx in meters per second in frame Body fixed 1.0\n"
+            "  ◎ Vy in meters per second in frame ECI  fixed 2.0\n"
+            "  ◎ Vs in meters per second in frame Body derived\n"
+            "  PACT\n"
+            "    Vs ≡ Vx + Vy\n"
+        )
+        codes = ("SEP204",)
+    elif mut == "cyclic_pact":
+        src = (
+            f"REALM Invalid_Cycle_{seed}\n"
+            "  ◎ A in watts derived\n"
+            "  ◎ B in watts derived\n"
+            "  PACT\n"
+            "    A ≡ B\n"
+            "    B ≡ A\n"
+        )
+        codes = ("SEP214",)
+    else:
+        raise ValueError(f"Unknown invalid realm mutation: {mut!r}")
+
+    return ForgedCase(
+        seed=seed,
+        kind="invalid",
+        mutation=mut,
+        source=src,
+        expected_error_codes=codes,
+    )
+
+
+def _remove_section_pass(lines: List[str], section_names: Sequence[str]) -> List[Tuple[str, List[str]]]:
+    """Identify candidate removals of whole sections."""
+    candidates: List[Tuple[str, List[str]]] = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        st = lines[i].strip()
+        if st:
+            first_word = st.upper().split()[0]
+            if first_word in section_names:
+                sec_indent = len(lines[i]) - len(lines[i].lstrip(" "))
+                j = i + 1
+                while j < n:
+                    sj = lines[j].strip()
+                    if sj and (len(lines[j]) - len(lines[j].lstrip(" "))) <= sec_indent:
+                        break
+                    j += 1
+                reduced = lines[:i] + lines[j:]
+                candidates.append((first_word, reduced))
+                i = j
+                continue
+        i += 1
+    return candidates
+
+
+def shrink_failing_realm(
+    source: str,
+    failure_predicate: Callable[[str], bool],
+    max_steps: int = 200,
+) -> str:
+    """Deterministically delta-shrink a failing `.sepas` realm to a minimal reproducer."""
+    current = source
+    if not failure_predicate(current):
+        return current
+
+    steps = 0
+    section_order = ("PROBE", "RHYTHM", "PASS", "STASIS", "WALL", "SWAY", "PACT", "FIELD", "CONSERVE", "EXPLORE")
+
+    # Phase 1: Drop whole non-essential sections from least essential to core
+    changed = True
+    while changed and steps < max_steps:
+        changed = False
+        lines = current.splitlines()
+        for sec_name in section_order:
+            cands = _remove_section_pass(lines, (sec_name,))
+            for _, cand_lines in reversed(cands):
+                if steps >= max_steps:
+                    break
+                cand_src = "\n".join(cand_lines).strip()
+                if not cand_src:
+                    continue
+                cand_src += "\n"
+                steps += 1
+                if failure_predicate(cand_src):
+                    current = cand_src
+                    changed = True
+                    break
+            if changed:
+                break
+
+    # Phase 2: Drop individual lines from bottom to top while preserving REALM header
+    changed = True
+    while changed and steps < max_steps:
+        changed = False
+        lines = current.splitlines()
+        for idx in range(len(lines) - 1, -1, -1):
+            if steps >= max_steps:
+                break
+            st = lines[idx].strip()
+            if not st:
+                continue
+            if st.upper().startswith("REALM "):
+                continue
+            cand_lines = lines[:idx] + lines[idx + 1 :]
+            cand_src = "\n".join(cand_lines).strip()
+            if not cand_src:
+                continue
+            cand_src += "\n"
+            steps += 1
+            if failure_predicate(cand_src):
+                current = cand_src
+                changed = True
+                break
+
+    # Phase 3: Remove blank-only redundancy
+    cleaned_lines = [ln for ln in current.splitlines() if ln.strip()]
+    cleaned = "\n".join(cleaned_lines) + "\n"
+    if cleaned and failure_predicate(cleaned):
+        return cleaned
+    return current

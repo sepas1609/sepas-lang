@@ -1,0 +1,20 @@
+-- Example 11: 2D Spatial Continuum Field & Gradient Solver (A2)
+REALM   Field_Heatmap_Reactor
+  DOMAIN   chemical-engineering
+  PROFILE  SEPAS
+
+  ◎ Core_Inlet_K     in kelvin            tunable 320 to 460 starting at 410
+  ◎ Coolant_Wall_K   in kelvin            fixed 300.0
+  ◎ Delta_T          in kelvin            derived
+
+  FIELD
+    ◫ Reactor_Core  across 1.2 by 0.6 meters  grid 12 by 6
+
+  PACT
+    Delta_T  ≡  Core_Inlet_K - Coolant_Wall_K
+
+  WALL
+    ⊘ Core_Inlet_K above 480 kelvin  because catalyst_sintering_limit
+
+  STASIS
+    ✦ Delta_T  held near 90 kelvin  primary

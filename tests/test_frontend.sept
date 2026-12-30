@@ -1,0 +1,217 @@
+"""Phase 2 Frontend Tests: Lexer, Parser, Units, Frames, Stoichiometry, Analyzer, Formatter & Fuzzing."""
+
+from __future__ import annotations
+
+import random
+import string
+import unittest
+
+from sepas.analyzer import analyze_source
+from sepas.formatter import format_source
+from sepas.lexer import TokenKind, tokenize
+from sepas.parser import parse_source
+from sepas.units import UnitError, check_stoichiometry, parse_chemical_formula, parse_unit
+
+UNICODE_REALM = """\
+-- Canonical Lunar Greenhouse baseline
+REALM   Lunar_Greenhouse_Dome
+  DOMAIN   astro-life-support
+  FRAME    Dome_Interior
+
+  ◎ Algae_Biomass         in grams per liter     around 1.8 ± 0.1
+  ◎ Crew_Exhale_CO2       in ppm                 sensed live 650
+  ◎ Cabin_Oxygen          in percent             sensed live 21.0
+  ◎ Solar_Flux            in watts per m2        sensed live 400
+  ◎ LED_Aux_Light         in watts per m2        tunable 0 to 400
+  ◎ Vent_Valve            in percent             tunable 0 to 100
+  ◎ Power_Draw            in watts               derived
+
+  SWAY
+    Solar_Flux + LED_Aux_Light   ↗   Algae_Biomass
+    Algae_Biomass                ↘   Crew_Exhale_CO2    lagged 12 minutes ⤺
+    Algae_Biomass                ↗   Cabin_Oxygen
+    Vent_Valve                   ↘   Crew_Exhale_CO2
+
+  PACT
+    Power_Draw       ≡   LED_Aux_Light * 1.0 m2 + Vent_Valve * 12 watts
+
+  PASS
+    Solar_Flux below 50 watts per m2    ⫶   Lunar_Night
+      LED_Aux_Light   sustains   Cabin_Oxygen
+
+  WALL
+    ⊘ Cabin_Oxygen below 19.5 percent    because hypoxia_limit
+    ⊘ Cabin_Oxygen above 23.5 percent    because fire_hazard
+    ⊘ Power_Draw above 600 watts         because solar_bus_cap
+
+  STASIS
+    ✦ Cabin_Oxygen      held near 21.0 percent    primary
+    ✦ Crew_Exhale_CO2   held below 800 ppm        primary
+    ✦ Power_Draw        minimized                 secondary
+"""
+
+
+class TestFrontend(unittest.TestCase):
+    def test_unicode_ascii_equivalence(self) -> None:
+        ascii_src = format_source(UNICODE_REALM, mode="ascii")
+        self.assertIn("@", ascii_src)
+        self.assertIn("~+>", ascii_src)
+        self.assertIn("~->", ascii_src)
+        self.assertIn("===", ascii_src)
+        self.assertIn("|||", ascii_src)
+        self.assertIn("!!", ascii_src)
+        self.assertIn("**", ascii_src)
+        self.assertIn("<<~", ascii_src)
+        self.assertIn("+/-", ascii_src)
+
+        p_uni, d_uni = parse_source(UNICODE_REALM, "uni.sepas")
+        p_asc, d_asc = parse_source(ascii_src, "asc.sepas")
+        self.assertFalse(d_uni.has_errors, d_uni.format_all(UNICODE_REALM))
+        self.assertFalse(d_asc.has_errors, d_asc.format_all(ascii_src))
+        self.assertEqual(len(p_uni.realms), len(p_asc.realms))
+        r_u, r_a = p_uni.realms[0], p_asc.realms[0]
+        self.assertEqual([s.name for s in r_u.seps], [s.name for s in r_a.seps])
+        self.assertEqual(len(r_u.sways), len(r_a.sways))
+        self.assertEqual(len(r_u.pacts), len(r_a.pacts))
+        self.assertEqual(len(r_u.walls), len(r_a.walls))
+        self.assertEqual(len(r_u.stases), len(r_a.stases))
+
+    def test_formatter_roundtrip_and_idempotency(self) -> None:
+        asc = format_source(UNICODE_REALM, mode="ascii")
+        back_uni = format_source(asc, mode="unicode")
+        self.assertEqual(format_source(back_uni, mode="unicode"), back_uni)
+        self.assertEqual(format_source(asc, mode="ascii"), asc)
+        self.assertIn("-- Canonical Lunar Greenhouse baseline", back_uni)
+
+    def test_banned_imperative_constructs_rejected(self) -> None:
+        bad = """\
+REALM Bad_Imperative
+  ◎ X in watts tunable 0 to 10
+  for i in 10:
+    if X = 5 { return X; }
+"""
+        _, diags = parse_source(bad, "bad.sepas")
+        self.assertTrue(diags.has_errors)
+        codes = {d.code for d in diags.errors}
+        # Multi-error recovery must catch multiple distinct imperative violations in one pass
+        self.assertGreaterEqual(len(diags.errors), 4)
+        self.assertTrue(codes & {"SEP002", "SEP003", "SEP005"})
+        rendered = diags.format_all(bad)
+        self.assertNotIn("Unexpected token IDENT", rendered)
+
+    def test_units_and_affine_temperature(self) -> None:
+        u_c = parse_unit("celsius")
+        u_k = parse_unit("kelvin")
+        self.assertAlmostEqual(u_c.convert_to(25.0, u_k), 298.15, places=6)
+        self.assertAlmostEqual(u_c.convert_to(10.0, u_k, is_delta=True), 10.0, places=6)
+        self.assertAlmostEqual(u_k.convert_to(300.15, u_c), 27.0, places=6)
+
+        u_nm = parse_unit("nanomolar")
+        u_mm = parse_unit("millimolar")
+        self.assertAlmostEqual(u_mm.convert_to(1.0, u_nm), 1e6, places=3)
+
+        u_kw = parse_unit("kilowatts")
+        u_w = parse_unit("watts")
+        self.assertAlmostEqual(u_kw.convert_to(2.5, u_w), 2500.0, places=6)
+
+        u_gl = parse_unit("grams per liter")
+        self.assertEqual(u_gl.dim, (-3, 1, 0, 0, 0, 0, 0))
+        self.assertAlmostEqual(u_gl.scale, 1.0, places=9)
+
+        with self.assertRaises(UnitError):
+            u_w.convert_to(10.0, parse_unit("ppm"))
+
+    def test_dimensional_mismatch_rejected(self) -> None:
+        bad_dims = """\
+REALM Bad_Dims
+  ◎ Power in watts tunable 0 to 100
+  ◎ CO2 in ppm sensed live 400
+  ◎ Broken in watts derived
+  PACT
+    Broken ≡ Power + CO2
+"""
+        res = analyze_source(bad_dims, "bad_dims.sepas")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(d.code == "SEP205" for d in res.diagnostics.errors))
+
+    def test_frame_mismatch_and_transform(self) -> None:
+        bad_frame = """\
+REALM Frame_Test
+  ◎ Vx in meters per second in frame Body measured 1.0
+  ◎ Vy in meters per second in frame ECI measured 2.0
+  ◎ Vsum in meters per second in frame Body derived
+  PACT
+    Vsum ≡ Vx + Vy
+"""
+        res = analyze_source(bad_frame)
+        self.assertFalse(res.ok)
+        self.assertTrue(any(d.code == "SEP204" for d in res.diagnostics.errors))
+
+        good_frame = """\
+REALM Frame_Transform_Test
+  ◎ Vx in meters per second in frame Body measured 1.0
+  ◎ Vy in meters per second in frame ECI derived
+  PACT
+    Vy ≡ Vx   transforms Body to ECI
+"""
+        res_ok = analyze_source(good_frame)
+        self.assertTrue(res_ok.ok, res_ok.diagnostics.format_all(good_frame))
+
+    def test_stoichiometry_checker(self) -> None:
+        self.assertEqual(parse_chemical_formula("Fe2(SO4)3"), {"Fe": 2, "S": 3, "O": 12})
+        ok, imbal = check_stoichiometry([(1, "CO2"), (4, "H2")], [(1, "CH4"), (2, "H2O")])
+        self.assertTrue(ok)
+        self.assertEqual(imbal, {})
+
+        bad_rxn = """\
+REALM Unbalanced_Sabatier
+  ◎ Rate in moles per second tunable 0 to 10
+  CONSERVE
+    REACTION CO2 + 2 H2 ⇄ CH4 + 2 H2O rate Rate
+"""
+        res = analyze_source(bad_rxn)
+        self.assertFalse(res.ok)
+        self.assertTrue(any(d.code == "SEP209" for d in res.diagnostics.errors))
+
+    def test_contradictory_walls_and_cycles(self) -> None:
+        conflict = """\
+REALM Conflict_Check
+  ◎ Temp in celsius tunable 0 to 100
+  WALL
+    ⊘ Temp below 40 celsius because min_limit
+    ⊘ Temp above 30 celsius because max_limit
+"""
+        res = analyze_source(conflict)
+        self.assertTrue(any(d.code == "SEP211" for d in res.diagnostics.warnings))
+
+        cyc = """\
+REALM Cycle_Check
+  ◎ A in watts derived
+  ◎ B in watts derived
+  PACT
+    A ≡ B
+    B ≡ A
+"""
+        res2 = analyze_source(cyc)
+        self.assertFalse(res2.ok)
+        self.assertTrue(any(d.code == "SEP214" for d in res2.diagnostics.errors))
+
+    def test_grammar_fuzzing_zero_crashes(self) -> None:
+        rng = random.Random(42)
+        vocab = [
+            "REALM", "SWAY", "PACT", "WALL", "STASIS", "PASS", "FIELD", "CONSERVE",
+            "◎", "@", "↗", "↘", "≡", "⇄", "⊘", "✦", "⫶", "±", "⤺", "⇌",
+            "in", "watts", "per", "m2", "tunable", "0", "to", "100", "below", "above",
+            "because", "primary", "A", "B", "C", "+", "-", "*", "/", "(", ")", "\n", "  ",
+        ]
+        for i in range(200):
+            length = rng.randint(1, 35)
+            src = " ".join(rng.choice(vocab) for _ in range(length))
+            # Must never raise an uncaught exception
+            prog, diags = parse_source(src, f"fuzz_{i}.sepas")
+            self.assertIsNotNone(prog)
+            self.assertIsNotNone(diags)
+
+
+if __name__ == "__main__":
+    unittest.main()

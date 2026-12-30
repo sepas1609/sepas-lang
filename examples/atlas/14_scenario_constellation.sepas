@@ -1,0 +1,20 @@
+-- Example 14: Named Scenario Constellation (A6)
+REALM   Scenario_Constellation_Habitat
+  DOMAIN   lunar-habitat
+  PROFILE  SEPAX
+
+  ◎ Solar_Flux        in watts            measured 700.0 ± 15.0
+  ◎ Crew_Draw         in watts            fixed 120.0
+  ◎ Crew_Size         in unitless         tunable 1 to 6 starting at 4
+  ◎ Power_Balance     in watts            derived
+
+  PACT
+    Power_Balance  ≡  Solar_Flux - Crew_Size * Crew_Draw
+
+  WALL
+    ⊘ Power_Balance below 0 watts  because blackout_risk
+
+  SCENARIOS
+    Nominal       Solar_Flux 700 watts   Crew_Size 4
+    Dust_Storm    Solar_Flux 400 watts   Crew_Size 3
+    Eclipse_Mode  Solar_Flux 260 watts   Crew_Size 2

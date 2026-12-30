@@ -1,0 +1,5 @@
+REALM L19_Assimilate
+  ◎ Sensor in celsius measured 22 ± 0.5
+  ◎ Est in celsius observed
+  ASSIMILATE
+    ◉ Est ≋ Sensor from ../data/dome_live_stream.csv window 20 samples decay 0.05 per hour

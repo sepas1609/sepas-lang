@@ -1,0 +1,9 @@
+-- SEPAS Standard Library: Systems & Synthetic Biology (SEPIS Profile)
+REALM Std_Bio
+  DOMAIN   synthetic-biology
+  PROFILE  SEPIS
+  AUTHOR   SEPAS Standard Library v1.0
+
+  ◎ Physiological_Temp   in celsius                  fixed 37.0
+  ◎ Neutral_pH           in pH                       fixed 7.4
+  ◎ Gas_Constant_R       in joules per mol per K     fixed 8.314462618

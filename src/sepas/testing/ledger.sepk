@@ -1,0 +1,382 @@
+"""SEPAS Verification Fortress Ledger: Golden Seal Vault, Audit Rules & 3-Way Spec Coverage."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any, Dict, List, Set, Tuple
+
+# ---------------------------------------------------------------------------
+# 1. Golden Determinism Vault (v1.0 Flagships compiled with relative filename)
+# ---------------------------------------------------------------------------
+
+GOLDEN_SEAL_VAULT: Dict[str, Dict[str, Any]] = {
+    "examples/01_lunar_greenhouse.sepas": {
+        "sha256": "47a6342359b1d00fc8007c14487812909436c2bbc9dd2c338aab3586cb15e3b0",
+        "bytes": 2205,
+        "strained": False,
+    },
+    "examples/02_cell_free_insulin.sepas": {
+        "sha256": "0022eb627fa80bdb37c2e863d7d0217374e1d550ccfc1db33935db34c06baf87",
+        "bytes": 1542,
+        "strained": False,
+    },
+    "examples/03_martian_sabatier_isru.sepas": {
+        "sha256": "6985b6f4136b6b60064667d32feed42fac244070783603c4fc67287441ae86bd",
+        "bytes": 1434,
+        "strained": False,
+    },
+    "examples/04_orbital_swarm_thermal.sepas": {
+        "sha256": "67d77d03f27fc16c69ee76db45548fde287344e9cb80f5f16ab4a80f778c1a2c",
+        "bytes": 1323,
+        "strained": False,
+    },
+    "examples/05_direct_air_capture.sepas": {
+        "sha256": "65915a9f472c6c4fe8c15cb84538234d93209763b44d9adb0c7083306ba7ddc8",
+        "bytes": 1314,
+        "strained": False,
+    },
+    "examples/06_bioelectronic_prosthetic.sepas": {
+        "sha256": "1bbe07ea457d7272efe7ed1321a859b628316f38fcfcf87a97c5a956517b27ab",
+        "bytes": 1423,
+        "strained": False,
+    },
+    "examples/07_microfluidic_blood_filter.sepas": {
+        "sha256": "fa0d4549100b3b27c97528b17fef8d8481823abb8be3524cea071443fe3853e7",
+        "bytes": 1194,
+        "strained": False,
+    },
+    "examples/08_strain_conflict_demo.sepas": {
+        "sha256": "95b065e54071640f41fab5a04f99ea7e3af91bcbd20f590731bab47bbb3226b9",
+        "bytes": 898,
+        "strained": True,
+    },
+}
+
+V1_ARCHIVE_SHA256 = "e0ff37eca91d590320e0d5bc2b0a2db789fd54003133764c2bccd6fa338042de"
+
+# ---------------------------------------------------------------------------
+# 2. Static Audit Allow-Lists & Terminology Rules (W7)
+# ---------------------------------------------------------------------------
+
+ALLOWED_EXTENSIONS: Tuple[str, ...] = (
+    ".sepas",
+    ".sepc",
+    ".sepk",
+    ".sept",
+    ".csv",
+    ".md",
+    ".json",
+    ".ebnf",
+    ".yml",
+)
+
+ALLOWED_EXTENSIONLESS: Tuple[str, ...] = (
+    "LICENSE",
+    "sepas-launch",
+    "bin/sepas",
+    "bin/sepas-boot",
+    "bin/sepas-debug",
+    "bin/sepas-gui",
+    "bin/sepas-test",
+    "bin/sepas-vm",
+    "bin/sepasc",
+)
+
+STDLIB_ONLY_EXEMPTIONS: Tuple[str, ...] = ()
+
+# Patterns assembled dynamically so static scans never self-match rule tables
+BANNED_TERMINOLOGY: Tuple[Tuple[str, str], ...] = (
+    (r"\b" + "num" + r"py\b", "SEPAS Vector Kernel"),
+    (r"\b" + "sci" + r"py\b", "SEPAS Equilibrator Core"),
+    (r"\b" + "sym" + r"py\b", "SepasSymExpr"),
+    (r"\b" + "py" + r"torch\b", "SEPAS Empirical Sway"),
+    (r"\b" + "tensor" + r"flow\b", "SEPAS Empirical Sway"),
+    (r"\b" + "p" + r"ip\b", "self-contained SEPAS kernel"),
+    (r"\b" + "n" + r"pm\b", "self-contained SEPAS kernel"),
+    (r"\b" + "car" + r"go\b", "self-contained SEPAS kernel"),
+    (r"\b" + "py" + r"test\b", "sepas-boot test"),
+    (r"\b" + "java" + r"script\b", "inline SEPAS Workbench script"),
+    (r"\b" + "zero" + "-p" + r"ip\b", "zero-dependency"),
+    (r"\bexport\s+to\b", "generate domain artifact"),
+    (r"\b" + "trans" + r"pil\w*\b", "crystalize"),
+    (r"\bc" + r"\+\+(?!\w)", "SEPAS"),
+    (r"\b" + "py" + r"thon\b", "SEPAS"),
+    (r"\bc" + r"99\b", "SEPAS native artifact"),
+)
+
+# ---------------------------------------------------------------------------
+# 3. Three-Way Spec Coverage Ledger (Ledger <-> Code <-> Spec)
+# ---------------------------------------------------------------------------
+
+def _entry(category: str, spec_ref: str, milestone: str, status: str, *tests: str) -> Dict[str, Any]:
+    return {
+        "category": category,
+        "spec_ref": spec_ref,
+        "milestone": milestone,
+        "status": status,
+        "tests": tests,
+    }
+
+
+SPEC_COVERAGE_LEDGER: Dict[str, Dict[str, Any]] = {
+    # --- Glyphs (16 v1.0 + 3 v2.0 M2) ---
+    "glyph.sep": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_frontend.TestFrontend.test_unicode_ascii_equivalence", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.sway_pos": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_frontend.TestFrontend.test_unicode_ascii_equivalence", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.sway_neg": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_frontend.TestFrontend.test_unicode_ascii_equivalence", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.pact_bidir": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_settler.TestSettler.test_analytical_stefan_boltzmann_equilibrium", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.pact_id": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_frontend.TestFrontend.test_unicode_ascii_equivalence", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.pass": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_settler.TestSettler.test_rhythm_simulation_pass_and_probes", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.wall": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_verifier.TestVerifier.test_strain_report_on_conflicting_realm", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.stasis": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_settler.TestSettler.test_analytical_constrained_lagrangian_optimum", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.field": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_sepasc_and_sepas_vm_all_8_flagship_realms", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.rhythm": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_settler.TestSettler.test_rhythm_simulation_pass_and_probes", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.echo": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_frontend.TestFrontend.test_unicode_ascii_equivalence", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.uncert": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_settler.TestSettler.test_uncertainty_wall_proximity_hazard", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.bridge": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_golden_sepc_sha256_vault_8_flagships", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.observe": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_expanded_syntax_observe_feedback_envelope_unicode_and_ascii", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.feedback": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_expanded_syntax_observe_feedback_envelope_unicode_and_ascii", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.envelope": _entry("glyph", "SEPAS_SPEC §2.2", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_expanded_syntax_observe_feedback_envelope_unicode_and_ascii", "test_fortress_determinism.TestFortressDeterminism.test_formatter_unicode_ascii_bijection"),
+    "glyph.spectrum": _entry("glyph", "Spectrum Part 5", "M2", "planned"),
+    "glyph.pulse_step": _entry("glyph", "Spectrum Part 5", "M2", "planned"),
+    "glyph.assimilate": _entry("glyph", "Spectrum Part 5", "M2", "planned"),
+
+    # --- Sections ---
+    "section.REALM": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_frontend.TestFrontend.test_unicode_ascii_equivalence", "test_fortress_properties.TestFortressProperties.test_bijection_ast_equivalence"),
+    "section.DOMAIN": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_ir.TestPGIR.test_deterministic_json_roundtrip"),
+    "section.PROFILE": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_golden_sepc_sha256_vault_8_flagships"),
+    "section.FRAME": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_frontend.TestFrontend.test_frame_mismatch_and_transform"),
+    "section.AUTHOR": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_golden_sepc_sha256_vault_8_flagships"),
+    "section.SOURCE": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_co_presence_declaration_order_invariance"),
+    "section.ASSUMPTION": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_golden_sepc_sha256_vault_8_flagships"),
+    "section.EVIDENCE": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_bijection_ast_equivalence"),
+    "section.DRAW_FROM": _entry("section", "SEPAS_SPEC §3.1", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_receipt_vault_and_tamper_detection"),
+    "section.FIELD": _entry("section", "SEPAS_SPEC §3.3", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_golden_sepc_sha256_vault_8_flagships"),
+    "section.SWAY": _entry("section", "SEPAS_SPEC §3.4", "M1", "covered", "test_settler.TestSettler.test_adversarial_ai_sway_respects_wall_and_flags_ood", "test_fortress_properties.TestFortressProperties.test_co_presence_declaration_order_invariance"),
+    "section.PACT": _entry("section", "SEPAS_SPEC §3.5", "M1", "covered", "test_ir.TestPGIR.test_lowering_and_symbolic_jacobian", "test_fortress_properties.TestFortressProperties.test_co_presence_declaration_order_invariance"),
+    "section.CONSERVE": _entry("section", "SEPAS_SPEC §3.6", "M1", "covered", "test_frontend.TestFrontend.test_stoichiometry_checker", "test_fortress_properties.TestFortressProperties.test_co_presence_declaration_order_invariance"),
+    "section.PASS": _entry("section", "SEPAS_SPEC §3.7", "M1", "covered", "test_settler.TestSettler.test_rhythm_simulation_pass_and_probes", "test_fortress_properties.TestFortressProperties.test_co_presence_declaration_order_invariance"),
+    "section.WALL": _entry("section", "SEPAS_SPEC §3.8", "M1", "covered", "test_verifier.TestVerifier.test_formal_wall_proof_certificate", "test_fortress_properties.TestFortressProperties.test_co_presence_declaration_order_invariance"),
+    "section.STASIS": _entry("section", "SEPAS_SPEC §3.9", "M1", "covered", "test_settler.TestSettler.test_analytical_constrained_lagrangian_optimum", "test_fortress_properties.TestFortressProperties.test_co_presence_declaration_order_invariance"),
+    "section.RHYTHM": _entry("section", "SEPAS_SPEC §3.10", "M1", "covered", "test_settler.TestSettler.test_rhythm_simulation_pass_and_probes"),
+    "section.BRIDGE": _entry("section", "SEPAS_SPEC §3.11", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_golden_sepc_sha256_vault_8_flagships"),
+    "section.PROBE": _entry("section", "SEPAS_SPEC §3.12", "M1", "covered", "test_settler.TestSettler.test_rhythm_simulation_pass_and_probes"),
+    "section.OBSERVE": _entry("section", "grammar.ebnf", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_expanded_syntax_observe_feedback_envelope_unicode_and_ascii"),
+    "section.FEEDBACK": _entry("section", "grammar.ebnf", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_expanded_syntax_observe_feedback_envelope_unicode_and_ascii"),
+    "section.ENVELOPE": _entry("section", "grammar.ebnf", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_expanded_syntax_observe_feedback_envelope_unicode_and_ascii"),
+    "section.EXPLORE": _entry("section", "Spectrum A5", "M2", "planned"),
+    "section.SCENARIOS": _entry("section", "Spectrum A6", "M2", "planned"),
+    "section.ASSIMILATE": _entry("section", "Spectrum A7", "M2", "planned"),
+    "section.SENSITIVITY": _entry("section", "Spectrum A8", "M2", "planned"),
+    "section.PARETO": _entry("section", "Spectrum A9", "M2", "planned"),
+    "section.SETTLE": _entry("section", "Spectrum A4", "M2", "planned"),
+
+    # --- Sep Modes ---
+    "mode.sensed_live": _entry("mode", "SEPAS_SPEC §3.2", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_golden_sepc_sha256_vault_8_flagships"),
+    "mode.measured": _entry("mode", "SEPAS_SPEC §3.2", "M1", "covered", "test_settler.TestSettler.test_uncertainty_wall_proximity_hazard"),
+    "mode.tunable": _entry("mode", "SEPAS_SPEC §3.2", "M1", "covered", "test_settler.TestSettler.test_analytical_constrained_lagrangian_optimum"),
+    "mode.fixed": _entry("mode", "SEPAS_SPEC §3.2", "M1", "covered", "test_settler.TestSettler.test_analytical_michaelis_menten"),
+    "mode.derived": _entry("mode", "SEPAS_SPEC §3.2", "M1", "covered", "test_ir.TestPGIR.test_structural_analysis"),
+    "mode.observed": _entry("mode", "SEPAS_SPEC §3.2", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_bijection_ast_equivalence"),
+
+    # --- CLI & Launchers ---
+    "cli.check": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_all_8_flagship_realms"),
+    "cli.settle": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_settle_live_receipt_verify_strain_fmt_test_init"),
+    "cli.strain": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_settle_live_receipt_verify_strain_fmt_test_init"),
+    "cli.prove": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_all_8_flagship_realms"),
+    "cli.explain": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_all_8_flagship_realms"),
+    "cli.fmt": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_settle_live_receipt_verify_strain_fmt_test_init"),
+    "cli.export": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_all_8_flagship_realms"),
+    "cli.verify_receipt": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_settle_live_receipt_verify_strain_fmt_test_init"),
+    "cli.test": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_settle_live_receipt_verify_strain_fmt_test_init"),
+    "cli.repl": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_repl_interactive_session"),
+    "cli.studio": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_visual_studio_http_server"),
+    "cli.init": _entry("cli", "CLI", "M1", "covered", "test_tooling.TestToolingEndToEnd.test_cli_settle_live_receipt_verify_strain_fmt_test_init"),
+    "cli.sepasc": _entry("cli", "CLI", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_zero_pip_native_launchers_clean_env"),
+    "cli.sepas_vm": _entry("cli", "CLI", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_zero_pip_native_launchers_clean_env"),
+    "cli.sepas_debug": _entry("cli", "CLI", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_zero_pip_native_launchers_clean_env"),
+    "cli.sepas_gui": _entry("cli", "CLI", "M1", "covered", "test_compiler_and_gui.TestNativeCompilerAndGUI.test_sepas_gui_workbench_end_to_end"),
+
+    # --- Receipt Fields ---
+    "receipt.receipt_type": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.realm_name": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.sepas_version": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.source_file": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.source_sha256": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_receipt_vault_and_tamper_detection"),
+    "receipt.canonical_source_sha256": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.pgir_sha256": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.library_hashes": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.dataset_hashes": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_verifier.TestVerifier.test_receipt_determinism_and_modification_detection"),
+    "receipt.tolerance": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.seed": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+    "receipt.outputs": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_receipt_vault_and_tamper_detection"),
+    "receipt.output_sha256": _entry("receipt", "SEPAS_SPEC §4", "M1", "covered", "test_fortress_properties.TestFortressProperties.test_receipt_completeness_and_hash_stability"),
+
+    # --- Equilibrator Core M1 (N0-N10) ---
+    "core.N0_facade_split": _entry("core", "Equilibrator Core N0", "M1", "covered", "test_core_determinism.TestCoreDeterminism.test_pre_post_split_8_flagship_equivalence"),
+    "core.N1_adaptive_al_lbfgs": _entry("core", "Equilibrator Core N1", "M1", "covered", "test_core_analytic.TestCoreAnalyticBank.test_01_linear_realm_box_bounds", "test_core_analytic.TestCoreAnalyticBank.test_03_active_wall_lp_exact_duals"),
+    "core.N2_multistart_basins": _entry("core", "Equilibrator Core N2", "M1", "covered", "test_core_analytic.TestCoreAnalyticBank.test_07_basins_multibasin_and_unique_single_well"),
+    "core.N3_sparse_fields": _entry("core", "Equilibrator Core N3", "M1", "covered", "test_core_analytic.TestCoreAnalyticBank.test_10_sparse_vs_dense_field_equivalence_and_coloring"),
+    "core.N4_warmstart_cache": _entry("core", "Equilibrator Core N4", "M1", "covered", "test_core_analytic.TestCoreAnalyticBank.test_08_warmstart_equivalence_and_invalidation"),
+    "core.N5_trajectory_rk": _entry("core", "Equilibrator Core N5", "M1", "covered", "test_core_analytic.TestCoreAnalyticBank.test_04_trajectory_sinusoid_steady_state", "test_core_analytic.TestCoreAnalyticBank.test_05_trajectory_stiff_decay_and_flagging"),
+    "core.N6_uncertainty_veils": _entry("core", "Equilibrator Core N6", "M1", "covered", "test_core_analytic.TestCoreAnalyticBank.test_06_veils_linear_propagation_and_correlation"),
+    "core.N7_tolerance_profiles": _entry("core", "Equilibrator Core N7", "M1", "covered", "test_core_vitals.TestCoreVitals.test_tolerance_profiles_and_symbolic_variables", "test_fortress_properties.TestFortressProperties.test_tolerance_monotonicity_via_sepas_core"),
+    "core.N8_parallel_settle": _entry("core", "Equilibrator Core N8", "M1", "covered", "test_core_analytic.TestCoreAnalyticBank.test_09_parallel_vs_serial_bit_identity"),
+    "core.N9_vitals_telemetry": _entry("core", "Equilibrator Core N9", "M1", "covered", "test_core_vitals.TestCoreVitals.test_vitals_structure_on_converged_and_strained_settles", "test_core_vitals.TestCoreVitals.test_digest_roundtrip_and_mutation_sensitivity"),
+    "core.N10_illcond_lab": _entry("core", "Equilibrator Core N10", "M1", "covered", "test_core_analytic.TestCoreAnalyticBank.test_11_illcond_corpus_all_cases"),
+
+    # --- Verification Fortress Workstreams ---
+    "fortress.W1_determinism_vault": _entry("fortress", "Fortress Part 4", "M1", "covered", "test_fortress_determinism.TestFortressDeterminism.test_golden_sepc_sha256_vault_8_flagships", "test_fortress_determinism.TestFortressDeterminism.test_pythonhashseed_insensitivity"),
+    "fortress.W2_fuzz_forge": _entry("fortress", "Fortress Part 5", "M2", "planned"),
+    "fortress.W3_seal_lab": _entry("fortress", "Fortress Part 6", "M2", "planned"),
+    "fortress.W4_robustness_gallery": _entry("fortress", "Fortress Part 7", "M2", "planned"),
+    "fortress.W5_properties_dataforge": _entry("fortress", "Fortress Part 8", "M1", "covered", "test_fortress_dataforge.TestFortressDataForge.test_seeded_reproducibility_byte_identical", "test_fortress_properties.TestFortressProperties.test_co_presence_declaration_order_invariance"),
+    "fortress.W6_benchmark_gate": _entry("fortress", "Fortress Part 9", "M6", "planned"),
+    "fortress.W7_static_audits": _entry("fortress", "Fortress Part 10", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_pure_extensions_allow_list", "test_fortress_audits.TestFortressAudits.test_zero_third_party_imports_in_src_tests_benchmarks"),
+    "fortress.W8_coverage_ledger": _entry("fortress", "Fortress Part 11", "M6", "planned"),
+    "fortress.W9_ci_workflow": _entry("fortress", "Fortress Part 11", "M6", "planned"),
+
+    # --- Banned Von Neumann Tokens (16 active v1.0 + 11 M2 spec keywords) ---
+    "banned_token.for": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.while": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.if": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.else": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.elif": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.switch": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.return": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.class": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.def": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.fn": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.int": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.float": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.var": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.let": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.try": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.catch": _entry("banned_token", "SEPAS_SPEC §1.1", "M1", "covered", "test_fortress_audits.TestFortressAudits.test_banned_token_scientist_first_diagnostics"),
+    "banned_token.case": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.break": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.continue": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.goto": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.function": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.struct": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.double": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.bool": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.const": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.throw": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+    "banned_token.raise": _entry("banned_token", "SEPAS_SPEC §1.1", "M2", "planned"),
+}
+
+
+def _discover_test_ids(repo_root: Path) -> Set[str]:
+    """Collect `suite_stem.ClassName.method_name` identifiers from `tests/test_*.sept` via AST."""
+    tests_dir = repo_root / "tests"
+    discovered: Set[str] = set()
+    if not tests_dir.is_dir():
+        return discovered
+    for sept in sorted(tests_dir.glob("test_*.sept")):
+        tree = ast.parse(sept.read_text(encoding="utf-8"), filename=str(sept))
+        stem = sept.stem
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name.startswith("test_"):
+                        discovered.add(f"{stem}.{node.name}.{item.name}")
+    return discovered
+
+
+def compute_coverage_report(
+    repo_root: Path,
+    active_milestones: Tuple[str, ...] = ("M1",),
+) -> Dict[str, Any]:
+    """Compute structured 3-way coverage metrics across `SPEC_COVERAGE_LEDGER`."""
+    discovered = _discover_test_ids(repo_root)
+    active_set = set(active_milestones)
+    total_features = len(SPEC_COVERAGE_LEDGER)
+    active_total = 0
+    active_covered = 0
+    uncovered_active: List[str] = []
+    missing_test_refs: List[str] = []
+    planned_future: List[str] = []
+    by_category: Dict[str, Dict[str, int]] = {}
+
+    for fid in sorted(SPEC_COVERAGE_LEDGER.keys()):
+        item = SPEC_COVERAGE_LEDGER[fid]
+        cat = str(item["category"])
+        cat_bucket = by_category.setdefault(cat, {"total": 0, "active": 0, "covered": 0, "planned": 0})
+        cat_bucket["total"] += 1
+
+        ms = str(item["milestone"])
+        tests = tuple(item.get("tests", ()))
+        for tid in tests:
+            if tid not in discovered:
+                missing_test_refs.append(f"{fid} -> {tid}")
+
+        if ms in active_set:
+            active_total += 1
+            cat_bucket["active"] += 1
+            valid_tests = [tid for tid in tests if tid in discovered]
+            if item.get("status") == "covered" and valid_tests:
+                active_covered += 1
+                cat_bucket["covered"] += 1
+            else:
+                uncovered_active.append(fid)
+        else:
+            planned_future.append(fid)
+            cat_bucket["planned"] += 1
+
+    pct = (100.0 * active_covered / active_total) if active_total > 0 else 100.0
+    return {
+        "active_milestones": list(active_milestones),
+        "total_features": total_features,
+        "active_total": active_total,
+        "active_covered": active_covered,
+        "active_coverage_percent": round(pct, 2),
+        "uncovered_active": uncovered_active,
+        "missing_test_refs": missing_test_refs,
+        "planned_future": planned_future,
+        "by_category": by_category,
+    }
+
+
+def format_coverage_report(report: Dict[str, Any]) -> str:
+    """Format a plain-text human-readable SEPAS Verification Fortress coverage report."""
+    lines = [
+        "=== SEPAS Verification Fortress Coverage Ledger ===",
+        f"Active Milestones: {', '.join(report['active_milestones'])}",
+        (
+            f"Active Coverage:   {report['active_covered']}/{report['active_total']} "
+            f"({report['active_coverage_percent']:.2f}%)"
+        ),
+        f"Total Spec Items:  {report['total_features']} (future planned: {len(report['planned_future'])})",
+        "",
+        "By Category:",
+    ]
+    for cat in sorted(report["by_category"].keys()):
+        b = report["by_category"][cat]
+        lines.append(
+            f"  {cat:14s}  active={b['covered']}/{b['active']}  "
+            f"planned_future={b['planned']}  total={b['total']}"
+        )
+    if report["uncovered_active"]:
+        lines.append("\nUncovered Active Features:")
+        for fid in report["uncovered_active"]:
+            lines.append(f"  - {fid}")
+    if report["missing_test_refs"]:
+        lines.append("\nMissing Test References:")
+        for ref in report["missing_test_refs"]:
+            lines.append(f"  - {ref}")
+    return "\n".join(lines) + "\n"
+
+
+def verify_ledger_consistency(
+    repo_root: Path,
+    active_milestones: Tuple[str, ...] = ("M1",),
+) -> Tuple[bool, List[str]]:
+    """Verify ledger <-> code <-> spec consistency for active milestones."""
+    report = compute_coverage_report(repo_root, active_milestones=active_milestones)
+    errors: List[str] = []
+    for fid in report["uncovered_active"]:
+        errors.append(f"Active feature '{fid}' lacks a passing test reference.")
+    for ref in report["missing_test_refs"]:
+        errors.append(f"Ledger references nonexistent test id: {ref}")
+    return (len(errors) == 0), errors

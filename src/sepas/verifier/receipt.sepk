@@ -1,0 +1,115 @@
+"""SEPAS Cryptographic Experiment Receipts & Deterministic Reproducibility Verifier."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from sepas import __version__
+from sepas.formatter import format_source
+from sepas.ir import PhenomenonGraph, compile_to_pgir
+from sepas.settler import Settler, SettlerResult
+from sepas.settler.ai_sway import resolve_dataset_path
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return _sha256_bytes(path.read_bytes())
+
+
+def create_experiment_receipt(
+    source_path: Path,
+    pgir: PhenomenonGraph,
+    result: SettlerResult,
+    tol: float = 1e-6,
+    seed: int = 0,
+) -> Dict[str, Any]:
+    """Build a deterministic cryptographic Experiment Receipt for a Settler run."""
+    raw_src = source_path.read_text(encoding="utf-8")
+    canonical_src = format_source(raw_src, mode="unicode")
+
+    library_hashes: Dict[str, str] = {}
+    for imp in sorted(pgir.imported_files):
+        p = Path(imp)
+        if p.is_file():
+            library_hashes[p.name] = _sha256_file(p)
+
+    dataset_hashes: Dict[str, str] = {}
+    for sw in pgir.sways:
+        if sw.learned_from:
+            dp = resolve_dataset_path(sw.learned_from, str(source_path))
+            if dp.is_file():
+                dataset_hashes[sw.learned_from] = _sha256_file(dp)
+
+    output_payload = result.to_dict()
+    output_canonical = json.dumps(output_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    receipt: Dict[str, Any] = {
+        "receipt_type": "SEPAS_EXPERIMENT_RECEIPT_V1",
+        "realm_name": pgir.name,
+        "sepas_version": __version__,
+        "source_file": str(source_path.resolve()),
+        "source_sha256": _sha256_bytes(raw_src.encode("utf-8")),
+        "canonical_source_sha256": _sha256_bytes(canonical_src.encode("utf-8")),
+        "pgir_sha256": _sha256_bytes(pgir.to_json().encode("utf-8")),
+        "library_hashes": library_hashes,
+        "dataset_hashes": dataset_hashes,
+        "tolerance": tol,
+        "seed": seed,
+        "outputs": output_payload,
+        "output_sha256": _sha256_bytes(output_canonical),
+    }
+    return receipt
+
+
+def verify_experiment_receipt(receipt_path: Path, abs_tol: float = 1e-6) -> Tuple[bool, List[str]]:
+    """Re-run the recorded experiment and cryptographically verify source, datasets, and outputs."""
+    data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    mismatches: List[str] = []
+
+    src_path = Path(data["source_file"])
+    if not src_path.is_file():
+        return False, [f"Source file not found: {src_path}"]
+
+    raw_src = src_path.read_text(encoding="utf-8")
+    if _sha256_bytes(raw_src.encode("utf-8")) != data["source_sha256"]:
+        mismatches.append("Source file SHA-256 mismatch (source file was modified after receipt generation).")
+
+    pgir, analysis = compile_to_pgir(raw_src, filename=str(src_path))
+    if not analysis.ok:
+        mismatches.append("Re-compilation produced static semantic errors.")
+        return False, mismatches
+
+    # Verify library hashes
+    for imp in sorted(pgir.imported_files):
+        p = Path(imp)
+        expected = data.get("library_hashes", {}).get(p.name)
+        if expected and p.is_file() and _sha256_file(p) != expected:
+            mismatches.append(f"Imported library '{p.name}' SHA-256 mismatch.")
+
+    # Verify dataset hashes
+    for sw in pgir.sways:
+        if sw.learned_from:
+            dp = resolve_dataset_path(sw.learned_from, str(src_path))
+            expected = data.get("dataset_hashes", {}).get(sw.learned_from)
+            if expected:
+                if not dp.is_file() or _sha256_file(dp) != expected:
+                    mismatches.append(f"Dataset '{sw.learned_from}' SHA-256 mismatch (dataset was tampered with or missing).")
+
+    # Re-run Settler and verify outputs
+    res = Settler(pgir, tol=float(data.get("tolerance", 1e-6))).settle()
+    reproduced = res.to_dict()
+    orig_vals = data["outputs"].get("values_si", {})
+    new_vals = reproduced.get("values_si", {})
+    for k, v_orig in orig_vals.items():
+        v_new = new_vals.get(k)
+        if v_new is None or abs(float(v_new) - float(v_orig)) > abs_tol:
+            mismatches.append(f"Output mismatch on '{k}': receipt={v_orig}, reproduced={v_new}.")
+
+    return (len(mismatches) == 0), mismatches

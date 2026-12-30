@@ -1,0 +1,11 @@
+{
+  "scopeName": "source.sepas",
+  "name": "SEPAS",
+  "patterns": [
+    { "name": "comment.line.sepas", "match": "(--(?!>)|#[^#]).*$" },
+    { "name": "keyword.control.section.sepas", "match": "\\b(REALM|DOMAIN|PROFILE|FRAME|AUTHOR|SOURCE|ASSUMPTION|EVIDENCE|DRAW|FROM|AS|PUBLIC|PRIVATE|FIELD|SWAY|PACT|CONSERVE|REACTION|MASS|ENERGY|CHARGE|PASS|WALL|STASIS|PARETO|RHYTHM|BRIDGE|OBSERVE|FEEDBACK|ENVELOPE|PROBE|WHAT|IF|EXPECT|USING|EXPLORE|SCENARIOS|ASSIMILATE|SENSITIVITY|SETTLE|GRADIENT|FLUX|OF|ACROSS|report)\\b" },
+    { "name": "keyword.operator.glyph.sepas", "match": "(◎|↗|↘|⇄|≡|⫶|⊘|✦|◉|⟳|⬡|◫|∿|⤺|±|⇌|◇|⇢|≋|~\\+>|~->|<=>|===|\\|\\|\\||<<>>|<~>|\\(\\?\\)|~~=|\\*\\?\\*|-->|!!|\\*\\*|##|~~|<<~|\\+/-|<>|@)" },
+    { "name": "storage.modifier.mode.sepas", "match": "\\b(sensed live|measured|tunable|fixed|derived|observed|around|within|bounded by|correlated with|uniform|triangular|lognormal|normal|primary|secondary|tertiary|balanced with|weight|learned from|lagged|because|transforms|across|transition width|held near|held below|held above|minimized|maximized|below|above|at least|at most|window|samples|decay|horizon|every|tolerance|frontier|points|grid|segments|percent confidence)\\b" },
+    { "name": "constant.numeric.sepas", "match": "\\b[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?\\b" }
+  ]
+}

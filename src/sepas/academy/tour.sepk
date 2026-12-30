@@ -1,0 +1,18 @@
+"""SEPAS Academy — 10-Step Interactive Onboarding Tour (`academy/tour.sepk`)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+TOUR_STEPS: List[Dict[str, Any]] = [
+    {"id": "tour-01", "title": "Meet the Realm", "target_selector": "#editor", "summary": "Write declarative scientific models with zero loops or assignments.", "action_hint": "Inspect the default Realm.", "guide_anchor": "realm", "sample_realm": "examples/01_lunar_greenhouse.sepas"},
+    {"id": "tour-02", "title": "Insert a Glyph", "target_selector": ".glyph-bar", "summary": "Pick any of the 19 bijective SEPAS glyphs or type its ASCII alias.", "action_hint": "Click ◎ to insert a Sep.", "guide_anchor": "glyphs", "sample_realm": "examples/01_lunar_greenhouse.sepas"},
+    {"id": "tour-03", "title": "Check Units & Frames", "target_selector": "#diag-box", "summary": "SEPAS enforces SI dimensional algebra before settling.", "action_hint": "Watch the status pill turn green.", "guide_anchor": "units", "sample_realm": "examples/02_cell_free_insulin.sepas"},
+    {"id": "tour-04", "title": "Crystalize a Harmonic Seal", "target_selector": "#btn-compile", "summary": "Compile `.sepas` into a SHA-256 verified `.sepc` seal.", "action_hint": "Click Crystalize (.sepc).", "guide_anchor": "crystalizer", "sample_realm": "examples/03_martian_sabatier_isru.sepas"},
+    {"id": "tour-05", "title": "Settle the Realm", "target_selector": "#btn-run", "summary": "Run the Equilibrator Core directly on the native VM.", "action_hint": "Click Settle Realm.", "guide_anchor": "settler", "sample_realm": "examples/04_orbital_swarm_thermal.sepas"},
+    {"id": "tour-06", "title": "Read Wall Margin Gauges", "target_selector": "#pane-settle", "summary": "Verify clearance distance to every hard safety invariant.", "action_hint": "Open Settle & Charts.", "guide_anchor": "walls", "sample_realm": "examples/05_direct_air_capture.sepas"},
+    {"id": "tour-07", "title": "Trace Strain with Resonance Tracer", "target_selector": "#tab-tracer", "summary": "Debug directly from raw `.sepas` or compiled `.sepc` seals.", "action_hint": "Click Resonance Tracer.", "guide_anchor": "tracer", "sample_realm": "examples/08_strain_conflict_demo.sepas"},
+    {"id": "tour-08", "title": "Build a Realm Step-by-Step", "target_selector": "#tab-builder", "summary": "Construct guaranteed-valid Realms in 7 guided steps.", "action_hint": "Open Realm Builder.", "guide_anchor": "builder", "sample_realm": "examples/atlas/09_spectrum_sweep.sepas"},
+    {"id": "tour-09", "title": "Snapshot & Verify Receipts", "target_selector": "#tab-journal", "summary": "Record reproducible snapshots and Lab Reports.", "action_hint": "Open Journal & Receipts.", "guide_anchor": "receipts", "sample_realm": "examples/atlas/14_scenario_constellation.sepas"},
+    {"id": "tour-10", "title": "Master the Command Palette", "target_selector": "#cmd-palette", "summary": "Jump to any Workbench action using Ctrl+K / Cmd+K.", "action_hint": "Press Ctrl+K / Cmd+K.", "guide_anchor": "commands", "sample_realm": "examples/atlas/16_pareto_cascade.sepas"},
+]

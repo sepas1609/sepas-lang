@@ -1,0 +1,5 @@
+REALM L17_Spectrum
+  ◎ Radius in meters tunable 2 to 8
+  EXPLORE
+    ◇ Radius ⇢ 2 to 8 meters in 5 steps
+    ◉ report Radius

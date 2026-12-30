@@ -1,0 +1,32 @@
+-- Flagship Realm 05: Direct Air Capture (DAC) Sorbent Equilibrium
+REALM   Direct_Air_Capture_Unit
+  DOMAIN      climate-materials
+  AUTHOR      SEPAS Climate Engineering Team
+  DRAW FROM   std/climate
+
+  ◎ Regen_Temp          in celsius              tunable 70 to 120
+  ◎ Ambient_Temp        in celsius              fixed 20.0
+  ◎ CO2_Capture_Rate    in grams per second     tunable 0.5 to 5.0
+  ◎ Thermal_Energy      in watts                derived
+  ◎ Heat_Coeff          in watts per celsius    fixed 45.0
+  ◎ Sorbent_Moisture    in percent              measured 35.0 ± 2.0
+
+  SWAY
+    Regen_Temp          ↗   CO2_Capture_Rate    learned from data/dac_sorbent_trials.csv within 0.5 to 5.0
+    Sorbent_Moisture    ↘   CO2_Capture_Rate
+
+  PACT
+    Thermal_Energy      ≡   (Regen_Temp - Ambient_Temp) * Heat_Coeff
+
+  WALL
+    ⊘ Regen_Temp above 115 celsius              because amine_sorbent_degradation
+    ⊘ Thermal_Energy above 4200 watts           because renewable_microgrid_cap
+
+  STASIS
+    ✦ CO2_Capture_Rate  maximized               primary
+    ✦ Thermal_Energy    minimized               secondary
+
+  PROBE Grid_Curtailment
+    WHAT IF Ambient_Temp is 15.0 celsius
+    EXPECT Regen_Temp below 115 celsius
+    EXPECT no wall violated

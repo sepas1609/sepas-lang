@@ -1,0 +1,602 @@
+"""SEPAS Units, Dimensional Algebra, Affine Temperatures, Stoichiometry & Frames."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+
+# 7-tuple SI dimension vector: (L, M, T, I, Theta, N, J)
+DimVec = Tuple[int, int, int, int, int, int, int]
+
+DIM_ZERO: DimVec = (0, 0, 0, 0, 0, 0, 0)
+DIM_LENGTH: DimVec = (1, 0, 0, 0, 0, 0, 0)
+DIM_MASS: DimVec = (0, 1, 0, 0, 0, 0, 0)
+DIM_TIME: DimVec = (0, 0, 1, 0, 0, 0, 0)
+DIM_CURRENT: DimVec = (0, 0, 0, 1, 0, 0, 0)
+DIM_TEMP: DimVec = (0, 0, 0, 0, 1, 0, 0)
+DIM_AMOUNT: DimVec = (0, 0, 0, 0, 0, 1, 0)
+DIM_LUM: DimVec = (0, 0, 0, 0, 0, 0, 1)
+
+# Derived dimensions
+DIM_AREA: DimVec = (2, 0, 0, 0, 0, 0, 0)
+DIM_VOLUME: DimVec = (3, 0, 0, 0, 0, 0, 0)
+DIM_VELOCITY: DimVec = (1, 0, -1, 0, 0, 0, 0)
+DIM_ACCEL: DimVec = (1, 0, -2, 0, 0, 0, 0)
+DIM_FORCE: DimVec = (1, 1, -2, 0, 0, 0, 0)
+DIM_ENERGY: DimVec = (2, 1, -2, 0, 0, 0, 0)
+DIM_POWER: DimVec = (2, 1, -3, 0, 0, 0, 0)
+DIM_PRESSURE: DimVec = (-1, 1, -2, 0, 0, 0, 0)
+DIM_VOLTAGE: DimVec = (2, 1, -3, -1, 0, 0, 0)
+DIM_RESISTANCE: DimVec = (2, 1, -3, -2, 0, 0, 0)
+DIM_CHARGE: DimVec = (0, 0, 1, 1, 0, 0, 0)
+DIM_FREQ: DimVec = (0, 0, -1, 0, 0, 0, 0)
+DIM_CONCENTRATION_MOL: DimVec = (-3, 0, 0, 0, 0, 1, 0)
+DIM_CONCENTRATION_MASS: DimVec = (-3, 1, 0, 0, 0, 0, 0)
+DIM_FLUX: DimVec = (0, 1, -3, 0, 0, 0, 0)  # W/m^2
+DIM_TORQUE: DimVec = (2, 1, -2, 0, 0, 0, 0)
+
+
+def dim_add(a: DimVec, b: DimVec) -> DimVec:
+    return tuple(x + y for x, y in zip(a, b))  # type: ignore[return-value]
+
+
+def dim_sub(a: DimVec, b: DimVec) -> DimVec:
+    return tuple(x - y for x, y in zip(a, b))  # type: ignore[return-value]
+
+
+def dim_scale(a: DimVec, k: int) -> DimVec:
+    return tuple(x * k for x in a)  # type: ignore[return-value]
+
+
+def dim_name(d: DimVec) -> str:
+    known = {
+        DIM_ZERO: "dimensionless",
+        DIM_LENGTH: "length (m)",
+        DIM_MASS: "mass (kg)",
+        DIM_TIME: "time (s)",
+        DIM_CURRENT: "electric current (A)",
+        DIM_TEMP: "temperature (K)",
+        DIM_AMOUNT: "amount of substance (mol)",
+        DIM_LUM: "luminous intensity (cd)",
+        DIM_AREA: "area (m^2)",
+        DIM_VOLUME: "volume (m^3)",
+        DIM_VELOCITY: "velocity (m/s)",
+        DIM_FORCE: "force (N)",
+        DIM_ENERGY: "energy (J)",
+        DIM_POWER: "power (W)",
+        DIM_PRESSURE: "pressure (Pa)",
+        DIM_VOLTAGE: "voltage (V)",
+        DIM_FREQ: "frequency (Hz)",
+        DIM_CONCENTRATION_MOL: "molar concentration (mol/m^3)",
+        DIM_CONCENTRATION_MASS: "mass concentration (kg/m^3)",
+        DIM_FLUX: "irradiance / heat flux (W/m^2)",
+    }
+    if d in known:
+        return known[d]
+    symbols = ["m", "kg", "s", "A", "K", "mol", "cd"]
+    parts = []
+    for sym, exp in zip(symbols, d):
+        if exp == 1:
+            parts.append(sym)
+        elif exp != 0:
+            parts.append(f"{sym}^{exp}")
+    return "·".join(parts) if parts else "dimensionless"
+
+
+@dataclass(frozen=True)
+class Unit:
+    """Physical unit with canonical SI dimension, scale factor, and optional affine offset.
+
+    For an absolute value v in this unit:
+        v_si = v * scale + offset
+    For a difference/delta value dv in this unit:
+        dv_si = dv * scale
+    """
+
+    name: str
+    dim: DimVec
+    scale: float
+    offset: float = 0.0
+
+    @property
+    def is_affine(self) -> bool:
+        return abs(self.offset) > 0.0
+
+    def to_si(self, value: float, is_delta: bool = False) -> float:
+        if is_delta or not self.is_affine:
+            return value * self.scale
+        return value * self.scale + self.offset
+
+    def from_si(self, value_si: float, is_delta: bool = False) -> float:
+        if is_delta or not self.is_affine:
+            return value_si / self.scale
+        return (value_si - self.offset) / self.scale
+
+    def convert_to(self, value: float, target: "Unit", is_delta: bool = False) -> float:
+        if self.dim != target.dim:
+            raise UnitError(
+                f"Cannot convert '{self.name}' ({dim_name(self.dim)}) to "
+                f"'{target.name}' ({dim_name(target.dim)})."
+            )
+        si_val = self.to_si(value, is_delta=is_delta)
+        return target.from_si(si_val, is_delta=is_delta)
+
+    def __mul__(self, other: "Unit") -> "Unit":
+        return Unit(
+            name=f"{self.name} * {other.name}",
+            dim=dim_add(self.dim, other.dim),
+            scale=self.scale * other.scale,
+            offset=0.0,
+        )
+
+    def __truediv__(self, other: "Unit") -> "Unit":
+        return Unit(
+            name=f"{self.name} per {other.name}",
+            dim=dim_sub(self.dim, other.dim),
+            scale=self.scale / other.scale,
+            offset=0.0,
+        )
+
+    def __pow__(self, exp: int) -> "Unit":
+        return Unit(
+            name=f"{self.name}^{exp}",
+            dim=dim_scale(self.dim, exp),
+            scale=self.scale ** exp,
+            offset=0.0,
+        )
+
+
+UNIT_DIMENSIONLESS = Unit("unitless", DIM_ZERO, 1.0)
+
+
+class UnitError(ValueError):
+    """Raised when a unit string is unknown or dimensions are incompatible."""
+
+
+# Prefix multipliers (full SI yocto -> yotta)
+_PREFIXES: Dict[str, float] = {
+    "yotta": 1e24,
+    "zetta": 1e21,
+    "exa": 1e18,
+    "peta": 1e15,
+    "tera": 1e12,
+    "giga": 1e9,
+    "mega": 1e6,
+    "kilo": 1e3,
+    "hecto": 1e2,
+    "deca": 1e1,
+    "deci": 1e-1,
+    "centi": 1e-2,
+    "milli": 1e-3,
+    "micro": 1e-6,
+    "nano": 1e-9,
+    "pico": 1e-12,
+    "femto": 1e-15,
+    "atto": 1e-18,
+    "zepto": 1e-21,
+    "yocto": 1e-24,
+}
+
+# Base and derived unit registry: token -> (dim, scale_to_si, offset)
+_BASE_UNITS: Dict[str, Tuple[DimVec, float, float]] = {
+    # Dimensionless
+    "unitless": (DIM_ZERO, 1.0, 0.0),
+    "dimensionless": (DIM_ZERO, 1.0, 0.0),
+    "ratio": (DIM_ZERO, 1.0, 0.0),
+    "fraction": (DIM_ZERO, 1.0, 0.0),
+    "percent": (DIM_ZERO, 1e-2, 0.0),
+    "%": (DIM_ZERO, 1e-2, 0.0),
+    "ppm": (DIM_ZERO, 1e-6, 0.0),
+    "ppb": (DIM_ZERO, 1e-9, 0.0),
+    "radian": (DIM_ZERO, 1.0, 0.0),
+    "radians": (DIM_ZERO, 1.0, 0.0),
+    "rad": (DIM_ZERO, 1.0, 0.0),
+    "degree": (DIM_ZERO, 3.141592653589793 / 180.0, 0.0),
+    "degrees": (DIM_ZERO, 3.141592653589793 / 180.0, 0.0),
+    "deg": (DIM_ZERO, 3.141592653589793 / 180.0, 0.0),
+    "ph": (DIM_ZERO, 1.0, 0.0),
+    "cells": (DIM_ZERO, 1.0, 0.0),
+    "spikes": (DIM_ZERO, 1.0, 0.0),
+    "units": (DIM_ZERO, 1.0, 0.0),
+    # Length
+    "meter": (DIM_LENGTH, 1.0, 0.0),
+    "meters": (DIM_LENGTH, 1.0, 0.0),
+    "metre": (DIM_LENGTH, 1.0, 0.0),
+    "metres": (DIM_LENGTH, 1.0, 0.0),
+    "m": (DIM_LENGTH, 1.0, 0.0),
+    "mm": (DIM_LENGTH, 1e-3, 0.0),
+    "cm": (DIM_LENGTH, 1e-2, 0.0),
+    "km": (DIM_LENGTH, 1e3, 0.0),
+    "um": (DIM_LENGTH, 1e-6, 0.0),
+    "nm": (DIM_LENGTH, 1e-9, 0.0),
+    "inch": (DIM_LENGTH, 0.0254, 0.0),
+    "inches": (DIM_LENGTH, 0.0254, 0.0),
+    "foot": (DIM_LENGTH, 0.3048, 0.0),
+    "feet": (DIM_LENGTH, 0.3048, 0.0),
+    # Area & Volume
+    "m2": (DIM_AREA, 1.0, 0.0),
+    "cm2": (DIM_AREA, 1e-4, 0.0),
+    "mm2": (DIM_AREA, 1e-6, 0.0),
+    "m3": (DIM_VOLUME, 1.0, 0.0),
+    "liter": (DIM_VOLUME, 1e-3, 0.0),
+    "liters": (DIM_VOLUME, 1e-3, 0.0),
+    "litre": (DIM_VOLUME, 1e-3, 0.0),
+    "litres": (DIM_VOLUME, 1e-3, 0.0),
+    "l": (DIM_VOLUME, 1e-3, 0.0),
+    "ml": (DIM_VOLUME, 1e-6, 0.0),
+    "ul": (DIM_VOLUME, 1e-9, 0.0),
+    # Mass
+    "gram": (DIM_MASS, 1e-3, 0.0),
+    "grams": (DIM_MASS, 1e-3, 0.0),
+    "g": (DIM_MASS, 1e-3, 0.0),
+    "kg": (DIM_MASS, 1.0, 0.0),
+    "mg": (DIM_MASS, 1e-6, 0.0),
+    "ug": (DIM_MASS, 1e-9, 0.0),
+    "tonne": (DIM_MASS, 1e3, 0.0),
+    "tonnes": (DIM_MASS, 1e3, 0.0),
+    "ton": (DIM_MASS, 1e3, 0.0),
+    "tons": (DIM_MASS, 1e3, 0.0),
+    # Time
+    "second": (DIM_TIME, 1.0, 0.0),
+    "seconds": (DIM_TIME, 1.0, 0.0),
+    "sec": (DIM_TIME, 1.0, 0.0),
+    "s": (DIM_TIME, 1.0, 0.0),
+    "ms": (DIM_TIME, 1e-3, 0.0),
+    "minute": (DIM_TIME, 60.0, 0.0),
+    "minutes": (DIM_TIME, 60.0, 0.0),
+    "min": (DIM_TIME, 60.0, 0.0),
+    "hour": (DIM_TIME, 3600.0, 0.0),
+    "hours": (DIM_TIME, 3600.0, 0.0),
+    "hr": (DIM_TIME, 3600.0, 0.0),
+    "h": (DIM_TIME, 3600.0, 0.0),
+    "day": (DIM_TIME, 86400.0, 0.0),
+    "days": (DIM_TIME, 86400.0, 0.0),
+    "year": (DIM_TIME, 31557600.0, 0.0),
+    "years": (DIM_TIME, 31557600.0, 0.0),
+    # Temperature (affine for celsius & fahrenheit)
+    "kelvin": (DIM_TEMP, 1.0, 0.0),
+    "kelvins": (DIM_TEMP, 1.0, 0.0),
+    "k": (DIM_TEMP, 1.0, 0.0),
+    "celsius": (DIM_TEMP, 1.0, 273.15),
+    "c": (DIM_TEMP, 1.0, 273.15),
+    "degc": (DIM_TEMP, 1.0, 273.15),
+    "fahrenheit": (DIM_TEMP, 5.0 / 9.0, 273.15 - 32.0 * 5.0 / 9.0),
+    # Amount & Concentration
+    "mole": (DIM_AMOUNT, 1.0, 0.0),
+    "moles": (DIM_AMOUNT, 1.0, 0.0),
+    "mol": (DIM_AMOUNT, 1.0, 0.0),
+    "mmol": (DIM_AMOUNT, 1e-3, 0.0),
+    "umol": (DIM_AMOUNT, 1e-6, 0.0),
+    "nmol": (DIM_AMOUNT, 1e-9, 0.0),
+    "molar": (DIM_CONCENTRATION_MOL, 1e3, 0.0),  # 1 mol/L = 1000 mol/m^3
+    # Electrical
+    "amp": (DIM_CURRENT, 1.0, 0.0),
+    "amps": (DIM_CURRENT, 1.0, 0.0),
+    "ampere": (DIM_CURRENT, 1.0, 0.0),
+    "amperes": (DIM_CURRENT, 1.0, 0.0),
+    "a": (DIM_CURRENT, 1.0, 0.0),
+    "ma": (DIM_CURRENT, 1e-3, 0.0),
+    "volt": (DIM_VOLTAGE, 1.0, 0.0),
+    "volts": (DIM_VOLTAGE, 1.0, 0.0),
+    "v": (DIM_VOLTAGE, 1.0, 0.0),
+    "mv": (DIM_VOLTAGE, 1e-3, 0.0),
+    "ohm": (DIM_RESISTANCE, 1.0, 0.0),
+    "ohms": (DIM_RESISTANCE, 1.0, 0.0),
+    "coulomb": (DIM_CHARGE, 1.0, 0.0),
+    "coulombs": (DIM_CHARGE, 1.0, 0.0),
+    # Mechanics, Energy, Power, Pressure, Frequency
+    "newton": (DIM_FORCE, 1.0, 0.0),
+    "newtons": (DIM_FORCE, 1.0, 0.0),
+    "n": (DIM_FORCE, 1.0, 0.0),
+    "joule": (DIM_ENERGY, 1.0, 0.0),
+    "joules": (DIM_ENERGY, 1.0, 0.0),
+    "j": (DIM_ENERGY, 1.0, 0.0),
+    "kj": (DIM_ENERGY, 1e3, 0.0),
+    "mj": (DIM_ENERGY, 1e6, 0.0),
+    "watt": (DIM_POWER, 1.0, 0.0),
+    "watts": (DIM_POWER, 1.0, 0.0),
+    "w": (DIM_POWER, 1.0, 0.0),
+    "kw": (DIM_POWER, 1e3, 0.0),
+    "mw": (DIM_POWER, 1e6, 0.0),
+    "pascal": (DIM_PRESSURE, 1.0, 0.0),
+    "pascals": (DIM_PRESSURE, 1.0, 0.0),
+    "pa": (DIM_PRESSURE, 1.0, 0.0),
+    "kpa": (DIM_PRESSURE, 1e3, 0.0),
+    "mpa": (DIM_PRESSURE, 1e6, 0.0),
+    "bar": (DIM_PRESSURE, 1e5, 0.0),
+    "mbar": (DIM_PRESSURE, 1e2, 0.0),
+    "atm": (DIM_PRESSURE, 101325.0, 0.0),
+    "mmhg": (DIM_PRESSURE, 133.322387415, 0.0),
+    "torr": (DIM_PRESSURE, 133.322368421, 0.0),
+    "hertz": (DIM_FREQ, 1.0, 0.0),
+    "hz": (DIM_FREQ, 1.0, 0.0),
+    "khz": (DIM_FREQ, 1e3, 0.0),
+    "candela": (DIM_LUM, 1.0, 0.0),
+    "nm_torque": (DIM_TORQUE, 1.0, 0.0),
+    # v2.0 Currencies (dimensionless economic scale normalized to USD)
+    "usd": (DIM_ZERO, 1.0, 0.0),
+    "dollar": (DIM_ZERO, 1.0, 0.0),
+    "dollars": (DIM_ZERO, 1.0, 0.0),
+    "eur": (DIM_ZERO, 1.08, 0.0),
+    "euro": (DIM_ZERO, 1.08, 0.0),
+    "euros": (DIM_ZERO, 1.08, 0.0),
+    "gbp": (DIM_ZERO, 1.27, 0.0),
+    "pound": (DIM_ZERO, 1.27, 0.0),
+    "pounds": (DIM_ZERO, 1.27, 0.0),
+    # v2.0 Counts, Biology, Radiology, Habitat & Propulsion
+    "cfu": (DIM_ZERO, 1.0, 0.0),
+    "cfus": (DIM_ZERO, 1.0, 0.0),
+    "bq": (DIM_FREQ, 1.0, 0.0),
+    "becquerel": (DIM_FREQ, 1.0, 0.0),
+    "becquerels": (DIM_FREQ, 1.0, 0.0),
+    "gy": ((2, 0, -2, 0, 0, 0, 0), 1.0, 0.0),
+    "gray": ((2, 0, -2, 0, 0, 0, 0), 1.0, 0.0),
+    "grays": ((2, 0, -2, 0, 0, 0, 0), 1.0, 0.0),
+    "sv": ((2, 0, -2, 0, 0, 0, 0), 1.0, 0.0),
+    "sievert": ((2, 0, -2, 0, 0, 0, 0), 1.0, 0.0),
+    "sieverts": ((2, 0, -2, 0, 0, 0, 0), 1.0, 0.0),
+    "msv": ((2, 0, -2, 0, 0, 0, 0), 1e-3, 0.0),
+    "rpm": (DIM_FREQ, 1.0 / 60.0, 0.0),
+    "cycle": (DIM_ZERO, 1.0, 0.0),
+    "cycles": (DIM_ZERO, 1.0, 0.0),
+    "bit": (DIM_ZERO, 1.0, 0.0),
+    "bits": (DIM_ZERO, 1.0, 0.0),
+    "byte": (DIM_ZERO, 8.0, 0.0),
+    "bytes": (DIM_ZERO, 8.0, 0.0),
+    # v2.0 Common compound mechanical/thermal/fluid units
+    "wh": (DIM_ENERGY, 3600.0, 0.0),
+    "kwh": (DIM_ENERGY, 3.6e6, 0.0),
+    "mwh": (DIM_ENERGY, 3.6e9, 0.0),
+    "pa_s": ((-1, 1, -1, 0, 0, 0, 0), 1.0, 0.0),
+    "cP": ((-1, 1, -1, 0, 0, 0, 0), 1e-3, 0.0),
+    "cp": ((-1, 1, -1, 0, 0, 0, 0), 1e-3, 0.0),
+    "w_m2k": ((0, 1, -3, 0, -1, 0, 0), 1.0, 0.0),
+    "knot": (DIM_VELOCITY, 0.5144444444444445, 0.0),
+    "knots": (DIM_VELOCITY, 0.5144444444444445, 0.0),
+    "g0": (DIM_ACCEL, 9.80665, 0.0),
+    "n_m": (DIM_TORQUE, 1.0, 0.0),
+    "l_min": ((3, 0, -1, 0, 0, 0, 0), 1e-3 / 60.0, 0.0),
+    "ml_min": ((3, 0, -1, 0, 0, 0, 0), 1e-6 / 60.0, 0.0),
+    "l_hr": ((3, 0, -1, 0, 0, 0, 0), 1e-3 / 3600.0, 0.0),
+    "db": (DIM_ZERO, 1.0, 0.0),
+    "cfu_ml": ((-3, 0, 0, 0, 0, 0, 0), 1e6, 0.0),
+    "lux": ((0, 0, 0, 0, 0, 0, 1), 1.0, 0.0),
+}
+
+
+def _lookup_atom(atom: str) -> Optional[Unit]:
+    raw = atom.strip().lower().replace("°", "")
+    if not raw:
+        return None
+
+    # Handle explicit exponent like m^2, s^-1, m2, s2
+    m = re.match(r"^([a-z%]+)\^?(-?\d+)$", raw)
+    if m and raw not in _BASE_UNITS:
+        base_str, exp_str = m.group(1), m.group(2)
+        base_u = _lookup_atom(base_str)
+        if base_u is not None:
+            return base_u ** int(exp_str)
+
+    if raw in _BASE_UNITS:
+        d, sc, off = _BASE_UNITS[raw]
+        return Unit(raw, d, sc, off)
+
+    # Try SI prefix + base unit (e.g., nanomolar, millimolar, kilowatts, milligrams, millimeters)
+    for pref, mult in _PREFIXES.items():
+        if raw.startswith(pref) and len(raw) > len(pref):
+            rest = raw[len(pref):]
+            if rest in _BASE_UNITS:
+                d, sc, _ = _BASE_UNITS[rest]
+                return Unit(raw, d, sc * mult, 0.0)
+    return None
+
+
+def is_unit_word(word: str) -> bool:
+    """Return True if a single word can be part of a natural-language unit expression."""
+    w = word.strip().lower()
+    if w in {"per", "square", "cubic"}:
+        return True
+    return _lookup_atom(w) is not None
+
+
+def parse_unit(text: str) -> Unit:
+    """Parse a natural-language or symbolic unit string into a canonical Unit.
+
+    Examples:
+        "grams per liter" -> kg/m^3 (scale 1.0)
+        "watts per m2" -> W/m^2
+        "mg per hour" -> kg/s
+        "nanomolar" -> mol/m^3 (scale 1e-6)
+        "celsius" -> K (offset +273.15)
+        "kilowatts" -> W (scale 1000)
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return UNIT_DIMENSIONLESS
+
+    # Normalize multi-word power phrases
+    norm = cleaned.lower()
+    norm = re.sub(r"\bsquare\s+([a-z]+)", r"\1^2", norm)
+    norm = re.sub(r"\bcubic\s+([a-z]+)", r"\1^3", norm)
+    norm = norm.replace("/", " per ")
+    norm = norm.replace("*", " ")
+    tokens = [t for t in norm.split() if t]
+
+    if not tokens:
+        return UNIT_DIMENSIONLESS
+
+    # Split into numerator and denominator sections on "per"
+    # e.g., "joules per kilogram per kelvin" -> num=["joules"], den=["kilogram", "kelvin"]
+    parts: List[List[str]] = []
+    cur: List[str] = []
+    for tok in tokens:
+        if tok == "per":
+            parts.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    parts.append(cur)
+
+    num_tokens = parts[0]
+    den_tokens = [t for group in parts[1:] for t in group]
+
+    def _combine(tok_list: List[str]) -> Unit:
+        acc = UNIT_DIMENSIONLESS
+        for t in tok_list:
+            u = _lookup_atom(t)
+            if u is None:
+                raise UnitError(f"Unknown physical unit '{t}' in '{text}'.")
+            if acc is UNIT_DIMENSIONLESS:
+                acc = u
+            else:
+                acc = acc * u
+        return acc
+
+    if not num_tokens and den_tokens:
+        # e.g., "per hour" -> 1 / hour
+        den_u = _combine(den_tokens)
+        return Unit(cleaned, dim_scale(den_u.dim, -1), 1.0 / den_u.scale, 0.0)
+
+    num_u = _combine(num_tokens)
+    if not den_tokens:
+        return Unit(cleaned, num_u.dim, num_u.scale, num_u.offset)
+
+    den_u = _combine(den_tokens)
+    res = num_u / den_u
+    return Unit(cleaned, res.dim, res.scale, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# Stoichiometry & Chemical Formula Parser
+# ---------------------------------------------------------------------------
+
+_ATOM_RE = re.compile(r"([A-Z][a-z]?)(\d*)")
+
+
+def parse_chemical_formula(formula: str) -> Dict[str, int]:
+    """Parse a chemical formula like H2O, C6H12O6, Fe2(SO4)3 into element counts."""
+    s = formula.strip()
+    if not s:
+        raise ValueError("Empty chemical formula.")
+
+    def _parse_group(expr: str, idx: int = 0) -> Tuple[Dict[str, int], int]:
+        counts: Dict[str, int] = {}
+        n = len(expr)
+        while idx < n:
+            ch = expr[idx]
+            if ch == "(":
+                sub, idx = _parse_group(expr, idx + 1)
+                num_m = re.match(r"(\d+)", expr[idx:])
+                mult = int(num_m.group(1)) if num_m else 1
+                if num_m:
+                    idx += len(num_m.group(1))
+                for el, cnt in sub.items():
+                    counts[el] = counts.get(el, 0) + cnt * mult
+            elif ch == ")":
+                return counts, idx + 1
+            else:
+                m = _ATOM_RE.match(expr, idx)
+                if not m:
+                    raise ValueError(f"Invalid chemical formula '{formula}' at '{expr[idx:]}'.")
+                el = m.group(1)
+                cnt = int(m.group(2)) if m.group(2) else 1
+                counts[el] = counts.get(el, 0) + cnt
+                idx = m.end()
+        return counts, idx
+
+    result, end_idx = _parse_group(s, 0)
+    if end_idx != len(s) or not result:
+        raise ValueError(f"Could not parse chemical formula '{formula}'.")
+    return result
+
+
+def check_stoichiometry(
+    lhs: List[Tuple[float, str]],
+    rhs: List[Tuple[float, str]],
+) -> Tuple[bool, Dict[str, Tuple[float, float]]]:
+    """Check exact elemental balance between LHS and RHS of a reaction.
+
+    Returns (is_balanced, imbalances) where imbalances maps element -> (lhs_count, rhs_count).
+    """
+    lhs_atoms: Dict[str, float] = {}
+    rhs_atoms: Dict[str, float] = {}
+
+    for coeff, formula in lhs:
+        for el, cnt in parse_chemical_formula(formula).items():
+            lhs_atoms[el] = lhs_atoms.get(el, 0.0) + coeff * cnt
+
+    for coeff, formula in rhs:
+        for el, cnt in parse_chemical_formula(formula).items():
+            rhs_atoms[el] = rhs_atoms.get(el, 0.0) + coeff * cnt
+
+    all_elements = sorted(set(lhs_atoms) | set(rhs_atoms))
+    imbalances: Dict[str, Tuple[float, float]] = {}
+    for el in all_elements:
+        lc = lhs_atoms.get(el, 0.0)
+        rc = rhs_atoms.get(el, 0.0)
+        if abs(lc - rc) > 1e-9:
+            imbalances[el] = (lc, rc)
+    return (len(imbalances) == 0, imbalances)
+
+
+# ---------------------------------------------------------------------------
+# Coordinate Frame Algebra & Frame Transforms (A10)
+# ---------------------------------------------------------------------------
+
+import math as _math
+
+FRAME_REGISTRY: Dict[str, str] = {
+    "scalar": "Invariant scalar frame (compatible with every physical frame)",
+    "inertial": "Non-accelerating inertial reference frame",
+    "body": "Body-fixed frame attached to vehicle, actuator, or organism",
+    "world": "Stationary laboratory or planetary surface frame",
+    "rotating": "Uniformly rotating reference frame (angular rate omega)",
+    "orbital": "Co-orbiting Hill/LVLH reference frame",
+}
+
+
+def frames_compatible(frame_a: Optional[str], frame_b: Optional[str]) -> bool:
+    """Return True if two coordinate frames may be combined directly."""
+    if frame_a is None or frame_b is None:
+        return True
+    if frame_a.lower() == "scalar" or frame_b.lower() == "scalar":
+        return True
+    return frame_a == frame_b
+
+
+def transform_vector_frame(
+    vec: Tuple[float, float, float],
+    from_frame: str,
+    to_frame: str,
+    angle_rad: float = 0.0,
+    axis: str = "z",
+    translation: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> Tuple[float, float, float]:
+    """Transform a 3D vector between standard SEPAS frames (scalar/body/world/rotating/orbital/inertial)."""
+    x, y, z = float(vec[0]), float(vec[1]), float(vec[2])
+    if from_frame == to_frame or from_frame.lower() == "scalar" or to_frame.lower() == "scalar":
+        return (x, y, z)
+    c = _math.cos(angle_rad)
+    s = _math.sin(angle_rad)
+    # Apply sign convention for inverse transform
+    sign = 1.0 if (from_frame.lower(), to_frame.lower()) in {
+        ("body", "world"),
+        ("body", "inertial"),
+        ("rotating", "inertial"),
+        ("orbital", "inertial"),
+    } else -1.0
+    cs = _math.cos(sign * angle_rad)
+    sn = _math.sin(sign * angle_rad)
+    ax = axis.lower()
+    if ax == "x":
+        rx, ry, rz = x, cs * y - sn * z, sn * y + cs * z
+    elif ax == "y":
+        rx, ry, rz = cs * x + sn * z, y, -sn * x + cs * z
+    else:
+        rx, ry, rz = cs * x - sn * y, sn * x + cs * y, z
+    tx, ty, tz = translation
+    if sign > 0:
+        return (rx + tx, ry + ty, rz + tz)
+    return (rx - tx, ry - ty, rz - tz)

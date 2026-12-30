@@ -1,0 +1,8 @@
+REALM L16_A
+  ◎ Flux_A in watts tunable 10 to 100
+REALM L16_B
+  ◎ Flux_B in watts tunable 10 to 100
+  BRIDGE
+    L16_A.Flux_A ⇌ L16_B.Flux_B
+  STASIS
+    ✦ Flux_A held near 40 watts primary

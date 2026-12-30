@@ -1,0 +1,34 @@
+"""SEPAS Native Workbench — Harmonic Seal (`.sepc`) Card & Diff (`gui/sealcard.sepk`)."""
+
+from __future__ import annotations
+
+import base64
+from typing import Any, Dict
+
+from sepas.compiler.bytecode import CompiledModule
+from sepas.compiler.debugger import ResonanceDebugger, diff_seals, inspect_binary
+from sepas.gui.charts import svg_pulse_frequency, svg_seal_diff_chart
+
+
+def inspect_seal_b64(b64_payload: str) -> Dict[str, Any]:
+    """Decode and verify a dropped `.sepc` Harmonic Seal without needing `.sepas` source."""
+    raw = base64.b64decode(b64_payload)
+    mod = CompiledModule.from_bytes(raw)
+    info = inspect_binary(mod)
+    dbg = ResonanceDebugger.from_seal(mod)
+    diag = dbg.diagnose()
+    return {
+        "ok": True,
+        "verified": True,
+        "binary_info": info,
+        "pulse_svg": svg_pulse_frequency(info["opcode_histogram"]),
+        "diagnosis": diag,
+    }
+
+
+def diff_seals_b64(old_b64: str, new_b64: str) -> Dict[str, Any]:
+    """Compare two base64-encoded `.sepc` Harmonic Seals."""
+    old_m = CompiledModule.from_bytes(base64.b64decode(old_b64))
+    new_m = CompiledModule.from_bytes(base64.b64decode(new_b64))
+    d = diff_seals(old_m, new_m)
+    return {"ok": True, "diff": d, "svg": svg_seal_diff_chart(d)}

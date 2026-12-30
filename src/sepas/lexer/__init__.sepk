@@ -1,0 +1,524 @@
+"""SEPAS Lexer: Unicode + ASCII dual-input tokenizer with indentation tracking."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Dict, List, Optional, Tuple
+
+from sepas.diagnostics import DiagnosticBag, SourceSpan
+
+
+class TokenKind(str, Enum):
+    # Layout
+    INDENT = "INDENT"
+    DEDENT = "DEDENT"
+    NEWLINE = "NEWLINE"
+    COMMENT = "COMMENT"
+    EOF = "EOF"
+
+    # Glyphs (canonicalized regardless of Unicode vs ASCII input)
+    SEP = "SEP"                 # ◎ | @ | SEP
+    SWAY_POS = "SWAY_POS"       # ↗ | ~+>
+    SWAY_NEG = "SWAY_NEG"       # ↘ | ~->
+    PACT_BIDIR = "PACT_BIDIR"   # ⇄ | <=>
+    PACT_ID = "PACT_ID"         # ≡ | ===
+    PASS = "PASS"               # ⫶ | |||
+    WALL = "WALL"               # ⊘ | !!
+    STASIS = "STASIS"           # ✦ | **
+    FIELD = "FIELD"             # ◫ | ##
+    RHYTHM = "RHYTHM"           # ∿ | ~~
+    ECHO = "ECHO"               # ⤺ | <<~
+    UNCERT = "UNCERT"           # ± | +/- | ~
+    BRIDGE = "BRIDGE"           # ⇌ | <>
+    OBSERVE = "OBSERVE"         # ◉ | (?)
+    FEEDBACK = "FEEDBACK"       # ⟳ | <~>
+    ENVELOPE = "ENVELOPE"       # ⬡ | <<>>
+    SPECTRUM = "SPECTRUM"       # ◇ | *?*
+    PULSE_STEP = "PULSE_STEP"   # ⇢ | -->
+    ASSIMILATE = "ASSIMILATE"   # ≋ | ~~=
+
+    # Operators & punctuation
+    PLUS = "PLUS"
+    MINUS = "MINUS"
+    STAR = "STAR"
+    SLASH = "SLASH"
+    CARET = "CARET"
+    LPAREN = "LPAREN"
+    RPAREN = "RPAREN"
+    COMMA = "COMMA"
+    DOT = "DOT"
+
+    # Literals & Identifiers
+    NUMBER = "NUMBER"
+    STRING = "STRING"
+    IDENT = "IDENT"
+    PATH = "PATH"
+
+
+GLYPH_UNICODE: Dict[TokenKind, str] = {
+    TokenKind.SEP: "◎",
+    TokenKind.SWAY_POS: "↗",
+    TokenKind.SWAY_NEG: "↘",
+    TokenKind.PACT_BIDIR: "⇄",
+    TokenKind.PACT_ID: "≡",
+    TokenKind.PASS: "⫶",
+    TokenKind.WALL: "⊘",
+    TokenKind.STASIS: "✦",
+    TokenKind.FIELD: "◫",
+    TokenKind.RHYTHM: "∿",
+    TokenKind.ECHO: "⤺",
+    TokenKind.UNCERT: "±",
+    TokenKind.BRIDGE: "⇌",
+    TokenKind.OBSERVE: "◉",
+    TokenKind.FEEDBACK: "⟳",
+    TokenKind.ENVELOPE: "⬡",
+    TokenKind.SPECTRUM: "◇",
+    TokenKind.PULSE_STEP: "⇢",
+    TokenKind.ASSIMILATE: "≋",
+}
+
+GLYPH_ASCII: Dict[TokenKind, str] = {
+    TokenKind.SEP: "@",
+    TokenKind.SWAY_POS: "~+>",
+    TokenKind.SWAY_NEG: "~->",
+    TokenKind.PACT_BIDIR: "<=>",
+    TokenKind.PACT_ID: "===",
+    TokenKind.PASS: "|||",
+    TokenKind.WALL: "!!",
+    TokenKind.STASIS: "**",
+    TokenKind.FIELD: "##",
+    TokenKind.RHYTHM: "~~",
+    TokenKind.ECHO: "<<~",
+    TokenKind.UNCERT: "+/-",
+    TokenKind.BRIDGE: "<>",
+    TokenKind.OBSERVE: "(?)",
+    TokenKind.FEEDBACK: "<~>",
+    TokenKind.ENVELOPE: "<<>>",
+    TokenKind.SPECTRUM: "*?*",
+    TokenKind.PULSE_STEP: "-->",
+    TokenKind.ASSIMILATE: "~~=",
+}
+
+# Banned Von Neumann constructs with scientist-friendly guidance
+BANNED_KEYWORDS: Dict[str, str] = {
+    "for": "SEPAS realms exist simultaneously without loops. Describe continuous relationships with SWAY, FIELD, or RHYTHM instead.",
+    "while": "SEPAS settles equilibria continuously without while-loops. Declare a STASIS goal or PASS regime instead.",
+    "if": "Instead of imperative 'if' branches, declare a smooth operating regime transition in a PASS (⫶) block (or WHAT IF inside a PROBE).",
+    "else": "Instead of 'else', declare complementary PASS (⫶) regimes with smooth transition widths.",
+    "elif": "Instead of 'elif', declare distinct PASS (⫶) regimes for each physical phase.",
+    "switch": "Instead of 'switch', model discrete physical phases with PASS (⫶) boundaries.",
+    "case": "Instead of 'case', declare distinct smooth PASS (⫶) regimes for each physical phase.",
+    "break": "SEPAS has no loops to break; equilibria converge continuously toward STASIS.",
+    "continue": "SEPAS has no loops to continue; all laws hold simultaneously across the Realm.",
+    "goto": "SEPAS has no jump statements; declare continuous dependencies with SWAY and PACT.",
+    "return": "SEPAS realms do not execute functions or return values; declare an 'observed' or 'derived' Sep (◎) instead.",
+    "class": "Instead of 'class', model a self-contained physical system as a REALM and connect realms with BRIDGE (⇌).",
+    "struct": "Instead of 'struct', declare a REALM with named Seps (◎) and physical units.",
+    "def": "Instead of 'def', express mathematical laws directly as simultaneous PACT (≡ or ⇄) relationships.",
+    "fn": "Instead of 'fn', express mathematical laws directly as simultaneous PACT (≡ or ⇄) relationships.",
+    "function": "Instead of 'function', express mathematical laws directly as simultaneous PACT (≡ or ⇄) relationships.",
+    "int": "SEPAS uses real physical quantities with natural units (e.g., 'in watts', 'in percent'), never machine types like 'int'.",
+    "float": "SEPAS uses real physical quantities with natural units (e.g., 'in grams per liter'), never machine types like 'float'.",
+    "double": "SEPAS uses real physical quantities with natural units, never machine types like 'double'.",
+    "bool": "SEPAS models continuous regimes with PASS (⫶) and hard invariants with WALL (⊘), never 'bool'.",
+    "var": "Declare physical quantities as Seps with ◎ (or @) and a mode such as 'tunable', 'sensed live', or 'derived'.",
+    "let": "Declare physical quantities as Seps with ◎ (or @) or express identities with ≡ (===).",
+    "const": "Declare invariant physical constants as 'fixed' Seps with ◎ (or @).",
+    "try": "SEPAS never throws runtime exceptions; hard physical limits are enforced by WALL (⊘) and reported via Strain Reports.",
+    "catch": "SEPAS never uses try/catch; physical contradictions are surfaced automatically in a Strain Report.",
+    "throw": "SEPAS never throws exceptions; physical contradictions are surfaced automatically in a Strain Report.",
+    "raise": "SEPAS never raises exceptions; physical contradictions are surfaced automatically in a Strain Report.",
+}
+
+BANNED_SYMBOLS: Dict[str, str] = {
+    "{": "Curly braces '{}' are not used in SEPAS. Use clean indentation under section headers like SWAY, PACT, WALL, and STASIS.",
+    "}": "Curly braces '{}' are not used in SEPAS. Use clean indentation.",
+    ";": "Semicolons ';' are not used in SEPAS. Place each physical statement on its own line.",
+    "[": "Array indexing '[]' is not used in SEPAS. Model spatial domains or compartments with FIELD (◫).",
+    "]": "Array indexing '[]' is not used in SEPAS. Model spatial domains or compartments with FIELD (◫).",
+}
+
+# Ordered longest-match-first table of multi-character glyphs/aliases
+_MULTI_GLYPHS: List[Tuple[str, TokenKind]] = [
+    ("<<>>", TokenKind.ENVELOPE),
+    ("<~>", TokenKind.FEEDBACK),
+    ("(?)", TokenKind.OBSERVE),
+    ("~+>", TokenKind.SWAY_POS),
+    ("~->", TokenKind.SWAY_NEG),
+    ("<=>", TokenKind.PACT_BIDIR),
+    ("===", TokenKind.PACT_ID),
+    ("|||", TokenKind.PASS),
+    ("<<~", TokenKind.ECHO),
+    ("+/-", TokenKind.UNCERT),
+    ("~~=", TokenKind.ASSIMILATE),
+    ("*?*", TokenKind.SPECTRUM),
+    ("-->", TokenKind.PULSE_STEP),
+    ("!!", TokenKind.WALL),
+    ("**", TokenKind.STASIS),
+    ("##", TokenKind.FIELD),
+    ("~~", TokenKind.RHYTHM),
+    ("<>", TokenKind.BRIDGE),
+]
+
+_UNICODE_GLYPHS: Dict[str, TokenKind] = {
+    "◎": TokenKind.SEP,
+    "↗": TokenKind.SWAY_POS,
+    "↘": TokenKind.SWAY_NEG,
+    "⇄": TokenKind.PACT_BIDIR,
+    "≡": TokenKind.PACT_ID,
+    "⫶": TokenKind.PASS,
+    "⊘": TokenKind.WALL,
+    "✦": TokenKind.STASIS,
+    "◫": TokenKind.FIELD,
+    "∿": TokenKind.RHYTHM,
+    "⤺": TokenKind.ECHO,
+    "±": TokenKind.UNCERT,
+    "⇌": TokenKind.BRIDGE,
+    "◉": TokenKind.OBSERVE,
+    "⟳": TokenKind.FEEDBACK,
+    "⬡": TokenKind.ENVELOPE,
+    "◇": TokenKind.SPECTRUM,
+    "⇢": TokenKind.PULSE_STEP,
+    "≋": TokenKind.ASSIMILATE,
+    "@": TokenKind.SEP,
+    "~": TokenKind.UNCERT,
+}
+
+
+@dataclass(frozen=True)
+class Token:
+    kind: TokenKind
+    text: str
+    span: SourceSpan
+    was_ascii_alias: bool = False
+
+
+def tokenize(
+    source: str,
+    filename: str = "<input>",
+    diagnostics: Optional[DiagnosticBag] = None,
+) -> List[Token]:
+    """Tokenize SEPAS source into indentation-aware tokens with exact SourceSpans."""
+    diags = diagnostics if diagnostics is not None else DiagnosticBag()
+    tokens: List[Token] = []
+    indent_stack: List[int] = [0]
+    lines = source.splitlines(keepends=True)
+    byte_offset = 0
+
+    for line_idx, raw_line in enumerate(lines, start=1):
+        line_no_nl = raw_line.rstrip("\r\n")
+        line_start_offset = byte_offset
+        byte_offset += len(raw_line)
+
+        # Reject tabs explicitly
+        if "\t" in line_no_nl:
+            tab_col = line_no_nl.index("\t") + 1
+            diags.error(
+                code="SEP001",
+                title="Tab character in indentation",
+                message="SEPAS uses spaces for indentation so files look identical across all scientific editors.",
+                span=SourceSpan(filename, line_idx, tab_col, line_idx, tab_col + 1, line_start_offset + tab_col - 1, line_start_offset + tab_col),
+                suggestion="Replace tabs with 2 spaces.",
+            )
+            line_no_nl = line_no_nl.replace("\t", "  ")
+
+        stripped = line_no_nl.lstrip(" ")
+        if not stripped:
+            continue
+
+        # Comment-only line: '-- ...' or '# ...' (but NOT '## ' FIELD or '-->' PULSE_STEP alias)
+        if (stripped.startswith("--") and not stripped.startswith("-->")) or (stripped.startswith("#") and not stripped.startswith("##")):
+            col = len(line_no_nl) - len(stripped) + 1
+            tokens.append(
+                Token(
+                    TokenKind.COMMENT,
+                    stripped,
+                    SourceSpan(filename, line_idx, col, line_idx, len(line_no_nl) + 1, line_start_offset + col - 1, line_start_offset + len(line_no_nl)),
+                )
+            )
+            continue
+
+        # Indentation tracking
+        indent = len(line_no_nl) - len(stripped)
+        if indent > indent_stack[-1]:
+            indent_stack.append(indent)
+            tokens.append(
+                Token(
+                    TokenKind.INDENT,
+                    "",
+                    SourceSpan(filename, line_idx, 1, line_idx, indent + 1, line_start_offset, line_start_offset + indent),
+                )
+            )
+        else:
+            while indent < indent_stack[-1]:
+                indent_stack.pop()
+                tokens.append(
+                    Token(
+                        TokenKind.DEDENT,
+                        "",
+                        SourceSpan(filename, line_idx, 1, line_idx, indent + 1, line_start_offset, line_start_offset + indent),
+                    )
+                )
+
+        # Scan characters on this line
+        i = indent
+        n = len(line_no_nl)
+        line_tokens: List[Token] = []
+
+        while i < n:
+            ch = line_no_nl[i]
+            if ch == " ":
+                i += 1
+                continue
+
+            # Inline comment (do NOT swallow '-->' PULSE_STEP or '##' FIELD)
+            if (line_no_nl.startswith("--", i) and not line_no_nl.startswith("-->", i)) or (ch == "#" and not line_no_nl.startswith("##", i)):
+                comment_txt = line_no_nl[i:]
+                line_tokens.append(
+                    Token(
+                        TokenKind.COMMENT,
+                        comment_txt,
+                        SourceSpan(filename, line_idx, i + 1, line_idx, n + 1, line_start_offset + i, line_start_offset + n),
+                    )
+                )
+                break
+
+            # Multi-character ASCII glyphs
+            matched_multi = False
+            for sym, kind in _MULTI_GLYPHS:
+                if line_no_nl.startswith(sym, i):
+                    end_i = i + len(sym)
+                    line_tokens.append(
+                        Token(
+                            kind,
+                            sym,
+                            SourceSpan(filename, line_idx, i + 1, line_idx, end_i + 1, line_start_offset + i, line_start_offset + end_i),
+                            was_ascii_alias=True,
+                        )
+                    )
+                    i = end_i
+                    matched_multi = True
+                    break
+            if matched_multi:
+                continue
+
+            # Single-character Unicode glyphs & single-char ASCII aliases (@, ~)
+            if ch in _UNICODE_GLYPHS:
+                kind = _UNICODE_GLYPHS[ch]
+                line_tokens.append(
+                    Token(
+                        kind,
+                        ch,
+                        SourceSpan(filename, line_idx, i + 1, line_idx, i + 2, line_start_offset + i, line_start_offset + i + 1),
+                        was_ascii_alias=(ch in {"@", "~"}),
+                    )
+                )
+                i += 1
+                continue
+
+            # Banned assignment '=' or '==' or '!='
+            if ch == "=" or line_no_nl.startswith("!=", i):
+                end_i = i + 2 if line_no_nl[i : i + 2] in {"==", "!="} else i + 1
+                sym = line_no_nl[i:end_i]
+                diags.error(
+                    code="SEP002",
+                    title=f"Imperative operator '{sym}' is not part of SEPAS",
+                    message=(
+                        "SEPAS expresses simultaneous physical identities rather than imperative variable assignment. "
+                        f"Found '{sym}'."
+                    ),
+                    span=SourceSpan(filename, line_idx, i + 1, line_idx, end_i + 1, line_start_offset + i, line_start_offset + end_i),
+                    suggestion="Use '≡' (or '===') for an exact identity Pact, '⇄' (or '<=>') for a bidirectional exchange, or 'fixed'/'around' on a Sep declaration.",
+                )
+                i = end_i
+                continue
+
+            # Banned punctuation ({, }, ;, [, ])
+            if ch in BANNED_SYMBOLS:
+                diags.error(
+                    code="SEP003",
+                    title=f"Imperative syntax '{ch}' is forbidden in SEPAS",
+                    message=BANNED_SYMBOLS[ch],
+                    span=SourceSpan(filename, line_idx, i + 1, line_idx, i + 2, line_start_offset + i, line_start_offset + i + 1),
+                    suggestion="Remove the programming punctuation and use SEPAS's clean indented sections.",
+                )
+                i += 1
+                continue
+
+            # Quoted string literal
+            if ch in {'"', "'"}:
+                quote = ch
+                j = i + 1
+                while j < n and line_no_nl[j] != quote:
+                    if line_no_nl[j] == "\\" and j + 1 < n:
+                        j += 2
+                    else:
+                        j += 1
+                if j >= n:
+                    diags.error(
+                        code="SEP004",
+                        title="Unclosed quoted text",
+                        message="A quoted text label started on this line but never closed.",
+                        span=SourceSpan(filename, line_idx, i + 1, line_idx, n + 1, line_start_offset + i, line_start_offset + n),
+                        suggestion=f"Add a closing {quote} at the end of the text.",
+                    )
+                    val = line_no_nl[i + 1 :]
+                    i = n
+                else:
+                    val = line_no_nl[i + 1 : j]
+                    i = j + 1
+                line_tokens.append(
+                    Token(
+                        TokenKind.STRING,
+                        val,
+                        SourceSpan(filename, line_idx, i - len(val), line_idx, i + 1, line_start_offset + i - len(val) - 1, line_start_offset + i),
+                    )
+                )
+                continue
+
+            # Number literal (supports scientific notation 1.5e-3)
+            if ch.isdigit() or (ch == "." and i + 1 < n and line_no_nl[i + 1].isdigit()):
+                j = i
+                has_dot = False
+                while j < n and (line_no_nl[j].isdigit() or (line_no_nl[j] == "." and not has_dot)):
+                    if line_no_nl[j] == ".":
+                        has_dot = True
+                    j += 1
+                if j < n and line_no_nl[j] in {"e", "E"}:
+                    k = j + 1
+                    if k < n and line_no_nl[k] in {"+", "-"}:
+                        k += 1
+                    if k < n and line_no_nl[k].isdigit():
+                        while k < n and line_no_nl[k].isdigit():
+                            k += 1
+                        j = k
+                num_txt = line_no_nl[i:j]
+                line_tokens.append(
+                    Token(
+                        TokenKind.NUMBER,
+                        num_txt,
+                        SourceSpan(filename, line_idx, i + 1, line_idx, j + 1, line_start_offset + i, line_start_offset + j),
+                    )
+                )
+                i = j
+                continue
+
+            # File path starting with '/' or '.' right after 'from' or 'source'
+            prev_word_check = line_tokens[-1].text.lower() if line_tokens else ""
+            if prev_word_check in {"from", "source"} and ch in {"/", "."}:
+                j = i + 1
+                while j < n and not line_no_nl[j].isspace():
+                    j += 1
+                path_word = line_no_nl[i:j]
+                span = SourceSpan(filename, line_idx, i + 1, line_idx, j + 1, line_start_offset + i, line_start_offset + j)
+                line_tokens.append(Token(TokenKind.PATH, path_word, span))
+                i = j
+                continue
+
+            # Arithmetic & punctuation
+            simple_ops = {
+                "+": TokenKind.PLUS,
+                "-": TokenKind.MINUS,
+                "*": TokenKind.STAR,
+                "/": TokenKind.SLASH,
+                "^": TokenKind.CARET,
+                "(": TokenKind.LPAREN,
+                ")": TokenKind.RPAREN,
+                ",": TokenKind.COMMA,
+                ".": TokenKind.DOT,
+            }
+            if ch in simple_ops:
+                line_tokens.append(
+                    Token(
+                        simple_ops[ch],
+                        ch,
+                        SourceSpan(filename, line_idx, i + 1, line_idx, i + 2, line_start_offset + i, line_start_offset + i + 1),
+                    )
+                )
+                i += 1
+                continue
+
+            # Identifiers, keywords, chemical formulas, or file paths (e.g., dome_trials.csv)
+            if ch.isalpha() or ch in {"_", "%"}:
+                j = i + 1
+                # Allow hyphen inside domain tags (e.g., astro-life-support) only when preceded by DOMAIN/PROFILE
+                prev_word = line_tokens[-1].text if line_tokens else ""
+                allow_path_chars = prev_word.lower() in {"from", "source"} or (
+                    len(line_tokens) >= 2 and line_tokens[-2].text.upper() == "DRAW"
+                )
+                allow_hyphen = prev_word.upper() in {"DOMAIN", "PROFILE"}
+                while j < n:
+                    c2 = line_no_nl[j]
+                    if c2.isalnum() or c2 == "_":
+                        j += 1
+                    elif allow_path_chars and c2 in {".", "/", "-"}:
+                        j += 1
+                    elif allow_hyphen and c2 == "-":
+                        j += 1
+                    else:
+                        break
+                word = line_no_nl[i:j]
+                span = SourceSpan(filename, line_idx, i + 1, line_idx, j + 1, line_start_offset + i, line_start_offset + j)
+
+                # Keyword ASCII alias SEP at line start
+                if word == "SEP" and len(line_tokens) == 0:
+                    line_tokens.append(Token(TokenKind.SEP, word, span, was_ascii_alias=True))
+                # Check banned imperative keywords (except 'if' right after 'WHAT')
+                elif word.lower() in BANNED_KEYWORDS and not (
+                    word.lower() == "if" and line_tokens and line_tokens[-1].text.upper() == "WHAT"
+                ):
+                    diags.error(
+                        code="SEP005",
+                        title=f"Imperative keyword '{word}' is not allowed in SEPAS",
+                        message=BANNED_KEYWORDS[word.lower()],
+                        span=span,
+                        suggestion="Express the physical law declaratively using SWAY, PACT, PASS, WALL, or STASIS.",
+                    )
+                    line_tokens.append(Token(TokenKind.IDENT, word, span))
+                elif allow_path_chars and ("/" in word or "." in word):
+                    line_tokens.append(Token(TokenKind.PATH, word, span))
+                else:
+                    line_tokens.append(Token(TokenKind.IDENT, word, span))
+                i = j
+                continue
+
+            # Unknown character
+            diags.error(
+                code="SEP006",
+                title=f"Unrecognized symbol '{ch}'",
+                message=f"SEPAS does not recognize the character '{ch}' in this context.",
+                span=SourceSpan(filename, line_idx, i + 1, line_idx, i + 2, line_start_offset + i, line_start_offset + i + 1),
+                suggestion="Check for stray punctuation or use a supported SEPAS glyph (◎, ↗, ↘, ⇄, ≡, ⫶, ⊘, ✦, ◫, ∿, ⤺, ±, ⇌) or its ASCII alias.",
+            )
+            i += 1
+
+        tokens.extend(line_tokens)
+        tokens.append(
+            Token(
+                TokenKind.NEWLINE,
+                "\n",
+                SourceSpan(filename, line_idx, n + 1, line_idx, n + 1, line_start_offset + n, line_start_offset + n),
+            )
+        )
+
+    # Emit remaining DEDENTs at EOF
+    last_line = max(1, len(lines))
+    while len(indent_stack) > 1:
+        indent_stack.pop()
+        tokens.append(
+            Token(
+                TokenKind.DEDENT,
+                "",
+                SourceSpan(filename, last_line, 1, last_line, 1, byte_offset, byte_offset),
+            )
+        )
+
+    tokens.append(
+        Token(
+            TokenKind.EOF,
+            "",
+            SourceSpan(filename, last_line, 1, last_line, 1, byte_offset, byte_offset),
+        )
+    )
+    return tokens

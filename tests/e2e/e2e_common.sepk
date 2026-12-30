@@ -1,0 +1,269 @@
+"""Shared opaque-box E2E helpers for SEPAS v2.0 verification."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import hashlib
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+E2E_DIR: Path = Path(__file__).resolve().parent
+SEPAS_LANG_DIR: Path = E2E_DIR.parent.parent
+BIN_DIR: Path = SEPAS_LANG_DIR / "bin"
+EXAMPLES_DIR: Path = SEPAS_LANG_DIR / "examples"
+STD_DIR: Path = SEPAS_LANG_DIR / "std"
+FIXTURES_DIR: Path = E2E_DIR / "fixtures"
+ZIP_PATH: Path = SEPAS_LANG_DIR.parent / "sepas-lang-v1.0.zip"
+V1_ZIP_SHA256: str = "e0ff37eca91d590320e0d5bc2b0a2db789fd54003133764c2bccd6fa338042de"
+
+_BIN_COMMANDS = frozenset({
+    "sepas",
+    "sepasc",
+    "sepas-vm",
+    "sepas-debug",
+    "sepas-gui",
+    "sepas-boot",
+    "sepas-test",
+})
+
+_SEPC_HEADER_FMT = ">4sBB32sI"
+_SEPC_HEADER_SIZE = struct.calcsize(_SEPC_HEADER_FMT)
+
+
+def clean_env(extra: Optional[Dict[str, Optional[str]]] = None) -> Dict[str, str]:
+    """Return a clean child environment stripped of proxies and PYTHONPATH."""
+    env = dict(os.environ)
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "PYTHONPATH"):
+        env.pop(key, None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        for key, val in extra.items():
+            if val is None:
+                env.pop(key, None)
+            else:
+                env[key] = str(val)
+    return env
+
+
+def _resolve_cli_command(args: Sequence[Union[str, Path]]) -> List[str]:
+    if not args:
+        raise ValueError("run_cli requires at least one argument")
+    cmd = [str(a) for a in args]
+    head = cmd[0]
+    if "/" not in head and "\\" not in head:
+        if head in _BIN_COMMANDS:
+            cmd[0] = str(BIN_DIR / head)
+        elif head == "sepas-launch":
+            cmd[0] = str(SEPAS_LANG_DIR / "sepas-launch")
+    return cmd
+
+
+def run_cli(
+    args: Sequence[Union[str, Path]],
+    cwd: Union[str, Path] = SEPAS_LANG_DIR,
+    stdin_text: Optional[str] = None,
+    timeout: int = 60,
+    env_overrides: Optional[Dict[str, Optional[str]]] = None,
+) -> subprocess.CompletedProcess:
+    """Invoke a SEPAS CLI executable strictly as an opaque child process."""
+    cmd = _resolve_cli_command(args)
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        env=clean_env(env_overrides),
+        timeout=timeout,
+    )
+
+
+def http_request(
+    url: str,
+    method: str = "GET",
+    json_body: Optional[Any] = None,
+    raw_body: Optional[bytes] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 15,
+) -> Tuple[int, Dict[str, str], bytes]:
+    """Perform an HTTP request bypassing any local proxy environment variables."""
+    req_headers: Dict[str, str] = dict(headers) if headers else {}
+    data: Optional[bytes] = raw_body
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        if not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(resp.status), dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as err:
+        body = err.read() if err.fp is not None else b""
+        hdrs = dict(err.headers.items()) if err.headers is not None else {}
+        return int(err.code), hdrs, body
+
+
+def _pick_ephemeral_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class GuiServerContext:
+    """Context manager launching `./bin/sepas-gui --no-browser` on localhost."""
+
+    def __init__(
+        self,
+        file_arg: Optional[Union[str, Path]] = None,
+        port: int = 0,
+        timeout: int = 15,
+    ) -> None:
+        self.file_arg = str(file_arg) if file_arg is not None else None
+        self.requested_port = int(port)
+        self.port = self.requested_port if self.requested_port > 0 else _pick_ephemeral_port()
+        self.timeout = timeout
+        self.proc: Optional[subprocess.Popen] = None
+        self.base_url: str = f"http://127.0.0.1:{self.port}"
+
+    def url(self, path: str = "/") -> str:
+        if not path.startswith("/"):
+            path = "/" + path
+        return f"{self.base_url}{path}"
+
+    def __enter__(self) -> "GuiServerContext":
+        cmd = [str(BIN_DIR / "sepas-gui"), "--no-browser", "--port", str(self.port)]
+        if self.file_arg is not None:
+            cmd.append(self.file_arg)
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(SEPAS_LANG_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=clean_env({"PYTHONUNBUFFERED": "1"}),
+        )
+
+        deadline = time.monotonic() + float(self.timeout)
+        last_err: Optional[Exception] = None
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"sepas-gui exited early with code {self.proc.returncode}"
+                )
+            for probe_path in ("/api/examples", "/"):
+                try:
+                    status, _, _ = http_request(self.url(probe_path), timeout=2)
+                    if status == 200:
+                        return self
+                except Exception as exc:
+                    last_err = exc
+            time.sleep(0.1)
+
+        self.__exit__(None, None, None)
+        raise TimeoutError(f"Timed out waiting for sepas-gui at {self.base_url}: {last_err}")
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self.proc is None:
+            return
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+        finally:
+            self.proc = None
+
+
+def temp_workspace() -> tempfile.TemporaryDirectory:
+    """Create an isolated temporary directory context manager."""
+    return tempfile.TemporaryDirectory(prefix="sepas_e2e_")
+
+
+def write_temp_realm(
+    tmpdir: Union[str, Path, tempfile.TemporaryDirectory],
+    name: str,
+    content: str,
+) -> Path:
+    """Write a temporary `.sepas` or data file inside `tmpdir`."""
+    base = Path(getattr(tmpdir, "name", tmpdir))
+    target = base / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+def sha256_file(path: Union[str, Path]) -> str:
+    """Compute lowercase hexadecimal SHA-256 digest of a file."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def read_sepc_header(path: Union[str, Path]) -> Dict[str, Any]:
+    """Parse and validate a binary `.sepc` header and payload checksum."""
+    data = Path(path).read_bytes()
+    if len(data) < _SEPC_HEADER_SIZE:
+        raise ValueError(f"Truncated .sepc header ({len(data)} bytes < {_SEPC_HEADER_SIZE})")
+    magic, ver_major, ver_minor, digest_bytes, payload_len = struct.unpack(
+        _SEPC_HEADER_FMT, data[:_SEPC_HEADER_SIZE]
+    )
+    if magic != b"SEPC":
+        raise ValueError(f"Invalid .sepc magic bytes: {magic!r}")
+    expected_total = _SEPC_HEADER_SIZE + payload_len
+    if len(data) < expected_total:
+        actual_payload = len(data) - _SEPC_HEADER_SIZE
+        raise ValueError(
+            f"Truncated .sepc payload: expected {payload_len} bytes, got {actual_payload}"
+        )
+    if len(data) != expected_total:
+        raise ValueError(
+            f"Trailing bytes in .sepc file: expected {expected_total} bytes, got {len(data)}"
+        )
+    body = data[_SEPC_HEADER_SIZE:expected_total]
+    actual_digest = hashlib.sha256(body).digest()
+    if actual_digest != digest_bytes:
+        raise ValueError(
+            f"SHA-256 mismatch in .sepc payload: header={digest_bytes.hex()} actual={actual_digest.hex()}"
+        )
+    return {
+        "magic": magic.decode("ascii"),
+        "version_major": ver_major,
+        "version_minor": ver_minor,
+        "format_version": f"{ver_major}.{ver_minor}",
+        "sha256": digest_bytes.hex(),
+        "payload_length": payload_len,
+        "total_bytes": len(data),
+    }
+
+
+def assert_no_traceback(test_case: Any, text: str) -> None:
+    """Assert that user-facing output contains no raw Python traceback."""
+    test_case.assertNotIn("Traceback (most recent call last):", text)
+
+
+def assert_scientist_diagnostic(
+    test_case: Any,
+    text: str,
+    expected_code: Optional[str] = None,
+) -> None:
+    """Assert Scientist-First diagnostic formatting without raw tracebacks."""
+    assert_no_traceback(test_case, text)
+    test_case.assertRegex(text, r"(ERROR|WARNING)\s+\[SEP\d{3}\]")
+    test_case.assertIn("Suggested fix:", text)
+    if expected_code is not None:
+        test_case.assertIn(f"[{expected_code}]", text)

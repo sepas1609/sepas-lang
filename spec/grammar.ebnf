@@ -1,0 +1,206 @@
+(* ========================================================================== *)
+(* SEPAS v1.0 Formal Unambiguous EBNF Grammar                                 *)
+(* Self-Equilibrating Phenomenon Articulation System                          *)
+(* Zero Von Neumann constructs; layout-sensitive via INDENT/DEDENT tokens.    *)
+(* ========================================================================== *)
+
+program         = { blank_line | comment_line | realm_block | bridge_block } EOF ;
+
+realm_block     = "REALM" IDENT NEWLINE
+                  INDENT { realm_item } DEDENT ;
+
+realm_item      = meta_stmt
+                | draw_stmt
+                | sep_decl
+                | field_section
+                | sway_section
+                | pact_section
+                | conserve_section
+                | pass_section
+                | wall_section
+                | stasis_section
+                | rhythm_section
+                | bridge_section
+                | observe_section
+                | feedback_section
+                | envelope_section
+                | explore_section
+                | scenarios_section
+                | assimilate_section
+                | sensitivity_section
+                | settle_stmt
+                | probe_section
+                | comment_line
+                | blank_line ;
+
+(* --- Provenance & Module Imports --- *)
+meta_stmt       = ( "DOMAIN" | "PROFILE" | "FRAME" | "AUTHOR" | "SOURCE"
+                  | "ASSUMPTION" | "EVIDENCE" ) rest_of_line NEWLINE ;
+
+draw_stmt       = "DRAW" "FROM" module_path [ "AS" IDENT ] NEWLINE ;
+module_path     = IDENT { ( "/" | "." ) IDENT } ;
+
+(* --- Sep Declarations --- *)
+sep_decl        = SEP_GLYPH IDENT
+                  [ "in" unit_expr ]
+                  [ "in" "frame" IDENT ]
+                  { sep_qualifier }
+                  NEWLINE ;
+
+SEP_GLYPH       = "◎" | "@" | "SEP" ;
+
+sep_qualifier   = "sensed" "live" [ value_spec ]
+                | "measured" [ value_spec ]
+                | "fixed" value_spec
+                | "tunable" bound_spec [ "starting" "at" NUMBER [ unit_expr ] ]
+                | "derived" [ value_spec ]
+                | "observed" [ value_spec ]
+                | "around" value_spec
+                | "within" bound_spec
+                | "bounded" "by" bound_spec
+                | "with" NUMBER "percent" "confidence" ;
+
+value_spec      = signed_number [ UNCERT_GLYPH NUMBER ] [ unit_expr ] ;
+bound_spec      = signed_number [ unit_expr ] "to" signed_number [ unit_expr ] ;
+UNCERT_GLYPH    = "±" | "+/-" | "~" ;
+
+(* --- Spatial & Compartmental Fields --- *)
+field_section   = "FIELD" NEWLINE INDENT { field_item } DEDENT ;
+field_item      = FIELD_GLYPH IDENT field_spec NEWLINE ;
+FIELD_GLYPH     = "◫" | "##" ;
+field_spec      = "across" signed_number [ unit_expr ] "to" signed_number [ unit_expr ]
+                  [ "segments" INTEGER ]
+                | "between" IDENT "and" IDENT [ "gradient" IDENT ]
+                | "compartment" [ "volume" signed_number unit_expr ] ;
+
+(* --- Continuous Sways --- *)
+sway_section    = "SWAY" NEWLINE INDENT { sway_item } DEDENT ;
+sway_item       = expr SWAY_GLYPH IDENT { sway_modifier } NEWLINE ;
+SWAY_GLYPH      = "↗" | "~+>" | "↘" | "~->" ;
+
+sway_modifier   = "by" expr
+                | "lagged" NUMBER unit_expr [ ECHO_GLYPH ]
+                | "learned" "from" path_token [ "within" bound_spec ]
+                | "across" IDENT
+                | "source" rest_token ;
+
+ECHO_GLYPH      = "⤺" | "<<~" ;
+
+(* --- Simultaneous Pacts --- *)
+pact_section    = "PACT" NEWLINE INDENT { pact_item } DEDENT ;
+pact_item       = expr PACT_GLYPH expr { pact_modifier } NEWLINE ;
+PACT_GLYPH      = "≡" | "===" | "⇄" | "<=>" ;
+pact_modifier   = "by" expr
+                | "transforms" IDENT "to" IDENT
+                | "source" rest_token ;
+
+(* --- Stoichiometry & Conservation --- *)
+conserve_section = "CONSERVE" NEWLINE INDENT { conserve_item } DEDENT ;
+conserve_item    = "REACTION" chem_side PACT_GLYPH chem_side [ "rate" expr ] NEWLINE
+                 | ( "MASS" | "ENERGY" | "CHARGE" ) expr PACT_GLYPH expr NEWLINE ;
+chem_side        = chem_term { "+" chem_term } ;
+chem_term        = [ NUMBER ] CHEM_FORMULA ;
+
+(* --- Regime Passes --- *)
+pass_section    = "PASS" NEWLINE INDENT { pass_item } DEDENT ;
+pass_item       = condition [ "across" "transition" "width" NUMBER unit_expr ]
+                  PASS_GLYPH IDENT NEWLINE
+                  INDENT { pass_body_stmt } DEDENT ;
+PASS_GLYPH      = "⫶" | "|||" ;
+
+pass_body_stmt  = IDENT pass_verb rest_of_line NEWLINE
+                | sway_item
+                | stasis_item ;
+pass_verb       = "sustains" | "opens" | "closes" | "boosts" | "dampens" | "holds" ;
+
+(* --- Hard Walls --- *)
+wall_section    = "WALL" NEWLINE INDENT { wall_item } DEDENT ;
+wall_item       = WALL_GLYPH condition [ "because" IDENT ] NEWLINE ;
+WALL_GLYPH      = "⊘" | "!!" ;
+
+(* --- Prioritized Stasis --- *)
+stasis_section  = "STASIS" NEWLINE INDENT { stasis_item } DEDENT ;
+stasis_item     = STASIS_GLYPH IDENT stasis_goal [ stasis_priority ] NEWLINE ;
+STASIS_GLYPH    = "✦" | "**" ;
+stasis_goal     = "held" "near" signed_number [ UNCERT_GLYPH NUMBER ] [ unit_expr ]
+                | "held" "below" signed_number [ unit_expr ]
+                | "held" "above" signed_number [ unit_expr ]
+                | "minimized"
+                | "maximized" ;
+stasis_priority = "primary" | "secondary" | "tertiary" | "balanced" "with" NUMBER ;
+
+(* --- Temporal Rhythms & Drift --- *)
+rhythm_section  = "RHYTHM" NEWLINE INDENT { rhythm_item } DEDENT ;
+rhythm_item     = RHYTHM_GLYPH IDENT rhythm_spec NEWLINE ;
+RHYTHM_GLYPH    = "∿" | "~~" ;
+rhythm_spec     = "period" NUMBER unit_expr
+                  [ "amplitude" NUMBER [ unit_expr ] ]
+                  [ "baseline" signed_number [ unit_expr ] ]
+                  [ "phase" signed_number [ unit_expr ] ]
+                | "drift" signed_number [ unit_expr ] ;
+
+(* --- Cross-Realm Bridges --- *)
+bridge_section  = "BRIDGE" NEWLINE INDENT { bridge_item } DEDENT ;
+bridge_block    = bridge_section ;
+bridge_item     = qual_ident BRIDGE_GLYPH qual_ident [ "by" expr ] NEWLINE ;
+BRIDGE_GLYPH    = "⇌" | "<>" ;
+qual_ident      = IDENT [ "." IDENT ] ;
+
+(* --- Declarative Probes --- *)
+probe_section   = "PROBE" IDENT NEWLINE INDENT { probe_stmt } DEDENT ;
+probe_stmt      = "WHAT" "IF" IDENT "is" signed_number [ unit_expr ] NEWLINE
+                | "EXPECT" ( condition | "no" "wall" "violated" | "strain" ) NEWLINE ;
+
+(* --- Conditions & Mathematical Expressions --- *)
+condition       = expr ( "below" | "above" | "at" "least" | "at" "most" | "near" )
+                  expr [ unit_expr ] ;
+
+expr            = add_expr ;
+add_expr        = mul_expr { ( "+" | "-" ) mul_expr } ;
+mul_expr        = pow_expr { ( "*" | "/" ) pow_expr } ;
+pow_expr        = unary_expr [ "^" unary_expr ] ;
+unary_expr      = [ "-" ] primary ;
+primary         = NUMBER [ unit_expr ]
+                | qual_ident [ "(" expr { "," expr } ")" ]
+                | "(" expr ")" ;
+
+(* --- v2.0 Spectrum Extensions --- *)
+observe_section     = "OBSERVE" NEWLINE INDENT { observe_item } DEDENT ;
+observe_item        = [ "◉" | "(?)" ] IDENT [ "in" unit_expr ] [ PACT_GLYPH ]
+                      ( "GRADIENT" "OF" IDENT | "FLUX" "ACROSS" IDENT | expr ) NEWLINE ;
+
+feedback_section    = "FEEDBACK" NEWLINE INDENT { feedback_item } DEDENT ;
+feedback_item       = [ "⟳" | "<~>" ] IDENT [ "regulates" ] IDENT [ "toward" ]
+                      signed_number [ unit_expr ] [ "gain" signed_number ] NEWLINE ;
+
+envelope_section    = "ENVELOPE" NEWLINE INDENT { envelope_item } DEDENT ;
+envelope_item       = [ "⬡" | "<<>>" ] IDENT [ "holds" | "on" ] IDENT
+                      ( "within" | "between" ) signed_number [ unit_expr ]
+                      ( "to" | "and" ) signed_number [ unit_expr ] NEWLINE ;
+
+explore_section     = "EXPLORE" NEWLINE INDENT { explore_item } DEDENT ;
+explore_item        = [ "◇" | "*?*" ] IDENT ( "⇢" | "-->" )
+                      signed_number [ unit_expr ] "to" signed_number [ unit_expr ]
+                      ( "in" INTEGER [ "steps" ] | "on" "grid" "of" INTEGER ) NEWLINE
+                    | [ "◉" | "(?)" ] "report" IDENT { ( "and" | "," ) IDENT } NEWLINE ;
+
+scenarios_section   = "SCENARIOS" NEWLINE INDENT { scenario_item } DEDENT ;
+scenario_item       = IDENT { IDENT signed_number [ unit_expr ] } NEWLINE ;
+
+assimilate_section  = "ASSIMILATE" NEWLINE INDENT { assimilate_item } DEDENT ;
+assimilate_item     = [ "◉" | "(?)" ] IDENT ( "≋" | "~~=" ) IDENT
+                      "from" path_token [ "window" INTEGER [ "samples" ] ]
+                      [ "decay" signed_number [ unit_expr ] ] NEWLINE ;
+
+sensitivity_section = "SENSITIVITY" NEWLINE INDENT { sensitivity_item } DEDENT ;
+sensitivity_item    = [ "◇" | "*?*" ] "of" IDENT "to" IDENT { ( "and" | "," ) IDENT } NEWLINE ;
+
+settle_stmt         = "SETTLE" [ "over" "horizon" NUMBER unit_expr ]
+                      [ "every" NUMBER unit_expr ]
+                      [ "settle" "tolerance" ( NUMBER | "strict" | "balanced" | "fast" ) ] NEWLINE ;
+
+(* --- Natural-Language Unit Expressions --- *)
+unit_expr       = unit_atom { ( "per" | "/" | "*" ) unit_atom } ;
+unit_atom       = UNIT_WORD [ INTEGER | "^" INTEGER ] ;
+
+signed_number   = [ "-" ] NUMBER ;

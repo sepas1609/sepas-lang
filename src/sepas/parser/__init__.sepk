@@ -1,0 +1,1636 @@
+"""SEPAS Parser: Lossless CST + clean AST with full single-pass error recovery."""
+
+from __future__ import annotations
+
+import re
+from typing import List, Optional, Tuple
+
+from sepas.diagnostics import DiagnosticBag, SourceSpan
+from sepas.lexer import Token, TokenKind, tokenize
+from sepas.parser.ast_nodes import (
+    AssimilateDecl,
+    BinaryExpr,
+    BridgeDecl,
+    CallExpr,
+    Condition,
+    ConserveDecl,
+    CSTLine,
+    DrawDecl,
+    EnvelopeDecl,
+    ExploreAxisDecl,
+    ExploreDecl,
+    Expr,
+    FeedbackDecl,
+    FieldDecl,
+    IdentExpr,
+    NumberExpr,
+    ObserveDecl,
+    PactDecl,
+    ParetoDecl,
+    PassAction,
+    PassDecl,
+    ProbeDecl,
+    Program,
+    RealmDecl,
+    RhythmDecl,
+    ScenarioDecl,
+    SensitivityDecl,
+    SepDecl,
+    SettleConfigDecl,
+    StasisDecl,
+    SwayDecl,
+    UnaryExpr,
+    WallDecl,
+)
+from sepas.units import is_unit_word
+
+_META_KEYS = {"DOMAIN", "PROFILE", "FRAME", "AUTHOR", "SOURCE", "ASSUMPTION", "EVIDENCE"}
+_SECTION_KEYS = {
+    "FIELD", "SWAY", "PACT", "CONSERVE", "PASS", "WALL", "STASIS", "RHYTHM",
+    "BRIDGE", "PROBE", "OBSERVE", "FEEDBACK", "ENVELOPE",
+    "EXPLORE", "SCENARIOS", "ASSIMILATE", "SENSITIVITY", "SETTLE",
+}
+_COND_WORDS = {"below", "above", "near"}
+_SEP_STOP_WORDS = {
+    "sensed", "measured", "fixed", "tunable", "derived", "observed",
+    "around", "within", "bounded", "with", "in", "to", "starting",
+    "because", "by", "lagged", "learned", "across", "primary",
+    "secondary", "tertiary", "balanced", "transforms", "source",
+    "rate", "period", "amplitude", "baseline", "phase", "drift",
+    "segments", "between", "and", "gradient", "compartment", "volume",
+    "held", "minimized", "maximized", "below", "above", "at", "near",
+    "is", "expect", "what", "correlated", "public", "private",
+    "window", "decay", "from", "samples", "grid", "steps", "report",
+    "horizon", "every", "settle", "tolerance", "uniform", "triangular",
+    "lognormal", "normal", "using", "scenario", "confidence",
+    "weight", "pareto", "frontier", "on", "points", "of",
+}
+
+
+class Parser:
+    """Recursive-descent SEPAS parser with multi-error recovery."""
+
+    def __init__(self, tokens: List[Token], source: str, filename: str, diagnostics: DiagnosticBag) -> None:
+        self.tokens = [t for t in tokens if t.kind != TokenKind.COMMENT]
+        self.all_tokens = tokens
+        self.source = source
+        self.filename = filename
+        self.diags = diagnostics
+        self.pos = 0
+
+    def _cur(self) -> Token:
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos]
+        return self.tokens[-1]
+
+    def _peek(self, offset: int = 1) -> Token:
+        idx = self.pos + offset
+        if 0 <= idx < len(self.tokens):
+            return self.tokens[idx]
+        return self.tokens[-1]
+
+    def _advance(self) -> Token:
+        tok = self._cur()
+        if self.pos < len(self.tokens) - 1:
+            self.pos += 1
+        return tok
+
+    def _at(self, kind: TokenKind) -> bool:
+        return self._cur().kind == kind
+
+    def _at_word(self, word: str) -> bool:
+        tok = self._cur()
+        return tok.kind == TokenKind.IDENT and tok.text.lower() == word.lower()
+
+    def _skip_newlines(self) -> None:
+        while self._at(TokenKind.NEWLINE):
+            self._advance()
+
+    def _skip_to_next_line(self) -> None:
+        while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+            self._advance()
+        if self._at(TokenKind.NEWLINE):
+            self._advance()
+
+    def _build_cst(self) -> List[CSTLine]:
+        cst: List[CSTLine] = []
+        for idx, raw in enumerate(self.source.splitlines(), start=1):
+            stripped = raw.lstrip(" ")
+            indent = len(raw) - len(stripped)
+            is_blank = len(stripped) == 0
+            is_comment = stripped.startswith("--") or (stripped.startswith("#") and not stripped.startswith("##"))
+            cst.append(CSTLine(idx, raw, indent, is_blank, is_comment))
+        return cst
+
+    def parse_program(self) -> Program:
+        prog = Program(filename=self.filename, cst_lines=self._build_cst(), raw_source=self.source)
+        self._skip_newlines()
+        while not self._at(TokenKind.EOF):
+            if self._at_word("REALM"):
+                realm = self._parse_realm()
+                if realm is not None:
+                    prog.realms.append(realm)
+            elif self._at_word("BRIDGE"):
+                prog.bridges.extend(self._parse_bridge_section())
+            elif self._at(TokenKind.DEDENT) or self._at(TokenKind.INDENT):
+                self._advance()
+            else:
+                tok = self._cur()
+                self.diags.error(
+                    code="SEP101",
+                    title="Expected a REALM declaration",
+                    message=f"Found '{tok.text}' at the top level of the file outside any REALM or BRIDGE block.",
+                    span=tok.span,
+                    suggestion="Start your scientific model with 'REALM <Realm_Name>' and indent its contents underneath.",
+                )
+                self._skip_to_next_line()
+            self._skip_newlines()
+        return prog
+
+    # ------------------------------------------------------------------
+    # REALM
+    # ------------------------------------------------------------------
+
+    def _parse_realm(self) -> Optional[RealmDecl]:
+        start_tok = self._advance()  # REALM
+        if not self._at(TokenKind.IDENT):
+            self.diags.error(
+                code="SEP102",
+                title="Missing REALM name",
+                message="Every REALM header must be followed by a clear scientific name (e.g., Lunar_Greenhouse_Dome).",
+                span=self._cur().span,
+                suggestion="Add a name right after REALM, such as 'REALM My_System'.",
+            )
+            self._skip_to_next_line()
+            return None
+
+        name_tok = self._advance()
+        realm = RealmDecl(name=name_tok.text, span=start_tok.span)
+        self._skip_to_next_line()
+        self._skip_newlines()
+
+        if not self._at(TokenKind.INDENT):
+            self.diags.error(
+                code="SEP103",
+                title=f"Empty or unindented REALM '{realm.name}'",
+                message="Statements inside a REALM must be indented under the REALM header.",
+                span=name_tok.span,
+                suggestion="Indent Seps (◎), SWAY, PACT, WALL, and STASIS blocks by 2 spaces under the REALM line.",
+            )
+            return realm
+
+        self._advance()  # INDENT
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            tok = self._cur()
+            if tok.kind == TokenKind.SEP:
+                sep = self._parse_sep()
+                if sep:
+                    realm.seps.append(sep)
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() in {"PUBLIC", "PRIVATE"}:
+                vis = self._advance().text.lower()
+                if self._at(TokenKind.SEP):
+                    sep = self._parse_sep()
+                    if sep:
+                        sep.visibility = vis
+                        realm.seps.append(sep)
+                else:
+                    self._skip_to_next_line()
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() in _META_KEYS:
+                key = self._advance().text.upper()
+                val = self._read_rest_of_line()
+                realm.metadata[key] = val
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "DRAW":
+                draw = self._parse_draw()
+                if draw:
+                    realm.draws.append(draw)
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "FIELD":
+                realm.fields.extend(self._parse_field_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "SWAY":
+                realm.sways.extend(self._parse_sway_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "PACT":
+                realm.pacts.extend(self._parse_pact_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "CONSERVE":
+                realm.conserves.extend(self._parse_conserve_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "PASS":
+                realm.passes.extend(self._parse_pass_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "WALL":
+                realm.walls.extend(self._parse_wall_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "STASIS":
+                st_items, pareto_cfg = self._parse_stasis_and_pareto()
+                realm.stases.extend(st_items)
+                if pareto_cfg is not None:
+                    realm.pareto = pareto_cfg
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "RHYTHM":
+                realm.rhythms.extend(self._parse_rhythm_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "BRIDGE":
+                realm.bridges.extend(self._parse_bridge_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "PROBE":
+                probe = self._parse_probe_section()
+                if probe:
+                    realm.probes.append(probe)
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "OBSERVE":
+                realm.observes.extend(self._parse_observe_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "FEEDBACK":
+                realm.feedbacks.extend(self._parse_feedback_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "ENVELOPE":
+                realm.envelopes.extend(self._parse_envelope_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "EXPLORE":
+                exp = self._parse_explore_section()
+                if exp:
+                    realm.explores.append(exp)
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "SCENARIOS":
+                realm.scenarios.extend(self._parse_scenarios_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "ASSIMILATE":
+                realm.assimilations.extend(self._parse_assimilate_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "SENSITIVITY":
+                realm.sensitivities.extend(self._parse_sensitivity_section())
+            elif tok.kind == TokenKind.IDENT and tok.text.upper() == "SETTLE":
+                realm.settle_config = self._parse_settle_config()
+            else:
+                self.diags.error(
+                    code="SEP104",
+                    title=f"Unexpected statement '{tok.text}' inside REALM '{realm.name}'",
+                    message=f"Expected a Sep declaration (◎ / @), metadata header, or section (SWAY, PACT, CONSERVE, PASS, WALL, STASIS, FIELD, RHYTHM, BRIDGE, PROBE).",
+                    span=tok.span,
+                    suggestion="Check spelling or place this statement inside the appropriate section.",
+                )
+                self._skip_to_next_line()
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return realm
+
+    def _read_rest_of_line(self) -> str:
+        parts: List[str] = []
+        while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+            parts.append(self._advance().text)
+        if self._at(TokenKind.NEWLINE):
+            self._advance()
+        return " ".join(parts).strip()
+
+    def _parse_draw(self) -> Optional[DrawDecl]:
+        start = self._advance()  # DRAW
+        if not self._at_word("FROM"):
+            self.diags.error(
+                code="SEP105",
+                title="Expected 'FROM' after 'DRAW'",
+                message="Library imports use the form 'DRAW FROM std/astro'.",
+                span=self._cur().span,
+                suggestion="Write 'DRAW FROM <library_path>'.",
+            )
+            self._skip_to_next_line()
+            return None
+        self._advance()  # FROM
+        path_tok = self._advance()
+        alias: Optional[str] = None
+        if self._at_word("AS"):
+            self._advance()
+            if self._at(TokenKind.IDENT):
+                alias = self._advance().text
+        self._skip_to_next_line()
+        return DrawDecl(module_path=path_tok.text, alias=alias, span=start.span)
+
+    # ------------------------------------------------------------------
+    # SEP Declaration
+    # ------------------------------------------------------------------
+
+    def _parse_signed_number(self) -> Optional[float]:
+        sign = 1.0
+        if self._at(TokenKind.MINUS):
+            sign = -1.0
+            self._advance()
+        if self._at(TokenKind.NUMBER):
+            return sign * float(self._advance().text)
+        return None
+
+    def _parse_unit_phrase(self) -> Optional[str]:
+        parts: List[str] = []
+        while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+            tok = self._cur()
+            if tok.kind == TokenKind.IDENT:
+                low = tok.text.lower()
+                if low in _SEP_STOP_WORDS:
+                    break
+                if low == "frame":
+                    break
+                if is_unit_word(tok.text):
+                    parts.append(self._advance().text)
+                    # Optional integer exponent like m ^ 2 or m 2
+                    if self._at(TokenKind.CARET):
+                        self._advance()
+                        neg = "-" if self._at(TokenKind.MINUS) else ""
+                        if neg:
+                            self._advance()
+                        if self._at(TokenKind.NUMBER):
+                            parts[-1] = f"{parts[-1]}^{neg}{self._advance().text}"
+                    continue
+                break
+            elif tok.kind == TokenKind.SLASH and parts:
+                self._advance()
+                parts.append("per")
+            elif tok.kind == TokenKind.STAR and parts:
+                self._advance()
+                parts.append("*")
+            else:
+                break
+        return " ".join(parts) if parts else None
+
+    def _parse_value_with_uncertainty(self) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+        val = self._parse_signed_number()
+        if val is None:
+            return None, None, None
+        unc: Optional[float] = None
+        if self._at(TokenKind.UNCERT):
+            self._advance()
+            unc = self._parse_signed_number()
+        unit = self._parse_unit_phrase()
+        return val, unc, unit
+
+    def _parse_sep(self) -> Optional[SepDecl]:
+        start = self._advance()  # ◎ / @ / SEP
+        if not self._at(TokenKind.IDENT):
+            self.diags.error(
+                code="SEP106",
+                title="Missing Sep name",
+                message="Every Sep (◎) must have a descriptive scientific name.",
+                span=self._cur().span,
+                suggestion="Provide a name like '◎ Cabin_Oxygen in percent sensed live'.",
+            )
+            self._skip_to_next_line()
+            return None
+
+        name = self._advance().text
+        sep = SepDecl(name=name, span=start.span)
+
+        while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+            if self._at_word("in"):
+                self._advance()
+                if self._at_word("frame"):
+                    self._advance()
+                    if self._at(TokenKind.IDENT):
+                        sep.frame = self._advance().text
+                else:
+                    u = self._parse_unit_phrase()
+                    if u:
+                        sep.unit_text = u
+            elif self._at_word("sensed"):
+                self._advance()
+                if self._at_word("live"):
+                    self._advance()
+                sep.mode = "sensed_live"
+                if self._at(TokenKind.NUMBER) or self._at(TokenKind.MINUS):
+                    val, unc, _ = self._parse_value_with_uncertainty()
+                    sep.nominal = val
+                    if unc is not None:
+                        sep.uncertainty = unc
+            elif self._at_word("measured"):
+                self._advance()
+                sep.mode = "measured"
+                if self._at(TokenKind.NUMBER) or self._at(TokenKind.MINUS):
+                    val, unc, _ = self._parse_value_with_uncertainty()
+                    sep.nominal = val
+                    if unc is not None:
+                        sep.uncertainty = unc
+            elif self._at_word("fixed"):
+                self._advance()
+                sep.mode = "fixed"
+                val, unc, _ = self._parse_value_with_uncertainty()
+                sep.nominal = val
+                if unc is not None:
+                    sep.uncertainty = unc
+            elif self._at_word("derived"):
+                self._advance()
+                sep.mode = "derived"
+                if self._at(TokenKind.NUMBER) or self._at(TokenKind.MINUS):
+                    val, unc, _ = self._parse_value_with_uncertainty()
+                    sep.nominal = val
+                    if unc is not None:
+                        sep.uncertainty = unc
+            elif self._at_word("observed"):
+                self._advance()
+                sep.mode = "observed"
+            elif self._at_word("tunable"):
+                self._advance()
+                sep.mode = "tunable"
+                lo = self._parse_signed_number()
+                self._parse_unit_phrase()
+                if self._at_word("to"):
+                    self._advance()
+                hi = self._parse_signed_number()
+                self._parse_unit_phrase()
+                sep.low = lo
+                sep.high = hi
+                if self._at_word("starting"):
+                    self._advance()
+                    if self._at_word("at"):
+                        self._advance()
+                    sep.start_value = self._parse_signed_number()
+                    self._parse_unit_phrase()
+            elif self._at_word("around"):
+                self._advance()
+                val, unc, _ = self._parse_value_with_uncertainty()
+                sep.nominal = val
+                if unc is not None:
+                    sep.uncertainty = unc
+                if sep.mode == "observed":
+                    sep.mode = "measured"
+            elif self._at_word("within") or self._at_word("bounded"):
+                if self._at_word("bounded"):
+                    self._advance()
+                    if self._at_word("by"):
+                        self._advance()
+                else:
+                    self._advance()
+                lo = self._parse_signed_number()
+                self._parse_unit_phrase()
+                if self._at_word("to"):
+                    self._advance()
+                hi = self._parse_signed_number()
+                self._parse_unit_phrase()
+                sep.low = lo
+                sep.high = hi
+            elif self._at_word("with"):
+                self._advance()
+                pct = self._parse_signed_number()
+                if self._at_word("percent"):
+                    self._advance()
+                if self._at_word("confidence"):
+                    self._advance()
+                sep.confidence_percent = pct
+            elif self._at_word("correlated"):
+                self._advance()
+                if self._at_word("with"):
+                    self._advance()
+                if self._at(TokenKind.IDENT):
+                    sep.correlated_with = self._advance().text
+                rho = self._parse_signed_number()
+                if rho is not None:
+                    sep.correlation = rho
+            elif self._at_word("public") or self._at_word("private"):
+                sep.visibility = self._advance().text.lower()
+            elif self._at_word("uniform") or self._at_word("triangular") or self._at_word("lognormal") or self._at_word("normal"):
+                sep.distribution = self._advance().text.lower()
+            else:
+                # Consume unknown trailing token gently with diagnostic
+                bad = self._advance()
+                self.diags.warning(
+                    code="SEP107",
+                    title=f"Unrecognized qualifier '{bad.text}' on Sep '{name}'",
+                    message=f"Could not interpret '{bad.text}' in the declaration of '{name}'.",
+                    span=bad.span,
+                    suggestion="Use qualifiers like 'in <unit>', 'sensed live', 'tunable A to B', 'around X ± Y', or 'fixed X'.",
+                )
+        if self._at(TokenKind.NEWLINE):
+            self._advance()
+        return sep
+
+    # ------------------------------------------------------------------
+    # Expressions & Conditions
+    # ------------------------------------------------------------------
+
+    def _parse_expr(self) -> Expr:
+        return self._parse_add()
+
+    def _parse_add(self) -> Expr:
+        left = self._parse_mul()
+        while self._at(TokenKind.PLUS) or self._at(TokenKind.MINUS):
+            op_tok = self._advance()
+            right = self._parse_mul()
+            left = BinaryExpr(op=op_tok.text, left=left, right=right, span=op_tok.span)
+        return left
+
+    def _parse_mul(self) -> Expr:
+        left = self._parse_pow()
+        while self._at(TokenKind.STAR) or self._at(TokenKind.SLASH):
+            op_tok = self._advance()
+            right = self._parse_pow()
+            left = BinaryExpr(op=op_tok.text, left=left, right=right, span=op_tok.span)
+        return left
+
+    def _parse_pow(self) -> Expr:
+        left = self._parse_unary()
+        if self._at(TokenKind.CARET):
+            op_tok = self._advance()
+            right = self._parse_unary()
+            return BinaryExpr(op="^", left=left, right=right, span=op_tok.span)
+        return left
+
+    def _parse_unary(self) -> Expr:
+        if self._at(TokenKind.MINUS):
+            op_tok = self._advance()
+            return UnaryExpr(op="-", operand=self._parse_unary(), span=op_tok.span)
+        return self._parse_primary()
+
+    def _parse_primary(self) -> Expr:
+        tok = self._cur()
+        if tok.kind == TokenKind.NUMBER:
+            self._advance()
+            unit_text = self._parse_unit_phrase()
+            return NumberExpr(value=float(tok.text), unit_text=unit_text, span=tok.span)
+        if tok.kind == TokenKind.IDENT:
+            self._advance()
+            # Qualified name Realm.Sep
+            if self._at(TokenKind.DOT):
+                self._advance()
+                sub = self._advance()
+                return IdentExpr(name=sub.text, realm_prefix=tok.text, span=tok.span)
+            # Function call e.g. exp(x), sqrt(x), log(x)
+            if self._at(TokenKind.LPAREN):
+                self._advance()
+                args: List[Expr] = []
+                if not self._at(TokenKind.RPAREN):
+                    args.append(self._parse_expr())
+                    while self._at(TokenKind.COMMA):
+                        self._advance()
+                        args.append(self._parse_expr())
+                if self._at(TokenKind.RPAREN):
+                    self._advance()
+                return CallExpr(func=tok.text, args=args, span=tok.span)
+            return IdentExpr(name=tok.text, span=tok.span)
+        if tok.kind == TokenKind.LPAREN:
+            self._advance()
+            inner = self._parse_expr()
+            if self._at(TokenKind.RPAREN):
+                self._advance()
+            return inner
+        self.diags.error(
+            code="SEP108",
+            title="Expected a quantity or number",
+            message=f"Expected a Sep name or numeric quantity, but found '{tok.text}'.",
+            span=tok.span,
+            suggestion="Write a Sep name (e.g., Cabin_Oxygen) or a number with units (e.g., 21.0 percent).",
+        )
+        self._advance()
+        return NumberExpr(value=0.0, span=tok.span)
+
+    def _parse_condition(self) -> Optional[Condition]:
+        start_span = self._cur().span
+        left = self._parse_expr()
+        op: Optional[str] = None
+        if self._at_word("below"):
+            self._advance()
+            op = "below"
+        elif self._at_word("above"):
+            self._advance()
+            op = "above"
+        elif self._at_word("near"):
+            self._advance()
+            op = "near"
+        elif self._at_word("at"):
+            self._advance()
+            if self._at_word("least"):
+                self._advance()
+                op = "at least"
+            elif self._at_word("most"):
+                self._advance()
+                op = "at most"
+        if op is None:
+            self.diags.error(
+                code="SEP109",
+                title="Missing comparison phrase in condition",
+                message="Conditions must use natural scientific comparisons: 'below', 'above', 'at least', 'at most', or 'near'.",
+                span=self._cur().span,
+                suggestion="Example: 'Cabin_Oxygen below 19.5 percent'.",
+            )
+            return None
+        right = self._parse_expr()
+        unit_text = right.unit_text if isinstance(right, NumberExpr) else self._parse_unit_phrase()
+        return Condition(left=left, op=op, right=right, unit_text=unit_text, span=start_span)
+
+    # ------------------------------------------------------------------
+    # Section Parsers
+    # ------------------------------------------------------------------
+
+    def _enter_section(self, name: str) -> bool:
+        header = self._advance()
+        self._skip_to_next_line()
+        self._skip_newlines()
+        if not self._at(TokenKind.INDENT):
+            self.diags.warning(
+                code="SEP110",
+                title=f"Empty {name} section",
+                message=f"The {name} section has no indented statements underneath it.",
+                span=header.span,
+                suggestion=f"Indent statements under {name} or remove the empty header.",
+            )
+            return False
+        self._advance()
+        return True
+
+    def _parse_field_section(self) -> List[FieldDecl]:
+        items: List[FieldDecl] = []
+        if not self._enter_section("FIELD"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur()
+            if self._at(TokenKind.FIELD):
+                self._advance()
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            fname = self._advance().text
+            fdecl = FieldDecl(name=fname, kind="continuum", span=start.span)
+            while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                if self._at_word("across"):
+                    self._advance()
+                    fdecl.kind = "continuum"
+                    first_num = self._parse_signed_number()
+                    first_u = self._parse_unit_phrase()
+                    if self._at_word("to"):
+                        self._advance()
+                        fdecl.low = first_num
+                        fdecl.high = self._parse_signed_number()
+                        fdecl.unit_text = self._parse_unit_phrase() or first_u
+                    elif self._at_word("by"):
+                        self._advance()
+                        fdecl.low = 0.0
+                        fdecl.high = first_num
+                        fdecl.length_y = self._parse_signed_number()
+                        fdecl.unit_text = self._parse_unit_phrase() or first_u
+                    else:
+                        fdecl.low = 0.0
+                        fdecl.high = first_num
+                        fdecl.unit_text = first_u
+                elif self._at_word("segments"):
+                    self._advance()
+                    seg = self._parse_signed_number()
+                    if seg is not None:
+                        fdecl.segments = max(1, int(seg))
+                elif self._at_word("grid"):
+                    self._advance()
+                    nx = self._parse_signed_number()
+                    if nx is not None:
+                        fdecl.segments = max(1, int(nx))
+                    if self._at_word("by"):
+                        self._advance()
+                        ny = self._parse_signed_number()
+                        if ny is not None:
+                            fdecl.segments_y = max(1, int(ny))
+                elif self._at_word("between"):
+                    self._advance()
+                    fdecl.kind = "barrier"
+                    a = self._advance().text
+                    if self._at_word("and"):
+                        self._advance()
+                    b = self._advance().text
+                    fdecl.between = (a, b)
+                elif self._at_word("gradient"):
+                    self._advance()
+                    fdecl.gradient_kind = self._advance().text
+                elif self._at_word("compartment"):
+                    self._advance()
+                    fdecl.kind = "compartment"
+                elif self._at_word("volume"):
+                    self._advance()
+                    fdecl.volume = self._parse_signed_number()
+                    fdecl.unit_text = self._parse_unit_phrase()
+                else:
+                    self._advance()
+            if self._at(TokenKind.NEWLINE):
+                self._advance()
+            items.append(fdecl)
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_sway_section(self) -> List[SwayDecl]:
+        items: List[SwayDecl] = []
+        if not self._enter_section("SWAY"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            src_expr = self._parse_expr()
+            if self._at(TokenKind.SWAY_POS):
+                direction = "positive"
+                self._advance()
+            elif self._at(TokenKind.SWAY_NEG):
+                direction = "negative"
+                self._advance()
+            else:
+                self.diags.error(
+                    code="SEP111",
+                    title="Missing Sway arrow (↗ or ↘)",
+                    message="Every SWAY statement must connect a driving expression to a target Sep using ↗ (~+>) or ↘ (~->).",
+                    span=self._cur().span,
+                    suggestion="Example: 'Solar_Flux ↗ Algae_Biomass' or 'Vent_Valve ~-> Crew_Exhale_CO2'.",
+                )
+                self._skip_to_next_line()
+                continue
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            target = self._advance().text
+            sway = SwayDecl(source=src_expr, direction=direction, target=target, span=start)
+            while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                if self._at_word("by"):
+                    self._advance()
+                    sway.strength = self._parse_expr()
+                elif self._at_word("lagged"):
+                    self._advance()
+                    sway.lag_value = self._parse_signed_number()
+                    sway.lag_unit = self._parse_unit_phrase()
+                    if self._at(TokenKind.ECHO):
+                        self._advance()
+                elif self._at(TokenKind.ECHO):
+                    self._advance()
+                elif self._at_word("learned"):
+                    self._advance()
+                    if self._at_word("from"):
+                        self._advance()
+                    sway.learned_from = self._advance().text
+                    if self._at_word("within"):
+                        self._advance()
+                        lo = self._parse_signed_number()
+                        self._parse_unit_phrase()
+                        if self._at_word("to"):
+                            self._advance()
+                        hi = self._parse_signed_number()
+                        self._parse_unit_phrase()
+                        if lo is not None and hi is not None:
+                            sway.learned_bounds = (lo, hi)
+                elif self._at_word("across"):
+                    self._advance()
+                    sway.across_field = self._advance().text
+                elif self._at_word("source"):
+                    self._advance()
+                    sway.source_ref = self._advance().text
+                else:
+                    self._advance()
+            if self._at(TokenKind.NEWLINE):
+                self._advance()
+            items.append(sway)
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_pact_section(self) -> List[PactDecl]:
+        items: List[PactDecl] = []
+        if not self._enter_section("PACT"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            lhs = self._parse_expr()
+            if self._at(TokenKind.PACT_ID):
+                kind = "identity"
+                self._advance()
+            elif self._at(TokenKind.PACT_BIDIR):
+                kind = "bidirectional"
+                self._advance()
+            else:
+                self.diags.error(
+                    code="SEP112",
+                    title="Missing Pact glyph (≡ or ⇄)",
+                    message="Every PACT must connect two expressions with ≡ (===) for identity or ⇄ (<=>) for bidirectional equilibrium.",
+                    span=self._cur().span,
+                    suggestion="Use '≡' (or '===') for algebraic identity, or '⇄' (or '<=>') for exchange laws.",
+                )
+                self._skip_to_next_line()
+                continue
+            rhs = self._parse_expr()
+            pact = PactDecl(lhs=lhs, kind=kind, rhs=rhs, span=start)
+            while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                if self._at_word("by"):
+                    self._advance()
+                    pact.by_expr = self._parse_expr()
+                elif self._at_word("transforms"):
+                    self._advance()
+                    fa = self._advance().text
+                    if self._at_word("to"):
+                        self._advance()
+                    fb = self._advance().text
+                    pact.transforms = (fa, fb)
+                elif self._at_word("source"):
+                    self._advance()
+                    pact.source_ref = self._advance().text
+                else:
+                    self._advance()
+            if self._at(TokenKind.NEWLINE):
+                self._advance()
+            items.append(pact)
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_chem_side(self) -> List[Tuple[float, str]]:
+        terms: List[Tuple[float, str]] = []
+        while not self._at(TokenKind.PACT_BIDIR) and not self._at(TokenKind.PACT_ID) and not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF):
+            if self._at_word("rate"):
+                break
+            coeff = 1.0
+            if self._at(TokenKind.NUMBER):
+                coeff = float(self._advance().text)
+            if self._at(TokenKind.IDENT):
+                formula = self._advance().text
+                terms.append((coeff, formula))
+            if self._at(TokenKind.PLUS):
+                self._advance()
+            else:
+                break
+        return terms
+
+    def _parse_conserve_section(self) -> List[ConserveDecl]:
+        items: List[ConserveDecl] = []
+        if not self._enter_section("CONSERVE"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            kind = self._advance().text.upper()
+            if kind == "REACTION":
+                lhs_sp = self._parse_chem_side()
+                if self._at(TokenKind.PACT_BIDIR) or self._at(TokenKind.PACT_ID):
+                    self._advance()
+                rhs_sp = self._parse_chem_side()
+                rate_expr: Optional[Expr] = None
+                if self._at_word("rate"):
+                    self._advance()
+                    rate_expr = self._parse_expr()
+                self._skip_to_next_line()
+                items.append(ConserveDecl(kind="REACTION", lhs_species=lhs_sp, rhs_species=rhs_sp, rate_expr=rate_expr, span=start))
+            elif kind in {"MASS", "ENERGY", "CHARGE"}:
+                lhs_e = self._parse_expr()
+                if self._at(TokenKind.PACT_ID) or self._at(TokenKind.PACT_BIDIR):
+                    self._advance()
+                rhs_e = self._parse_expr()
+                self._skip_to_next_line()
+                items.append(ConserveDecl(kind=kind, lhs_expr=lhs_e, rhs_expr=rhs_e, span=start))
+            else:
+                self.diags.error(
+                    code="SEP113",
+                    title=f"Unknown conservation law '{kind}'",
+                    message="CONSERVE blocks support REACTION, MASS, ENERGY, and CHARGE laws.",
+                    span=start,
+                    suggestion="Start the line with REACTION, MASS, ENERGY, or CHARGE.",
+                )
+                self._skip_to_next_line()
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_pass_section(self) -> List[PassDecl]:
+        items: List[PassDecl] = []
+        if not self._enter_section("PASS"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            cond = self._parse_condition()
+            if cond is None:
+                self._skip_to_next_line()
+                continue
+            twidth: Optional[float] = None
+            tunit: Optional[str] = None
+            if self._at_word("across"):
+                self._advance()
+                if self._at_word("transition"):
+                    self._advance()
+                if self._at_word("width"):
+                    self._advance()
+                twidth = self._parse_signed_number()
+                tunit = self._parse_unit_phrase()
+            if self._at(TokenKind.PASS):
+                self._advance()
+            else:
+                self.diags.error(
+                    code="SEP114",
+                    title="Missing Pass glyph (⫶ or |||)",
+                    message="Separate the regime condition from the regime name using ⫶ (or |||).",
+                    span=self._cur().span,
+                    suggestion="Example: 'Solar_Flux below 50 watts per m2  ⫶  Lunar_Night'.",
+                )
+                self._skip_to_next_line()
+                continue
+            rname = self._advance().text if self._at(TokenKind.IDENT) else "Unnamed_Regime"
+            self._skip_to_next_line()
+            self._skip_newlines()
+            pdecl = PassDecl(
+                condition=cond,
+                regime_name=rname,
+                transition_width=twidth,
+                transition_unit=tunit,
+                span=start,
+            )
+            if self._at(TokenKind.INDENT):
+                self._advance()
+                while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+                    self._skip_newlines()
+                    if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                        break
+                    aspan = self._cur().span
+                    actor = self._advance().text
+                    verb = self._advance().text if not self._at(TokenKind.NEWLINE) else ""
+                    rest = self._read_rest_of_line()
+                    pdecl.actions.append(PassAction(actor=actor, verb=verb, target_text=rest, span=aspan))
+                if self._at(TokenKind.DEDENT):
+                    self._advance()
+            items.append(pdecl)
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_wall_section(self) -> List[WallDecl]:
+        items: List[WallDecl] = []
+        if not self._enter_section("WALL"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at(TokenKind.WALL):
+                self._advance()
+            cond = self._parse_condition()
+            if cond is None:
+                self._skip_to_next_line()
+                continue
+            reason: Optional[str] = None
+            if self._at_word("because"):
+                self._advance()
+                reason = self._read_rest_of_line()
+            else:
+                self._skip_to_next_line()
+            items.append(WallDecl(condition=cond, reason=reason, span=start))
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_stasis_section(self) -> List[StasisDecl]:
+        items: List[StasisDecl] = []
+        if not self._enter_section("STASIS"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at(TokenKind.STASIS):
+                self._advance()
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            target = self._advance().text
+            goal_kind = "near"
+            tval: Optional[float] = None
+            tunc: Optional[float] = None
+            tunit: Optional[str] = None
+            priority = "primary"
+            weight = 1.0
+
+            if self._at_word("held"):
+                self._advance()
+                if self._at_word("near"):
+                    self._advance()
+                    goal_kind = "near"
+                elif self._at_word("below"):
+                    self._advance()
+                    goal_kind = "below"
+                elif self._at_word("above"):
+                    self._advance()
+                    goal_kind = "above"
+                tval, tunc, tunit = self._parse_value_with_uncertainty()
+            elif self._at_word("minimized"):
+                self._advance()
+                goal_kind = "minimized"
+            elif self._at_word("maximized"):
+                self._advance()
+                goal_kind = "maximized"
+
+            if self._at_word("primary"):
+                self._advance()
+                priority = "primary"
+            elif self._at_word("secondary"):
+                self._advance()
+                priority = "secondary"
+            elif self._at_word("tertiary"):
+                self._advance()
+                priority = "tertiary"
+            elif self._at_word("balanced"):
+                self._advance()
+                priority = "balanced"
+                if self._at_word("with"):
+                    self._advance()
+                w = self._parse_signed_number()
+                if w is not None:
+                    weight = w
+            self._skip_to_next_line()
+            items.append(
+                StasisDecl(
+                    target=target,
+                    goal_kind=goal_kind,
+                    target_value=tval,
+                    uncertainty=tunc,
+                    unit_text=tunit,
+                    priority=priority,
+                    weight=weight,
+                    span=start,
+                )
+            )
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_rhythm_section(self) -> List[RhythmDecl]:
+        items: List[RhythmDecl] = []
+        if not self._enter_section("RHYTHM"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at(TokenKind.RHYTHM):
+                self._advance()
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            target = self._advance().text
+            r = RhythmDecl(target=target, kind="periodic", span=start)
+            while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                if self._at_word("period"):
+                    self._advance()
+                    r.kind = "periodic"
+                    r.period_value = self._parse_signed_number()
+                    r.period_unit = self._parse_unit_phrase()
+                elif self._at_word("amplitude"):
+                    self._advance()
+                    r.amplitude = self._parse_signed_number()
+                    r.amplitude_unit = self._parse_unit_phrase()
+                elif self._at_word("baseline"):
+                    self._advance()
+                    r.baseline = self._parse_signed_number()
+                    r.baseline_unit = self._parse_unit_phrase()
+                elif self._at_word("phase"):
+                    self._advance()
+                    ph = self._parse_signed_number()
+                    if ph is not None:
+                        r.phase = ph
+                    self._parse_unit_phrase()
+                elif self._at_word("drift"):
+                    self._advance()
+                    r.kind = "drift"
+                    r.drift_rate = self._parse_signed_number()
+                    r.drift_unit = self._parse_unit_phrase()
+                elif self._at_word("lagged"):
+                    self._advance()
+                    r.lag_value = self._parse_signed_number()
+                    r.lag_unit = self._parse_unit_phrase()
+                    if self._at(TokenKind.ECHO):
+                        self._advance()
+                elif self._at(TokenKind.ECHO):
+                    self._advance()
+                else:
+                    self._advance()
+            if self._at(TokenKind.NEWLINE):
+                self._advance()
+            items.append(r)
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_bridge_section(self) -> List[BridgeDecl]:
+        items: List[BridgeDecl] = []
+        if not self._enter_section("BRIDGE"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            left_e = self._parse_primary()
+            if self._at(TokenKind.BRIDGE):
+                self._advance()
+            right_e = self._parse_primary()
+            by_e: Optional[Expr] = None
+            if self._at_word("by"):
+                self._advance()
+                by_e = self._parse_expr()
+            self._skip_to_next_line()
+            if isinstance(left_e, IdentExpr) and isinstance(right_e, IdentExpr):
+                items.append(
+                    BridgeDecl(
+                        left_realm=left_e.realm_prefix,
+                        left_sep=left_e.name,
+                        right_realm=right_e.realm_prefix,
+                        right_sep=right_e.name,
+                        by_expr=by_e,
+                        span=start,
+                    )
+                )
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_probe_section(self) -> Optional[ProbeDecl]:
+        start = self._advance()  # PROBE
+        name = self._advance().text if self._at(TokenKind.IDENT) else "Unnamed_Probe"
+        self._skip_to_next_line()
+        self._skip_newlines()
+        probe = ProbeDecl(name=name, span=start.span)
+        if not self._at(TokenKind.INDENT):
+            return probe
+        self._advance()
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            if self._at_word("WHAT"):
+                self._advance()
+                if self._at_word("IF"):
+                    self._advance()
+                sep_name = self._advance().text
+                if self._at_word("is"):
+                    self._advance()
+                val = self._parse_signed_number()
+                u = self._parse_unit_phrase()
+                self._skip_to_next_line()
+                if val is not None:
+                    probe.what_ifs.append((sep_name, val, u))
+            elif self._at_word("EXPECT"):
+                self._advance()
+                if self._at_word("no"):
+                    self._advance()
+                    self._read_rest_of_line()
+                    probe.expect_no_wall_violated = True
+                elif self._at_word("strain"):
+                    self._advance()
+                    self._skip_to_next_line()
+                    probe.expect_strain = True
+                elif self._at_word("trajectory"):
+                    self._advance()
+                    probe.expect_trajectory = True
+                    self._skip_to_next_line()
+                elif self._at_word("probability"):
+                    self._advance()
+                    if self._at_word("above"):
+                        self._advance()
+                    pv = self._parse_signed_number()
+                    if pv is not None:
+                        probe.expect_probability = pv
+                    self._skip_to_next_line()
+                elif self._at_word("settles"):
+                    self._advance()
+                    if self._at_word("within"):
+                        self._advance()
+                    dv = self._parse_signed_number()
+                    if dv is not None:
+                        probe.expect_settles_within_days = dv
+                    self._skip_to_next_line()
+                else:
+                    cond = self._parse_condition()
+                    self._skip_to_next_line()
+                    if cond:
+                        probe.expects_conditions.append(cond)
+            elif self._at_word("USING"):
+                self._advance()
+                if self._at_word("scenario"):
+                    self._advance()
+                if self._at(TokenKind.IDENT):
+                    probe.scenario_ref = self._advance().text
+                self._skip_to_next_line()
+            else:
+                self._skip_to_next_line()
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return probe
+
+
+
+    def _parse_observe_section(self) -> List[ObserveDecl]:
+        items: List[ObserveDecl] = []
+        if not self._enter_section("OBSERVE"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at(TokenKind.OBSERVE):
+                self._advance()
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            name = self._advance().text
+            utxt: Optional[str] = None
+            if self._at_word("in"):
+                self._advance()
+                utxt = self._parse_unit_phrase()
+            if self._at(TokenKind.PACT_ID) or self._at(TokenKind.PACT_BIDIR):
+                self._advance()
+            if self._at_word("GRADIENT") or self._at_word("FLUX"):
+                op_kw = self._advance().text.upper()
+                if self._at_word("OF") or self._at_word("ACROSS"):
+                    self._advance()
+                target_field = self._advance().text if self._at(TokenKind.IDENT) else "field"
+                func_name = "gradient_of" if op_kw == "GRADIENT" else "flux_across"
+                expr: Expr = CallExpr(func=func_name, args=[IdentExpr(name=target_field, span=start)], span=start)
+            else:
+                expr = self._parse_expr()
+            self._skip_to_next_line()
+            items.append(ObserveDecl(name=name, expr=expr, unit_text=utxt, span=start))
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_stasis_and_pareto(self) -> Tuple[List[StasisDecl], Optional[ParetoDecl]]:
+        items: List[StasisDecl] = []
+        pareto_cfg: Optional[ParetoDecl] = None
+        if not self._enter_section("STASIS"):
+            return items, pareto_cfg
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at_word("PARETO"):
+                self._advance()
+                if self._at_word("frontier"):
+                    self._advance()
+                if self._at_word("on"):
+                    self._advance()
+                pts = self._parse_signed_number()
+                pareto_cfg = ParetoDecl(points=max(2, int(pts)) if pts is not None else 20, span=start)
+                self._skip_to_next_line()
+                continue
+            if self._at(TokenKind.STASIS):
+                self._advance()
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            target = self._advance().text
+            goal_kind = "near"
+            tval: Optional[float] = None
+            tunc: Optional[float] = None
+            tunit: Optional[str] = None
+            priority = "primary"
+            weight = 1.0
+            conf_pct: Optional[float] = None
+
+            if self._at_word("held"):
+                self._advance()
+                if self._at_word("near"):
+                    self._advance()
+                    goal_kind = "near"
+                elif self._at_word("below"):
+                    self._advance()
+                    goal_kind = "below"
+                elif self._at_word("above"):
+                    self._advance()
+                    goal_kind = "above"
+                tval, tunc, tunit = self._parse_value_with_uncertainty()
+            elif self._at_word("minimized"):
+                self._advance()
+                goal_kind = "minimized"
+            elif self._at_word("maximized"):
+                self._advance()
+                goal_kind = "maximized"
+
+            while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                if self._at_word("primary"):
+                    self._advance()
+                    priority = "primary"
+                elif self._at_word("secondary"):
+                    self._advance()
+                    priority = "secondary"
+                elif self._at_word("tertiary"):
+                    self._advance()
+                    priority = "tertiary"
+                elif self._at_word("balanced"):
+                    self._advance()
+                    priority = "balanced"
+                    if self._at_word("with"):
+                        self._advance()
+                    w = self._parse_signed_number()
+                    if w is not None:
+                        weight = w
+                elif self._at_word("weight"):
+                    self._advance()
+                    w = self._parse_signed_number()
+                    if w is not None:
+                        weight = w
+                elif self._at_word("with"):
+                    self._advance()
+                    pv = self._parse_signed_number()
+                    if pv is not None:
+                        conf_pct = pv
+                    if self._at_word("percent"):
+                        self._advance()
+                    if self._at_word("confidence"):
+                        self._advance()
+                else:
+                    self._advance()
+            if self._at(TokenKind.NEWLINE):
+                self._advance()
+            items.append(
+                StasisDecl(
+                    target=target,
+                    goal_kind=goal_kind,
+                    target_value=tval,
+                    uncertainty=tunc,
+                    unit_text=tunit,
+                    priority=priority,
+                    weight=weight,
+                    confidence_percent=conf_pct,
+                    span=start,
+                )
+            )
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items, pareto_cfg
+
+    def _parse_explore_section(self) -> Optional[ExploreDecl]:
+        start = self._cur().span
+        exp = ExploreDecl(span=start)
+        if not self._enter_section("EXPLORE"):
+            return None
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            line_span = self._cur().span
+            if self._at(TokenKind.OBSERVE):
+                self._advance()
+                if self._at_word("report"):
+                    self._advance()
+                while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                    if self._at_word("and") or self._at(TokenKind.COMMA):
+                        self._advance()
+                        continue
+                    if self._at(TokenKind.IDENT):
+                        exp.reports.append(self._advance().text)
+                    else:
+                        self._advance()
+                if self._at(TokenKind.NEWLINE):
+                    self._advance()
+                continue
+            if self._at(TokenKind.SPECTRUM):
+                self._advance()
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            sep_name = self._advance().text
+            if self._at(TokenKind.PULSE_STEP):
+                self._advance()
+            lo = self._parse_signed_number()
+            u1 = self._parse_unit_phrase()
+            if self._at_word("to"):
+                self._advance()
+            hi = self._parse_signed_number()
+            u2 = self._parse_unit_phrase()
+            steps = 10
+            if self._at_word("in"):
+                self._advance()
+                st = self._parse_signed_number()
+                if st is not None:
+                    steps = max(2, int(st))
+                if self._at_word("steps"):
+                    self._advance()
+            elif self._at_word("on"):
+                self._advance()
+                if self._at_word("grid"):
+                    self._advance()
+                if self._at_word("of"):
+                    self._advance()
+                gs = self._parse_signed_number()
+                if gs is not None:
+                    exp.sparse_grid = max(2, int(gs))
+            self._skip_to_next_line()
+            if lo is not None and hi is not None:
+                exp.axes.append(ExploreAxisDecl(sep_name=sep_name, low=lo, high=hi, steps=steps, unit_text=u2 or u1, span=line_span))
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return exp
+
+    def _parse_scenarios_section(self) -> List[ScenarioDecl]:
+        items: List[ScenarioDecl] = []
+        if not self._enter_section("SCENARIOS"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            sname = self._advance().text
+            overrides: List[Tuple[str, float, Optional[str]]] = []
+            while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                if self._at(TokenKind.IDENT):
+                    sep_n = self._advance().text
+                    val = self._parse_signed_number()
+                    utxt = self._parse_unit_phrase()
+                    if val is not None:
+                        overrides.append((sep_n, val, utxt))
+                else:
+                    self._advance()
+            if self._at(TokenKind.NEWLINE):
+                self._advance()
+            items.append(ScenarioDecl(name=sname, overrides=overrides, span=start))
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_assimilate_section(self) -> List[AssimilateDecl]:
+        items: List[AssimilateDecl] = []
+        if not self._enter_section("ASSIMILATE"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at(TokenKind.OBSERVE):
+                self._advance()
+            sensor_n = self._advance().text if self._at(TokenKind.IDENT) else "sensor"
+            if self._at(TokenKind.ASSIMILATE):
+                self._advance()
+            target_n = self._advance().text if self._at(TokenKind.IDENT) else sensor_n
+            src_path = ""
+            window = 120
+            decay_rate = 0.0
+            decay_unit: Optional[str] = None
+            while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                if self._at_word("from"):
+                    self._advance()
+                    if self._at(TokenKind.PATH) or self._at(TokenKind.STRING) or self._at(TokenKind.IDENT):
+                        src_path = self._advance().text
+                elif self._at_word("window"):
+                    self._advance()
+                    wv = self._parse_signed_number()
+                    if wv is not None:
+                        window = max(1, int(wv))
+                    if self._at_word("samples"):
+                        self._advance()
+                elif self._at_word("decay"):
+                    self._advance()
+                    dv = self._parse_signed_number()
+                    if dv is not None:
+                        decay_rate = dv
+                    decay_unit = self._parse_unit_phrase()
+                else:
+                    self._advance()
+            if self._at(TokenKind.NEWLINE):
+                self._advance()
+            items.append(AssimilateDecl(sensor_name=sensor_n, target_name=target_n, source_path=src_path, window=window, decay_rate=decay_rate, decay_unit=decay_unit, span=start))
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_sensitivity_section(self) -> List[SensitivityDecl]:
+        items: List[SensitivityDecl] = []
+        if not self._enter_section("SENSITIVITY"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at(TokenKind.SPECTRUM):
+                self._advance()
+            if self._at_word("of"):
+                self._advance()
+            target_n = self._advance().text if self._at(TokenKind.IDENT) else ""
+            if self._at_word("to"):
+                self._advance()
+            inputs: List[str] = []
+            while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+                if self._at_word("and") or self._at(TokenKind.COMMA):
+                    self._advance()
+                    continue
+                if self._at(TokenKind.IDENT):
+                    inputs.append(self._advance().text)
+                else:
+                    self._advance()
+            if self._at(TokenKind.NEWLINE):
+                self._advance()
+            if target_n:
+                items.append(SensitivityDecl(target_name=target_n, inputs=inputs, span=start))
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_settle_config(self) -> SettleConfigDecl:
+        start = self._advance()  # SETTLE
+        cfg = SettleConfigDecl(span=start.span)
+        while not self._at(TokenKind.NEWLINE) and not self._at(TokenKind.EOF) and not self._at(TokenKind.DEDENT):
+            if self._at_word("over"):
+                self._advance()
+            elif self._at_word("horizon"):
+                self._advance()
+                cfg.horizon_value = self._parse_signed_number()
+                cfg.horizon_unit = self._parse_unit_phrase()
+            elif self._at_word("every"):
+                self._advance()
+                cfg.step_value = self._parse_signed_number()
+                cfg.step_unit = self._parse_unit_phrase()
+            elif self._at_word("settle"):
+                self._advance()
+            elif self._at_word("tolerance"):
+                self._advance()
+                if self._at(TokenKind.NUMBER):
+                    cfg.tolerance = self._parse_signed_number()
+                elif self._at(TokenKind.IDENT):
+                    cfg.profile = self._advance().text.lower()
+            elif self._at_word("profile"):
+                self._advance()
+                if self._at(TokenKind.IDENT):
+                    cfg.profile = self._advance().text.lower()
+            else:
+                self._advance()
+        if self._at(TokenKind.NEWLINE):
+            self._advance()
+        return cfg
+
+    def _parse_feedback_section(self) -> List[FeedbackDecl]:
+        items: List[FeedbackDecl] = []
+        if not self._enter_section("FEEDBACK"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at(TokenKind.FEEDBACK):
+                self._advance()
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            actuator = self._advance().text
+            if self._at_word("regulates"):
+                self._advance()
+            target = self._advance().text if self._at(TokenKind.IDENT) else actuator
+            if self._at_word("toward"):
+                self._advance()
+            setpoint = self._parse_signed_number() or 0.0
+            utxt = self._parse_unit_phrase()
+            gain = 1.0
+            if self._at_word("gain"):
+                self._advance()
+                g = self._parse_signed_number()
+                if g is not None:
+                    gain = g
+            self._skip_to_next_line()
+            items.append(FeedbackDecl(actuator=actuator, target=target, setpoint=setpoint, unit_text=utxt, gain=gain, span=start))
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+    def _parse_envelope_section(self) -> List[EnvelopeDecl]:
+        items: List[EnvelopeDecl] = []
+        if not self._enter_section("ENVELOPE"):
+            return items
+        while not self._at(TokenKind.DEDENT) and not self._at(TokenKind.EOF):
+            self._skip_newlines()
+            if self._at(TokenKind.DEDENT) or self._at(TokenKind.EOF):
+                break
+            start = self._cur().span
+            if self._at(TokenKind.ENVELOPE):
+                self._advance()
+            if not self._at(TokenKind.IDENT):
+                self._skip_to_next_line()
+                continue
+            ename = self._advance().text
+            if self._at_word("holds") or self._at_word("on"):
+                self._advance()
+            target = self._advance().text if self._at(TokenKind.IDENT) else ename
+            if self._at_word("within") or self._at_word("between"):
+                self._advance()
+            lo = self._parse_signed_number() or 0.0
+            self._parse_unit_phrase()
+            if self._at_word("to") or self._at_word("and"):
+                self._advance()
+            hi = self._parse_signed_number() or lo
+            utxt = self._parse_unit_phrase()
+            self._skip_to_next_line()
+            items.append(EnvelopeDecl(name=ename, target=target, low=lo, high=hi, unit_text=utxt, span=start))
+        if self._at(TokenKind.DEDENT):
+            self._advance()
+        return items
+
+
+def parse_source(
+    source: str,
+    filename: str = "<input>",
+    diagnostics: Optional[DiagnosticBag] = None,
+) -> Tuple[Program, DiagnosticBag]:
+    """Convenience entry point: tokenize + parse SEPAS source into Program + DiagnosticBag."""
+    diags = diagnostics if diagnostics is not None else DiagnosticBag()
+    tokens = tokenize(source, filename=filename, diagnostics=diags)
+    parser = Parser(tokens, source, filename, diags)
+    program = parser.parse_program()
+    return program, diags

@@ -1,0 +1,120 @@
+"""Verification Fortress W5/W9: DataForge Reproducibility, Schema, Correlation & Finiteness."""
+
+from __future__ import annotations
+
+import math
+import unittest
+
+from sepas.testing.dataforge import (
+    ColumnSpec,
+    DataForge,
+    DatasetSpec,
+    check_no_nan_inf,
+    parse_csv_with_schema,
+    pearson_correlation,
+)
+
+
+class TestFortressDataForge(unittest.TestCase):
+    def test_seeded_reproducibility_byte_identical(self) -> None:
+        presets = (
+            DataForge.preset_growth_curve,
+            DataForge.preset_sorbent_trials,
+            DataForge.preset_dosing_series,
+            DataForge.preset_thermal_stream,
+        )
+        for builder in presets:
+            spec1 = builder(seed=101, rows=60)
+            spec2 = builder(seed=101, rows=60)
+            spec_diff = builder(seed=102, rows=60)
+            csv1 = DataForge.render_csv(spec1)
+            csv2 = DataForge.render_csv(spec2)
+            csv_diff = DataForge.render_csv(spec_diff)
+
+            self.assertEqual(csv1, csv2, f"Non-deterministic CSV for preset {spec1.name}")
+            self.assertNotEqual(csv1, csv_diff, f"Different seeds collided for preset {spec1.name}")
+
+    def test_sepas_unit_comment_headers_and_schema_parse(self) -> None:
+        spec = DataForge.preset_sorbent_trials(seed=202, rows=45)
+        csv_with_comments = DataForge.render_csv(spec, include_unit_comments=True)
+        lines = csv_with_comments.splitlines()
+        self.assertTrue(lines[0].startswith("-- dataset: sorbent_trials"))
+        col_comments = [ln for ln in lines if ln.startswith("-- column:")]
+        self.assertEqual(len(col_comments), len(spec.columns))
+
+        schema, headers, rows = parse_csv_with_schema(csv_with_comments)
+        self.assertEqual(headers, [c.name for c in spec.columns])
+        self.assertEqual(schema, {c.name: c.unit for c in spec.columns})
+        self.assertEqual(len(rows), 45)
+        self.assertTrue(check_no_nan_inf(rows))
+
+        # Toggle off unit comments for legacy header-first CSV consumers
+        csv_plain = DataForge.render_csv(spec, include_unit_comments=False)
+        plain_lines = csv_plain.splitlines()
+        self.assertFalse(plain_lines[0].startswith("--"))
+        self.assertEqual(plain_lines[0], ",".join(c.name for c in spec.columns))
+        schema_p, headers_p, rows_p = parse_csv_with_schema(csv_plain)
+        self.assertEqual(schema_p, {})
+        self.assertEqual(headers_p, headers)
+        self.assertEqual(len(rows_p), 45)
+
+    def test_correlation_within_tolerance(self) -> None:
+        for target_r in (0.85, -0.75, 0.0):
+            for seed in (11, 22, 33):
+                spec = DatasetSpec(
+                    name=f"corr_check_{seed}",
+                    rows=500,
+                    seed=seed,
+                    columns=(
+                        ColumnSpec("X", "watts", mean=100.0, std=20.0, kind="normal"),
+                        ColumnSpec("Y", "kelvin", mean=300.0, std=15.0, kind="normal"),
+                    ),
+                    correlations=(("X", "Y", target_r),),
+                )
+                rows = DataForge.generate_rows(spec)
+                xs = [r["X"] for r in rows]
+                ys = [r["Y"] for r in rows]
+                emp_r = pearson_correlation(xs, ys)
+                self.assertLess(
+                    abs(emp_r - target_r),
+                    0.10,
+                    f"target_r={target_r}, seed={seed}, got emp_r={emp_r}",
+                )
+
+    def test_zero_nan_inf_across_corpus(self) -> None:
+        kinds = ("normal", "uniform", "linear", "monotone_linear", "time", "sinusoid", "growth_curve")
+        for seed in range(20):
+            k_a = kinds[seed % len(kinds)]
+            k_b = kinds[(seed + 3) % len(kinds)]
+            spec = DatasetSpec(
+                name=f"corpus_{seed}",
+                rows=40 + seed,
+                seed=seed,
+                columns=(
+                    ColumnSpec("Col_A", "seconds", mean=50.0, std=10.0, lo=0.0, hi=100.0, kind=k_a),
+                    ColumnSpec("Col_B", "watts", mean=200.0, std=40.0, lo=50.0, hi=350.0, kind=k_b),
+                    ColumnSpec("Col_C", "percent", mean=50.0, std=15.0, lo=5.0, hi=95.0, kind="normal"),
+                ),
+                correlations=(("Col_A", "Col_C", 0.6 if seed % 2 == 0 else -0.5),),
+            )
+            rows = DataForge.generate_rows(spec)
+            self.assertTrue(check_no_nan_inf(rows), f"Non-finite cell in seed={seed}")
+            for row in rows:
+                self.assertGreaterEqual(row["Col_A"], 0.0)
+                self.assertLessEqual(row["Col_A"], 100.0)
+                self.assertGreaterEqual(row["Col_B"], 50.0)
+                self.assertLessEqual(row["Col_B"], 350.0)
+                self.assertGreaterEqual(row["Col_C"], 5.0)
+                self.assertLessEqual(row["Col_C"], 95.0)
+
+            csv_text = DataForge.render_csv(spec)
+            low_csv = csv_text.lower()
+            self.assertNotIn("nan", low_csv)
+            self.assertNotIn("inf", low_csv)
+            for row in parse_csv_with_schema(csv_text)[2]:
+                for val in row.values():
+                    self.assertTrue(math.isfinite(val))
+
+
+if __name__ == "__main__":
+    unittest.main()

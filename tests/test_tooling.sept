@@ -1,0 +1,200 @@
+"""Phase 8 End-to-End Tooling Tests: CLI, REPL, LSP JSON-RPC, Visual Studio HTTP & All 8 Flagship Realms."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+from sepas.cli.repl import SepasRepl
+from sepas.ir import compile_to_pgir
+from sepas.lsp.server import SepasLSPServer
+from sepas.studio import create_studio_server
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXAMPLES_DIR = REPO_ROOT / "examples"
+
+
+class TestToolingEndToEnd(unittest.TestCase):
+    def test_cli_all_8_flagship_realms(self) -> None:
+        files = sorted(EXAMPLES_DIR.glob("*.sepas"))
+        self.assertEqual(len(files), 8)
+        for f in files:
+            r_chk = subprocess.run([str(REPO_ROOT / "bin" / "sepas"), "check", str(f)], capture_output=True, text=True)
+            self.assertEqual(r_chk.returncode, 0, f"check failed on {f.name}: {r_chk.stdout} {r_chk.stderr}")
+
+            r_exp = subprocess.run([str(REPO_ROOT / "bin" / "sepas"), "explain", str(f)], capture_output=True, text=True)
+            self.assertEqual(r_exp.returncode, 0, f"explain failed on {f.name}")
+            self.assertIn("Scientific Specification", r_exp.stdout)
+
+            r_prv = subprocess.run([str(REPO_ROOT / "bin" / "sepas"), "prove", str(f)], capture_output=True, text=True)
+            if "08_strain" in f.name:
+                self.assertEqual(r_prv.returncode, 2)
+                self.assertIn("UNSAFE_COUNTEREXAMPLE", r_prv.stdout)
+            else:
+                self.assertEqual(r_prv.returncode, 0, f"prove failed on {f.name}: {r_prv.stdout}")
+
+            r_dot = subprocess.run([str(REPO_ROOT / "bin" / "sepas"), "export", str(f), "--target", "dot"], capture_output=True, text=True)
+            self.assertEqual(r_dot.returncode, 0)
+            self.assertIn("digraph", r_dot.stdout)
+
+    def test_cli_settle_live_receipt_verify_strain_fmt_test_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            rec = tmp / "greenhouse.receipt.json"
+            r_set = subprocess.run(
+                [str(REPO_ROOT / "bin" / "sepas"), "settle", str(EXAMPLES_DIR / "01_lunar_greenhouse.sepas"), "--receipt", str(rec)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_set.returncode, 0, r_set.stdout + r_set.stderr)
+            self.assertTrue(rec.is_file())
+
+            r_vr = subprocess.run([str(REPO_ROOT / "bin" / "sepas"), "verify-receipt", str(rec)], capture_output=True, text=True)
+            self.assertEqual(r_vr.returncode, 0, r_vr.stdout + r_vr.stderr)
+            self.assertIn("VERIFIED", r_vr.stdout)
+
+            # Live stream mode
+            r_live = subprocess.run(
+                [
+                    str(REPO_ROOT / "bin" / "sepas"), "settle", str(EXAMPLES_DIR / "01_lunar_greenhouse.sepas"),
+                    "--live", str(EXAMPLES_DIR / "data" / "dome_live_stream.csv"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_live.returncode, 0, r_live.stdout + r_live.stderr)
+            self.assertIn("Trajectory simulated across 7", r_live.stdout)
+
+            # Strain report on 08_strain_conflict_demo
+            html_out = tmp / "strain.html"
+            r_str = subprocess.run(
+                [str(REPO_ROOT / "bin" / "sepas"), "strain", str(EXAMPLES_DIR / "08_strain_conflict_demo.sepas"), "--html", str(html_out)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_str.returncode, 0)
+            self.assertIn("STRAINED", r_str.stdout)
+            self.assertIn("propellant_boiloff_limit", r_str.stdout)
+            self.assertTrue(html_out.is_file())
+
+            # Fmt check
+            r_fmt = subprocess.run(
+                [str(REPO_ROOT / "bin" / "sepas"), "fmt", str(EXAMPLES_DIR / "01_lunar_greenhouse.sepas"), "--ascii"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_fmt.returncode, 0)
+            self.assertIn("@", r_fmt.stdout)
+
+            # PROBE test runner on examples/
+            r_tst = subprocess.run([str(REPO_ROOT / "bin" / "sepas"), "test", str(EXAMPLES_DIR)], capture_output=True, text=True)
+            self.assertEqual(r_tst.returncode, 0, r_tst.stdout + r_tst.stderr)
+            self.assertIn("0 failed", r_tst.stdout)
+
+            # Project init
+            proj = tmp / "lunar_demo_proj"
+            r_ini = subprocess.run([str(REPO_ROOT / "bin" / "sepas"), "init", str(proj), "--profile", "astro"], capture_output=True, text=True)
+            self.assertEqual(r_ini.returncode, 0)
+            self.assertTrue((proj / "realm.manifest").is_file())
+            self.assertTrue((proj / "lunar_demo_proj.sepas").is_file())
+
+    def test_repl_interactive_session(self) -> None:
+        repl = SepasRepl("Repl_Lab")
+        repl.execute_line("◎ Supply in watts fixed 100")
+        repl.execute_line("◎ Heater in watts tunable 0 to 100")
+        repl.execute_line("◎ Total in watts derived")
+        repl.execute_line("pact Total ≡ Supply + Heater")
+        repl.execute_line("wall Total above 180 watts because cap")
+        out = repl.execute_line("stasis Total held near 160 watts primary")
+        self.assertIn("[STASIS]", out)
+        self.assertIn("160", out)
+
+    def test_lsp_jsonrpc_lifecycle(self) -> None:
+        lsp = SepasLSPServer()
+        init_res = lsp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init_res[0]["result"]["serverInfo"]["name"], "sepas-lsp")
+
+        doc = (
+            "REALM LSP_Demo\n"
+            "  ◎ Power in watts tunable 0 to 100\n"
+            "  WALL\n"
+            "    ⊘ Power above 80 watts because cap\n"
+            "  STASIS\n"
+            "    ✦ Power held near 50 watts primary\n"
+        )
+        uri = "file:///demo.sepas"
+        diag_msgs = lsp.handle_message({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "text": doc}},
+        })
+        self.assertEqual(diag_msgs[0]["method"], "textDocument/publishDiagnostics")
+        self.assertEqual(len(diag_msgs[0]["params"]["diagnostics"]), 0)
+
+        # Hover over 'Power' on line 1 col 5
+        hover_res = lsp.handle_message({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 6}},
+        })
+        hover_md = hover_res[0]["result"]["contents"]["value"]
+        self.assertIn("Power", hover_md)
+        self.assertIn("power (W)", hover_md)
+        self.assertIn("50", hover_md)
+
+        # Glyph completion
+        comp_res = lsp.handle_message({"jsonrpc": "2.0", "id": 3, "method": "textDocument/completion", "params": {}})
+        labels = [it["label"] for it in comp_res[0]["result"]["items"]]
+        self.assertIn("\\sep", labels)
+        self.assertIn("\\wall", labels)
+        self.assertIn("\\stasis", labels)
+
+        # Formatting
+        fmt_res = lsp.handle_message({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/formatting",
+            "params": {"textDocument": {"uri": uri}},
+        })
+        self.assertEqual(len(fmt_res[0]["result"]), 1)
+
+    def test_visual_studio_http_server(self) -> None:
+        src = (EXAMPLES_DIR / "01_lunar_greenhouse.sepas").read_text(encoding="utf-8")
+        pgir, _ = compile_to_pgir(src, str(EXAMPLES_DIR / "01_lunar_greenhouse.sepas"))
+        server = create_studio_server(pgir, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            # GET /
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                html_body = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("SEPAS Visual Phenomenon Studio", html_body)
+                self.assertIn("<svg", html_body)
+
+            # POST /api/settle
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/settle",
+                data=json.dumps({"overrides": {"Solar_Flux": 100.0}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertIn("result", data)
+                self.assertFalse(data["result"]["is_strained"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

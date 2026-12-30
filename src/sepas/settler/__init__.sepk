@@ -1,0 +1,709 @@
+"""SEPAS Settler Runtime: Continuous Equilibrium, Dynamics, Uncertainty & Probes."""
+
+from __future__ import annotations
+
+import csv
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from sepas.core.sepas_math import sepas_minimize_bounded, sepas_minimize_constrained
+
+from sepas.ir import PhenomenonGraph, SepNode
+from sepas.settler.ai_sway import AISwayPrediction, EmpiricalAISway, resolve_dataset_path
+
+
+@dataclass
+class WallStatus:
+    wall_id: str
+    reason: str
+    margin_si: float  # >= 0 means safe (g(x) <= 0 => margin = -g(x))
+    margin_display: float
+    display_unit: str
+    violated: bool
+    uncertainty_hazard: bool = False  # True if nominal is safe but ± band crosses Wall
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "wall_id": self.wall_id,
+            "reason": self.reason,
+            "margin_si": self.margin_si,
+            "margin_display": self.margin_display,
+            "display_unit": self.display_unit,
+            "violated": self.violated,
+            "uncertainty_hazard": self.uncertainty_hazard,
+            "line": self.line,
+        }
+
+
+@dataclass
+class PactStatus:
+    lhs_expr: str
+    rhs_expr: str
+    residual_si: float
+    satisfied: bool
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "lhs_expr": self.lhs_expr,
+            "rhs_expr": self.rhs_expr,
+            "residual_si": self.residual_si,
+            "satisfied": self.satisfied,
+            "line": self.line,
+        }
+
+
+@dataclass
+class SettlerResult:
+    realm_name: str
+    converged: bool
+    is_strained: bool
+    values_si: Dict[str, float]
+    values_display: Dict[str, float]
+    uncertainties_si: Dict[str, float]
+    uncertainties_display: Dict[str, float]
+    units: Dict[str, str]
+    wall_statuses: List[WallStatus]
+    pact_statuses: List[PactStatus]
+    active_passes: Dict[str, float]  # regime_name -> sigmoidal activation in [0, 1]
+    epistemic_warnings: List[Dict[str, Any]] = field(default_factory=list)
+    objective_value: float = 0.0
+    max_wall_violation_si: float = 0.0
+    max_pact_residual_si: float = 0.0
+    iterations: int = 0
+    trajectory: Optional[List[Dict[str, Any]]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "realm_name": self.realm_name,
+            "converged": self.converged,
+            "is_strained": self.is_strained,
+            "values_si": {k: round(float(v), 12) for k, v in sorted(self.values_si.items())},
+            "values_display": {k: round(float(v), 9) for k, v in sorted(self.values_display.items())},
+            "uncertainties_display": {k: round(float(v), 9) for k, v in sorted(self.uncertainties_display.items())},
+            "units": dict(sorted(self.units.items())),
+            "wall_statuses": [w.to_dict() for w in self.wall_statuses],
+            "pact_statuses": [p.to_dict() for p in self.pact_statuses],
+            "active_passes": {k: round(float(v), 6) for k, v in sorted(self.active_passes.items())},
+            "epistemic_warnings": self.epistemic_warnings,
+            "objective_value": round(float(self.objective_value), 12),
+            "max_wall_violation_si": round(float(self.max_wall_violation_si), 12),
+            "max_pact_residual_si": round(float(self.max_pact_residual_si), 12),
+            "iterations": self.iterations,
+        }
+
+
+def _safe_eval_expr(expr_str: str, env: Dict[str, float]) -> float:
+    safe_ns: Dict[str, Any] = {
+        "__builtins__": {},
+        "exp": math.exp,
+        "log": lambda x: math.log(max(float(x), 1e-15)),
+        "ln": lambda x: math.log(max(float(x), 1e-15)),
+        "sqrt": lambda x: math.sqrt(max(float(x), 0.0)),
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
+        "tanh": math.tanh,
+        "abs": abs,
+        "min": min,
+        "max": max,
+    }
+    safe_ns.update(env)
+    return float(eval(expr_str, safe_ns, {}))
+
+
+class Settler:
+    """Continuous Equilibrium & Dynamics Settler Engine for SEPAS PGIR."""
+
+    PRIORITY_WEIGHTS = {
+        "primary": 1e4,
+        "secondary": 1e2,
+        "tertiary": 1.0,
+        "balanced": 1e3,
+    }
+
+    def __init__(self, pgir: PhenomenonGraph, tol: float = 1e-6) -> None:
+        self.pgir = pgir
+        self.tol = tol
+        self.ai_sways: Dict[int, EmpiricalAISway] = {}
+        self._load_ai_sways()
+
+    def _load_ai_sways(self) -> None:
+        for idx, sw in enumerate(self.pgir.sways):
+            if sw.learned_from:
+                dpath = resolve_dataset_path(sw.learned_from, self.pgir.source_file)
+                if dpath.is_file():
+                    hint = sw.source_vars[0] if len(sw.source_vars) == 1 else None
+                    bounds_si = None
+                    if sw.learned_bounds is not None and sw.target in self.pgir.seps:
+                        sn = self.pgir.seps[sw.target]
+                        bounds_si = (sn.to_si(sw.learned_bounds[0]), sn.to_si(sw.learned_bounds[1]))
+                    elif sw.learned_bounds is not None:
+                        bounds_si = sw.learned_bounds
+                    self.ai_sways[idx] = EmpiricalAISway(
+                        dataset_path=dpath,
+                        target_name=sw.target,
+                        direction=sw.direction,
+                        bounds=bounds_si,
+                        source_col_hint=hint,
+                    )
+
+    def _initial_env(self, overrides_si: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+        env: Dict[str, float] = {}
+        for name, sep in self.pgir.seps.items():
+            if overrides_si and name in overrides_si:
+                env[name] = float(overrides_si[name])
+            elif sep.si_nominal is not None:
+                env[name] = float(sep.si_nominal)
+            elif sep.si_low is not None and sep.si_high is not None:
+                env[name] = 0.5 * (sep.si_low + sep.si_high)
+            elif sep.si_low is not None:
+                env[name] = float(sep.si_low)
+            elif sep.si_high is not None:
+                env[name] = float(sep.si_high)
+            else:
+                env[name] = 0.0
+        return env
+
+    def _free_vars(self, overrides_si: Optional[Dict[str, float]] = None) -> List[str]:
+        """Return list of Seps that the Settler solves for (tunable, derived, observed without fixed override)."""
+        ov = overrides_si or {}
+        # Variables that appear on the LHS of an identity pact or as sway targets or are tunable
+        free: List[str] = []
+        for name in self.pgir.sep_order():
+            if name in ov:
+                continue
+            sep = self.pgir.seps[name]
+            if sep.mode in {"tunable", "derived", "observed"}:
+                free.append(name)
+        return free
+
+    def _characteristic_scale(self, name: str) -> float:
+        sep = self.pgir.seps.get(name)
+        if sep is None:
+            return 1.0
+        if sep.si_low is not None and sep.si_high is not None and abs(sep.si_high - sep.si_low) > 1e-12:
+            return abs(sep.si_high - sep.si_low)
+        if sep.si_nominal is not None and abs(sep.si_nominal) > 1e-12:
+            return abs(sep.si_nominal)
+        return max(abs(sep.unit_scale), 1e-6)
+
+    def _evaluate_ai_sway_in_display_or_si(self, idx: int, env: Dict[str, float]) -> AISwayPrediction:
+        sw = self.pgir.sways[idx]
+        model = self.ai_sways[idx]
+        # Convert input expression to display units of primary source var if dataset is in display units
+        x_si = _safe_eval_expr(sw.source_expr, env)
+        if len(sw.source_vars) == 1 and sw.source_vars[0] in self.pgir.seps:
+            src_node = self.pgir.seps[sw.source_vars[0]]
+            x_in = src_node.from_si(x_si)
+        else:
+            x_in = x_si
+        pred = model.predict(x_in)
+        # Convert predicted target back to SI if target Sep has scale/offset
+        if sw.target in self.pgir.seps:
+            tnode = self.pgir.seps[sw.target]
+            val_si = tnode.to_si(pred.value)
+            unc_si = abs(tnode.to_si(pred.epistemic_uncertainty, is_delta=True))
+            return AISwayPrediction(
+                value=val_si,
+                epistemic_uncertainty=unc_si,
+                ood_distance=pred.ood_distance,
+                is_ood=pred.is_ood,
+                clamped=pred.clamped,
+            )
+        return pred
+
+    def settle(
+        self,
+        overrides_si: Optional[Dict[str, float]] = None,
+        overrides_display: Optional[Dict[str, float]] = None,
+    ) -> SettlerResult:
+        """Find static equilibrium satisfying all PACTs, hard WALLs, and prioritized STASIS goals."""
+        ov_si: Dict[str, float] = dict(overrides_si or {})
+        if overrides_display:
+            for k, v in overrides_display.items():
+                if k in self.pgir.seps:
+                    ov_si[k] = self.pgir.seps[k].to_si(float(v))
+                else:
+                    ov_si[k] = float(v)
+
+        base_env = self._initial_env(ov_si)
+        # Propagate explicit Identity Pacts into initial guess so starting point is Pact-consistent
+        for _ in range(3):
+            for p in self.pgir.pacts:
+                if p.explicit_target and p.explicit_target not in ov_si:
+                    try:
+                        base_env[p.explicit_target] = _safe_eval_expr(p.rhs_expr, base_env)
+                    except Exception:
+                        pass
+        # Identify explicit Identity Pacts on derived Seps that can be eliminated algebraically
+        explicit_derived_pacts = [
+            p for p in self.pgir.pacts
+            if p.explicit_target
+            and p.explicit_target not in ov_si
+            and p.explicit_target in self.pgir.seps
+            and self.pgir.seps[p.explicit_target].mode == "derived"
+        ]
+        # Topologically order explicit derived pacts (best-effort; any remaining stay as equality constraints)
+        derived_elim_names = {p.explicit_target for p in explicit_derived_pacts}
+        ordered_elim: List[Any] = []
+        remaining = list(explicit_derived_pacts)
+        resolved_set = set(self.pgir.seps.keys()) - derived_elim_names
+        for _ in range(len(remaining) + 1):
+            progressed = False
+            next_rem = []
+            for p in remaining:
+                deps = set(p.vars_involved) - {p.explicit_target}
+                if deps <= resolved_set:
+                    ordered_elim.append(p)
+                    resolved_set.add(p.explicit_target)
+                    progressed = True
+                else:
+                    next_rem.append(p)
+            remaining = next_rem
+            if not progressed:
+                break
+        eliminated_targets = {p.explicit_target for p in ordered_elim}
+
+        free_vars = [v for v in self._free_vars(ov_si) if v not in eliminated_targets]
+        scales = [float(max(self._characteristic_scale(v), abs(base_env.get(v, 0.0)), 1.0)) for v in free_vars]
+
+        def unpack(z: List[float]) -> Dict[str, float]:
+            env = dict(base_env)
+            for i, v in enumerate(free_vars):
+                env[v] = float(z[i] * scales[i])
+            for p in ordered_elim:
+                env[p.explicit_target] = _safe_eval_expr(p.rhs_expr, env)
+            return env
+
+        # Build objective: prioritized STASIS + AI Sway coupling attraction
+        def objective(z: List[float]) -> float:
+            env = unpack(z)
+            total = 0.0
+            for st in self.pgir.stases:
+                if st.target not in env:
+                    continue
+                val = env[st.target]
+                sc = max(self._characteristic_scale(st.target), abs(st.target_si) if st.target_si is not None else 0.0, 1.0)
+                pw = self.PRIORITY_WEIGHTS.get(st.priority, 100.0) * st.weight
+                if st.goal_kind == "near" and st.target_si is not None:
+                    diff = (val - st.target_si) / sc
+                    total += pw * (diff * diff)
+                elif st.goal_kind == "below" and st.target_si is not None:
+                    excess = max(0.0, (val - st.target_si) / sc)
+                    total += pw * (excess * excess)
+                elif st.goal_kind == "above" and st.target_si is not None:
+                    deficit = max(0.0, (st.target_si - val) / sc)
+                    total += pw * (deficit * deficit)
+                elif st.goal_kind == "minimized":
+                    total += pw * (val / sc)
+                elif st.goal_kind == "maximized":
+                    total -= pw * (val / sc)
+
+            # Empirical AI Sway soft-equilibrium coupling (projected inside Walls by constraints)
+            for idx, model in self.ai_sways.items():
+                sw = self.pgir.sways[idx]
+                if sw.target in env:
+                    pred = self._evaluate_ai_sway_in_display_or_si(idx, env)
+                    sc = self._characteristic_scale(sw.target)
+                    diff = (env[sw.target] - pred.value) / sc
+                    total += 5e3 * (diff * diff)
+
+            # Small Tikhonov regularization for numerical uniqueness when under-constrained
+            if len(free_vars) > 0:
+                total += 1e-8 * sum(v * v for v in z)
+            return float(total)
+
+        # Build constraints for SLSQP:
+        #   eq:  h(x) == 0
+        #   ineq: -g(x) >= 0  (since Wall requires g(x) <= 0)
+        constraints: List[Dict[str, Any]] = []
+        for p in self.pgir.pacts:
+            if p.explicit_target in eliminated_targets:
+                continue
+            # Determine scale for pact normalization
+            p_scale = 1.0
+            if p.explicit_target and p.explicit_target in self.pgir.seps:
+                p_scale = self._characteristic_scale(p.explicit_target)
+            elif p.vars_involved:
+                p_scale = max(self._characteristic_scale(v) for v in p.vars_involved)
+
+            def _make_eq(expr_s: str, sc: float) -> Callable[[List[float]], float]:
+                return lambda z: _safe_eval_expr(expr_s, unpack(z)) / sc
+
+            constraints.append({"type": "eq", "fun": _make_eq(p.residual_expr, p_scale)})
+
+        for w in self.pgir.walls:
+            w_scale = max(abs(w.display_scale), 1e-6)
+            if w.vars_involved:
+                w_scale = max(self._characteristic_scale(v) for v in w.vars_involved)
+
+            def _make_ineq(expr_s: str, sc: float) -> Callable[[List[float]], float]:
+                return lambda z: -_safe_eval_expr(expr_s, unpack(z)) / sc
+
+            constraints.append({"type": "ineq", "fun": _make_ineq(w.expr_str, w_scale)})
+
+        # Variable box bounds for tunable Seps
+        bounds: List[Tuple[Optional[float], Optional[float]]] = []
+        for i, v in enumerate(free_vars):
+            sep = self.pgir.seps[v]
+            lo = (sep.si_low / scales[i]) if sep.si_low is not None else None
+            hi = (sep.si_high / scales[i]) if sep.si_high is not None else None
+            bounds.append((lo, hi))
+
+        # Solve with deterministic multi-start SLSQP
+        if free_vars:
+            z0 = [base_env[v] / scales[i] for i, v in enumerate(free_vars)]
+            # Clip z0 to bounds
+            for i, (lo, hi) in enumerate(bounds):
+                if lo is not None and z0[i] < lo:
+                    z0[i] = lo
+                if hi is not None and z0[i] > hi:
+                    z0[i] = hi
+
+            best_env = unpack(z0)
+            best_violation = float("inf")
+            best_obj = float("inf")
+            best_nit = 0
+            converged = False
+
+            starts = [z0]
+            # Second deterministic start at midpoint of bounds (helps escape boundary traps)
+            z_mid = list(z0)
+            for i, (lo, hi) in enumerate(bounds):
+                if lo is not None and hi is not None:
+                    z_mid[i] = 0.5 * (lo + hi)
+            if any(abs(a - b) > 1e-8 for a, b in zip(z_mid, z0)):
+                starts.append(z_mid)
+
+            eq_c = [c["fun"] for c in constraints if c["type"] == "eq"]
+            ineq_c = [c["fun"] for c in constraints if c["type"] == "ineq"]
+            for z_init in starts:
+                res = sepas_minimize_constrained(
+                    objective,
+                    z_init,
+                    bounds=bounds,
+                    eq_constraints=eq_c,
+                    ineq_constraints=ineq_c,
+                )
+                cand_env = unpack(res.x)
+                v_wall, v_pact = self._max_violations(cand_env)
+                tot_viol = max(v_wall, v_pact)
+                cand_obj = objective(res.x)
+
+                # Prefer strictly feasible solutions first, then lower objective
+                is_better = False
+                if tot_viol <= 1e-5 and best_violation > 1e-5:
+                    is_better = True
+                elif tot_viol <= 1e-5 and best_violation <= 1e-5 and cand_obj < best_obj:
+                    is_better = True
+                elif tot_viol < best_violation - 1e-9:
+                    is_better = True
+
+                if is_better:
+                    best_env = cand_env
+                    best_violation = tot_viol
+                    best_obj = cand_obj
+                    best_nit = int(getattr(res, "nit", 0))
+                    converged = bool(res.success) or tot_viol <= 1e-5
+
+            # If SLSQP stalled with non-zero violation, run an L-BFGS-B exact-penalty polish + SLSQP re-solve
+            if best_violation > 1e-4:
+                def penalty_obj(z: List[float]) -> float:
+                    env = unpack(z)
+                    pen = 0.0
+                    for p in self.pgir.pacts:
+                        r = _safe_eval_expr(p.residual_expr, env)
+                        pen += 1e6 * (r * r)
+                    for w in self.pgir.walls:
+                        g = _safe_eval_expr(w.expr_str, env)
+                        if g > 0.0:
+                            pen += 1e6 * (g * g)
+                    return objective(z) + pen
+
+                res_p = sepas_minimize_bounded(penalty_obj, z0, bounds=bounds, maxiter=300)
+                res_s = sepas_minimize_constrained(
+                    objective,
+                    res_p.x,
+                    bounds=bounds,
+                    eq_constraints=eq_c,
+                    ineq_constraints=ineq_c,
+                )
+                for cand_x in (res_s.x, res_p.x):
+                    c_env = unpack(cand_x)
+                    vw, vp = self._max_violations(c_env)
+                    tv = max(vw, vp)
+                    if tv < best_violation - 1e-9 or (tv <= 1e-5 and objective(cand_x) < best_obj):
+                        best_env = c_env
+                        best_violation = tv
+                        best_obj = objective(cand_x)
+                        converged = tv <= 1e-5
+
+            final_env = best_env
+            obj_val = best_obj
+            nit = best_nit
+        else:
+            final_env = dict(base_env)
+            obj_val = objective([])
+            nit = 0
+            converged = True
+
+        # Evaluate Pacts, Walls, Passes, Uncertainty Propagation & Epistemic Warnings
+        pact_statuses: List[PactStatus] = []
+        max_pact_res = 0.0
+        for p in self.pgir.pacts:
+            r_si = _safe_eval_expr(p.residual_expr, final_env)
+            scale = max(abs(final_env.get(p.explicit_target, 1.0)) if p.explicit_target else 1.0, 1.0)
+            sat = abs(r_si) <= max(self.tol * scale * 10.0, 1e-4)
+            max_pact_res = max(max_pact_res, abs(r_si))
+            pact_statuses.append(
+                PactStatus(lhs_expr=p.lhs_expr, rhs_expr=p.rhs_expr, residual_si=r_si, satisfied=sat, line=p.line)
+            )
+
+        # Propagate uncertainties (linear sensitivity + AI epistemic)
+        unc_si, epistemic_warnings = self._propagate_uncertainties(final_env)
+
+        wall_statuses: List[WallStatus] = []
+        max_wall_viol = 0.0
+        for w in self.pgir.walls:
+            g_val = _safe_eval_expr(w.expr_str, final_env)
+            margin_si = -g_val  # >= 0 is safe
+            violated = g_val > max(self.tol * max(abs(w.display_scale), 1.0) * 10.0, 1e-5)
+            if violated:
+                max_wall_viol = max(max_wall_viol, g_val)
+
+            # Propagate uncertainty through Wall expression g(x)
+            dg_unc = self._expr_uncertainty(w.expr_str, final_env, unc_si)
+            unc_hazard = (not violated) and (g_val + dg_unc > 0.0) and (dg_unc > 1e-9)
+
+            margin_disp = margin_si / w.display_scale if abs(w.display_scale) > 1e-15 else margin_si
+            wall_statuses.append(
+                WallStatus(
+                    wall_id=w.id,
+                    reason=w.reason,
+                    margin_si=margin_si,
+                    margin_display=margin_disp,
+                    display_unit=w.display_unit,
+                    violated=violated,
+                    uncertainty_hazard=unc_hazard,
+                    line=w.line,
+                )
+            )
+
+        # Evaluate smooth sigmoidal PASS regime activations
+        active_passes: Dict[str, float] = {}
+        for ps in self.pgir.passes:
+            lhs_val = _safe_eval_expr(ps.condition_lhs, final_env)
+            w_si = max(ps.transition_width_si, 1e-9)
+            if ps.op in {"below", "at most"}:
+                arg = (lhs_val - ps.threshold_si) / w_si
+            else:
+                arg = (ps.threshold_si - lhs_val) / w_si
+            arg = max(-60.0, min(60.0, arg))
+            active_passes[ps.regime_name] = 1.0 / (1.0 + math.exp(arg))
+
+        is_strained = any(w.violated for w in wall_statuses) or any(not p.satisfied for p in pact_statuses)
+
+        vals_disp: Dict[str, float] = {}
+        uncs_disp: Dict[str, float] = {}
+        units_map: Dict[str, str] = {}
+        for name, sep in self.pgir.seps.items():
+            vals_disp[name] = sep.from_si(final_env[name])
+            uncs_disp[name] = abs(sep.from_si(unc_si.get(name, 0.0), is_delta=True))
+            units_map[name] = sep.unit_name
+
+        return SettlerResult(
+            realm_name=self.pgir.name,
+            converged=converged and not is_strained,
+            is_strained=is_strained,
+            values_si=final_env,
+            values_display=vals_disp,
+            uncertainties_si=unc_si,
+            uncertainties_display=uncs_disp,
+            units=units_map,
+            wall_statuses=wall_statuses,
+            pact_statuses=pact_statuses,
+            active_passes=active_passes,
+            epistemic_warnings=epistemic_warnings,
+            objective_value=obj_val,
+            max_wall_violation_si=max_wall_viol,
+            max_pact_residual_si=max_pact_res,
+            iterations=nit,
+        )
+
+    def _max_violations(self, env: Dict[str, float]) -> Tuple[float, float]:
+        max_w = 0.0
+        for w in self.pgir.walls:
+            g = _safe_eval_expr(w.expr_str, env)
+            if g > max_w:
+                max_w = g
+        max_p = 0.0
+        for p in self.pgir.pacts:
+            r = abs(_safe_eval_expr(p.residual_expr, env))
+            if r > max_p:
+                max_p = r
+        return max_w, max_p
+
+    def _expr_uncertainty(self, expr_str: str, env: Dict[str, float], unc_si: Dict[str, float]) -> float:
+        """First-order sensitivity interval propagation Delta_f = sum_i |df/dx_i| * Delta_i."""
+        total = 0.0
+        base_f = _safe_eval_expr(expr_str, env)
+        for name, d_i in unc_si.items():
+            if d_i <= 0.0 or name not in expr_str:
+                continue
+            eps = max(abs(env.get(name, 0.0)) * 1e-6, 1e-7)
+            env2 = dict(env)
+            env2[name] = env[name] + eps
+            df = (_safe_eval_expr(expr_str, env2) - base_f) / eps
+            total += abs(df) * d_i
+        return total
+
+    def _propagate_uncertainties(self, env: Dict[str, float]) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
+        unc_si: Dict[str, float] = {n: s.si_uncertainty for n, s in self.pgir.seps.items()}
+        epistemic_warnings: List[Dict[str, Any]] = []
+
+        # AI Sway epistemic uncertainty + OOD checks
+        for idx in self.ai_sways:
+            sw = self.pgir.sways[idx]
+            pred = self._evaluate_ai_sway_in_display_or_si(idx, env)
+            unc_si[sw.target] = max(unc_si.get(sw.target, 0.0), pred.epistemic_uncertainty)
+            if pred.is_ood:
+                epistemic_warnings.append({
+                    "sway_target": sw.target,
+                    "dataset": sw.learned_from,
+                    "ood_distance": round(pred.ood_distance, 4),
+                    "epistemic_uncertainty_si": round(pred.epistemic_uncertainty, 6),
+                    "message": (
+                        f"Empirical AI Sway into '{sw.target}' (learned from {sw.learned_from}) "
+                        f"is operating outside its training envelope (OOD distance = {pred.ood_distance:.2f})."
+                    ),
+                })
+
+        # Propagate through explicit identity Pacts (2 passes to cover chains)
+        for _ in range(2):
+            for p in self.pgir.pacts:
+                if p.explicit_target:
+                    prop = self._expr_uncertainty(p.rhs_expr, env, unc_si)
+                    unc_si[p.explicit_target] = max(unc_si.get(p.explicit_target, 0.0), prop)
+
+        return unc_si, epistemic_warnings
+
+    # ------------------------------------------------------------------
+    # Continuous-Time Dynamic Simulation & Live Sensor Stream Mode
+    # ------------------------------------------------------------------
+
+    def simulate(
+        self,
+        duration_s: float = 3600.0,
+        steps: int = 24,
+        live_csv: Optional[Path] = None,
+    ) -> SettlerResult:
+        """Simulate continuous-time equilibrium evolution across RHYTHMs, ECHOs, and/or live CSV streams."""
+        trajectory: List[Dict[str, Any]] = []
+
+        if live_csv is not None and live_csv.is_file():
+            with live_csv.open("r", encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+            last_res: Optional[SettlerResult] = None
+            for step_i, row in enumerate(rows):
+                t_val = float(row.get("time", row.get("t", step_i)))
+                ov_disp: Dict[str, float] = {}
+                for k, v in row.items():
+                    if k is None or v is None or v.strip() == "":
+                        continue
+                    ks = k.strip()
+                    if ks in self.pgir.seps:
+                        ov_disp[ks] = float(v.strip())
+                res = self.settle(overrides_display=ov_disp)
+                last_res = res
+                trajectory.append({
+                    "time_s": t_val,
+                    "values_display": dict(res.values_display),
+                    "is_strained": res.is_strained,
+                    "active_passes": dict(res.active_passes),
+                })
+            if last_res is not None:
+                last_res.trajectory = trajectory
+                return last_res
+
+        # Rhythm & Echo continuous evolution
+        dt = duration_s / max(steps, 1)
+        history: List[Tuple[float, Dict[str, float]]] = []
+        last_res = None
+
+        for i in range(steps + 1):
+            t = i * dt
+            ov_si: Dict[str, float] = {}
+            for r in self.pgir.rhythms:
+                if r.kind == "periodic" and r.period_s > 0:
+                    val = r.baseline_si + r.amplitude_si * math.sin(2.0 * math.pi * t / r.period_s + r.phase)
+                    ov_si[r.target] = val
+                elif r.kind == "drift":
+                    base = self.pgir.seps[r.target].si_nominal or 0.0 if r.target in self.pgir.seps else 0.0
+                    ov_si[r.target] = base + r.drift_per_s * t
+
+            res = self.settle(overrides_si=ov_si)
+            history.append((t, dict(res.values_si)))
+            trajectory.append({
+                "time_s": round(t, 4),
+                "values_display": dict(res.values_display),
+                "is_strained": res.is_strained,
+                "active_passes": dict(res.active_passes),
+            })
+            last_res = res
+
+        assert last_res is not None
+        last_res.trajectory = trajectory
+        return last_res
+
+    # ------------------------------------------------------------------
+    # Declarative PROBE / WHAT IF Execution
+    # ------------------------------------------------------------------
+
+    def run_probes(self) -> List[Dict[str, Any]]:
+        """Execute all declared PROBE scenarios and return structured pass/fail reports."""
+        reports: List[Dict[str, Any]] = []
+        for pr in self.pgir.probes:
+            res = self.settle(overrides_si=pr.what_ifs_si)
+            checks: List[Dict[str, Any]] = []
+            passed = True
+
+            if pr.expect_no_wall_violated:
+                ok = not any(w.violated for w in res.wall_statuses)
+                checks.append({"expect": "no wall violated", "passed": ok})
+                passed = passed and ok
+
+            if pr.expect_strain:
+                ok = res.is_strained
+                checks.append({"expect": "strain", "passed": ok})
+                passed = passed and ok
+
+            for exp in pr.expects:
+                lhs_v = _safe_eval_expr(exp["lhs"], res.values_si)
+                rhs_v = _safe_eval_expr(exp["rhs"], res.values_si)
+                op = exp["op"]
+                if op == "below":
+                    ok = lhs_v < rhs_v + 1e-6
+                elif op == "above":
+                    ok = lhs_v > rhs_v - 1e-6
+                elif op == "at least":
+                    ok = lhs_v >= rhs_v - 1e-6
+                elif op == "at most":
+                    ok = lhs_v <= rhs_v + 1e-6
+                else:
+                    ok = abs(lhs_v - rhs_v) <= max(abs(rhs_v) * 0.05, 1e-4)
+                checks.append({"expect": f"{exp['lhs']} {op} {exp['rhs']}", "passed": ok})
+                passed = passed and ok
+
+            min_margin = min((w.margin_display for w in res.wall_statuses), default=float("inf"))
+            reports.append({
+                "probe": pr.name,
+                "passed": passed,
+                "is_strained": res.is_strained,
+                "min_wall_margin": None if math.isinf(min_margin) else round(min_margin, 6),
+                "checks": checks,
+            })
+        return reports

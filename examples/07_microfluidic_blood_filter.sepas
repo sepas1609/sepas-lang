@@ -1,0 +1,36 @@
+-- Flagship Realm 07: Multi-Compartment Microfluidic Plasma Separation Filter
+REALM   Microfluidic_Blood_Filter
+  DOMAIN      biomedical-microfluidics
+  PROFILE     SEPIS
+  FRAME       Chip_Channel
+
+  FIELD
+    ◫ Blood_Channel     across 0 to 40 millimeters   segments 8
+    ◫ Plasma_Channel    across 0 to 40 millimeters   segments 8
+    ◫ Nanopore_Membrane between Blood_Channel and Plasma_Channel   gradient diffusive
+
+  ◎ Pump_Pressure       in kpa                  tunable 2.0 to 25.0
+  ◎ Shear_Stress        in pascals              derived
+  ◎ Plasma_Flux         in ml per minute        derived
+  ◎ Channel_Shear_Gain  in unitless             fixed 0.0045
+  ◎ Membrane_Perm       in ml per minute per kpa  fixed 0.42
+
+  SWAY
+    Pump_Pressure       ↗   Plasma_Flux         across Nanopore_Membrane
+
+  PACT
+    Shear_Stress        ≡   Pump_Pressure * Channel_Shear_Gain
+    Plasma_Flux         ≡   Pump_Pressure * Membrane_Perm
+
+  WALL
+    ⊘ Shear_Stress above 90 pascals             because rbc_hemolysis_wall
+    ⊘ Pump_Pressure below 3.0 kpa               because clot_stagnation_floor
+
+  STASIS
+    ✦ Plasma_Flux       maximized               primary
+    ✦ Shear_Stress      held below 75 pascals   secondary
+
+  PROBE High_Viscosity_Check
+    WHAT IF Channel_Shear_Gain is 0.0055
+    EXPECT Shear_Stress below 90 pascals
+    EXPECT no wall violated

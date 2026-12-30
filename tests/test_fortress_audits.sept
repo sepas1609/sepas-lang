@@ -1,0 +1,232 @@
+"""Verification Fortress W7: Static Audits (Extensions, Imports, Stubs, Terminology, Banned Tokens, Archive)."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import os
+import re
+import sys
+import unittest
+from pathlib import Path
+from typing import Dict, List, Set
+
+from sepas.gui.app import DEFAULT_TEMPLATE, render_workbench_html
+from sepas.lexer import BANNED_KEYWORDS, BANNED_SYMBOLS
+from sepas.parser import parse_source
+from sepas.testing.fixtures import get_repo_root
+from sepas.testing.ledger import (
+    ALLOWED_EXTENSIONLESS,
+    ALLOWED_EXTENSIONS,
+    BANNED_TERMINOLOGY,
+    V1_ARCHIVE_SHA256,
+)
+
+REPO_ROOT = get_repo_root()
+_SKIP_DIRS = {"__pycache__", ".git"}
+
+
+def _iter_repo_files(root: Path) -> List[Path]:
+    found: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for fname in sorted(filenames):
+            found.append(Path(dirpath) / fname)
+    return found
+
+
+def _iter_code_files(root: Path) -> List[Path]:
+    files: List[Path] = []
+    for base_name, pat in (("src", "*.sepk"), ("benchmarks", "*.sepk"), ("tests", "*.sepk"), ("tests", "*.sept")):
+        base = root / base_name
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob(pat)):
+            if any(part in _SKIP_DIRS for part in p.parts):
+                continue
+            files.append(p)
+    return files
+
+
+class TestFortressAudits(unittest.TestCase):
+    def test_pure_extensions_allow_list(self) -> None:
+        ext_set = set(ALLOWED_EXTENSIONS)
+        extless_set = set(ALLOWED_EXTENSIONLESS)
+        offenders: List[str] = []
+
+        for path in _iter_repo_files(REPO_ROOT):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            if path.suffix:
+                if path.suffix not in ext_set:
+                    offenders.append(f"{rel} (disallowed suffix '{path.suffix}')")
+            else:
+                if rel not in extless_set:
+                    offenders.append(f"{rel} (unlisted extensionless file)")
+
+        self.assertEqual(offenders, [], f"Disallowed file extensions detected:\n" + "\n".join(offenders))
+        self.assertLessEqual(len(ALLOWED_EXTENSIONS), 9)
+        self.assertLessEqual(len(ALLOWED_EXTENSIONLESS), 9)
+
+    def test_zero_third_party_imports_in_src_tests_benchmarks(self) -> None:
+        e2e_dir = REPO_ROOT / "tests" / "e2e"
+        e2e_siblings: Set[str] = (
+            {p.stem for p in e2e_dir.glob("*.sepk")} if e2e_dir.is_dir() else set()
+        )
+        allowed_top = set(sys.stdlib_module_names) | {"sepas"}
+        violations: List[str] = []
+
+        for path in _iter_code_files(REPO_ROOT):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            local_allowed = set(allowed_top)
+            if path.is_relative_to(e2e_dir):
+                local_allowed |= e2e_siblings
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top not in local_allowed:
+                            violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        continue
+                    if node.module:
+                        top = node.module.split(".")[0]
+                        if top not in local_allowed:
+                            violations.append(f"{rel}:{node.lineno}: from {node.module} import ...")
+
+        self.assertEqual(violations, [], f"Non-stdlib imports detected:\n" + "\n".join(violations))
+
+    def test_zero_stub_markers(self) -> None:
+        # Dynamic construction prevents this audit suite from matching its own rule list
+        marker_tokens = (
+            "TO" + "DO",
+            "FIX" + "ME",
+            "X" * 3,
+            "NotImplemented" + "Error",
+            "place" + "holder",
+            "mo" + "ck",
+        )
+        stub_re = re.compile(r"\b(" + "|".join(marker_tokens) + r")\b", re.IGNORECASE)
+        hits: List[str] = []
+
+        for path in _iter_code_files(REPO_ROOT):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if "CAPABILITY-FLAGGED" in line:
+                    continue
+                m = stub_re.search(line)
+                if m:
+                    hits.append(f"{rel}:{lineno}: [{m.group(0)}] {line.strip()}")
+
+        self.assertEqual(hits, [], f"Stub markers detected:\n" + "\n".join(hits))
+
+    def test_pure_sepas_terminology_active_surfaces(self) -> None:
+        compiled: List[re.Pattern[str]] = [
+            re.compile(pat, re.IGNORECASE) for pat, _ in BANNED_TERMINOLOGY
+        ]
+        hits: List[str] = []
+
+        def scan_text(label: str, text: str, allow_negative_assertion_loop: bool = False) -> None:
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if allow_negative_assertion_loop and re.match(r"^\s*for\s+forbidden\s+in\s*\(", line):
+                    continue
+                for rx in compiled:
+                    m = rx.search(line)
+                    if m:
+                        hits.append(f"{label}:{lineno}: [{m.group(0)}] {line.strip()[:120]}")
+
+        # 1. Launchers & bin/*
+        launch_file = REPO_ROOT / "sepas-launch"
+        if launch_file.is_file():
+            scan_text("sepas-launch", launch_file.read_text(encoding="utf-8"))
+        for bp in sorted((REPO_ROOT / "bin").iterdir()):
+            if bp.is_file():
+                scan_text(f"bin/{bp.name}", bp.read_text(encoding="utf-8"))
+
+        # 2. Rendered GUI Workbench HTML
+        html_out = render_workbench_html(DEFAULT_TEMPLATE, "untitled.sepas", [])
+        scan_text("render_workbench_html()", html_out)
+
+        # 3. User-facing diagnostics, REPL, compiler CLI, debugger
+        for rel in (
+            "src/sepas/diagnostics/__init__.sepk",
+            "src/sepas/cli/repl.sepk",
+            "src/sepas/compiler/cli.sepk",
+            "src/sepas/compiler/debugger.sepk",
+        ):
+            fp = REPO_ROOT / rel
+            scan_text(rel, fp.read_text(encoding="utf-8"))
+
+        # 4. All .sepas realms in examples/, std/, tests/fixtures/
+        for base in ("examples", "std", "tests/fixtures"):
+            bdir = REPO_ROOT / base
+            if bdir.is_dir():
+                for sp in sorted(bdir.rglob("*.sepas")):
+                    rel = sp.relative_to(REPO_ROOT).as_posix()
+                    scan_text(rel, sp.read_text(encoding="utf-8"))
+
+        # 5. All M1 kernel & test modules
+        for p in sorted((REPO_ROOT / "src" / "sepas" / "core").glob("*.sepk")):
+            rel = p.relative_to(REPO_ROOT).as_posix()
+            scan_text(rel, p.read_text(encoding="utf-8"))
+        for p in sorted((REPO_ROOT / "src" / "sepas" / "testing").glob("*.sepk")):
+            rel = p.relative_to(REPO_ROOT).as_posix()
+            scan_text(rel, p.read_text(encoding="utf-8"))
+        for pat in ("test_core_*.sept", "test_fortress_*.sept"):
+            for p in sorted((REPO_ROOT / "tests").glob(pat)):
+                rel = p.relative_to(REPO_ROOT).as_posix()
+                scan_text(rel, p.read_text(encoding="utf-8"), allow_negative_assertion_loop=True)
+
+        self.assertEqual(hits, [], f"Banned terminology detected:\n" + "\n".join(hits))
+
+    def test_banned_token_scientist_first_diagnostics(self) -> None:
+        # Verify every active banned keyword triggers SEP005 with a suggestion
+        for kw in sorted(BANNED_KEYWORDS.keys()):
+            src = (
+                "REALM Banned_Kw_Check\n"
+                "  ◎ X in watts tunable 0 to 10\n"
+                f"  {kw} X\n"
+            )
+            _, diags = parse_source(src, f"kw_{kw}.sepas")
+            self.assertTrue(diags.has_errors, f"Banned keyword '{kw}' was not rejected")
+            codes = {d.code for d in diags.errors}
+            self.assertIn("SEP005", codes, f"Expected SEP005 for '{kw}', got {codes}")
+            sep5 = [d for d in diags.errors if d.code == "SEP005"]
+            self.assertTrue(all(bool(d.suggestion) for d in sep5), f"Missing suggestion for '{kw}'")
+            rendered = diags.format_all(src)
+            self.assertNotIn("Unexpected token", rendered, f"Jargon leaked for '{kw}'")
+
+        # Verify all 8 banned imperative operators/symbols trigger SEP002 or SEP003
+        banned_ops_and_syms: Dict[str, str] = {
+            "=": "SEP002",
+            "==": "SEP002",
+            "!=": "SEP002",
+            **{sym: "SEP003" for sym in sorted(BANNED_SYMBOLS.keys())},
+        }
+        self.assertEqual(len(banned_ops_and_syms), 8)
+        for tok, expected_code in banned_ops_and_syms.items():
+            src = (
+                "REALM Banned_Sym_Check\n"
+                "  ◎ X in watts tunable 0 to 10\n"
+                "  PACT\n"
+                f"    X {tok} 5\n"
+            )
+            _, diags = parse_source(src, "sym_check.sepas")
+            self.assertTrue(diags.has_errors, f"Banned token '{tok}' was not rejected")
+            codes = {d.code for d in diags.errors}
+            self.assertIn(expected_code, codes, f"Expected {expected_code} for '{tok}', got {codes}")
+            matching = [d for d in diags.errors if d.code == expected_code]
+            self.assertTrue(all(bool(d.suggestion) for d in matching), f"Missing suggestion for '{tok}'")
+            self.assertNotIn("Unexpected token", diags.format_all(src))
+
+    def test_v1_archive_integrity_sha256(self) -> None:
+        zip_path = REPO_ROOT.parent / "sepas-lang-v1.0.zip"
+        self.assertTrue(zip_path.is_file(), f"Missing baseline archive: {zip_path}")
+        actual = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+        self.assertEqual(actual, V1_ARCHIVE_SHA256)
+
+
+if __name__ == "__main__":
+    unittest.main()

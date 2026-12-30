@@ -1,0 +1,14 @@
+REALM Magnitude_Extremes
+  ◎ Micro_Gap    in um     tunable 1 to 10
+  ◎ Macro_Span   in km     tunable 1 to 5
+  ◎ Total_Length in meters derived
+
+  PACT
+    Total_Length ≡ Micro_Gap + Macro_Span
+
+  WALL
+    ⊘ Total_Length below 1000 meters because min_span
+
+  STASIS
+    ✦ Micro_Gap  held near 3 um primary
+    ✦ Macro_Span held near 2 km primary

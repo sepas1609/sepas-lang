@@ -1,0 +1,481 @@
+"""SEPAS Self-Contained Linear Algebra, Sparsity Graphs & Guarded Solvers (Stdlib-Only)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact v1.0 Scalar & Vector Primitives (bit-identical float operations)
+# ---------------------------------------------------------------------------
+
+def clamp(v: float, lo: Optional[float], hi: Optional[float]) -> float:
+    if lo is not None and v < lo:
+        v = lo
+    if hi is not None and v > hi:
+        v = hi
+    return v
+
+
+def project_box(
+    x: Sequence[float],
+    bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+) -> List[float]:
+    return [clamp(x[i], bounds[i][0], bounds[i][1]) for i in range(len(x))]
+
+
+def dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def norm2(a: Sequence[float]) -> float:
+    return math.sqrt(sum(x * x for x in a))
+
+
+def norm_inf(a: Sequence[float]) -> float:
+    return max((abs(x) for x in a), default=0.0)
+
+
+# Preserve exact v1.0 private aliases
+_clamp = clamp
+_project = project_box
+_dot = dot
+_norm2 = norm2
+
+
+def quantile_linear(values: Sequence[float], q: float) -> float:
+    """Linear-interpolated empirical quantile (zero external dependencies)."""
+    if not values:
+        return 0.0
+    s = sorted(float(v) for v in values)
+    n = len(s)
+    if n == 1:
+        return s[0]
+    pos = max(0.0, min(1.0, q)) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+# ---------------------------------------------------------------------------
+# 2. Sparsity Graphs & Sparse CSR Matrix (N3)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AdjacencyGraph:
+    """Deterministic sparsity/adjacency graph with sorted nodes, neighbors, and components."""
+
+    nodes: List[str]
+    node_index: Dict[str, int]
+    edges: Dict[str, List[str]]
+    neighbors: Dict[str, List[str]]
+    components: List[List[str]]
+
+
+def build_sparsity_graph(
+    edges: Sequence[Tuple[str, str]],
+    nodes: Optional[Sequence[str]] = None,
+) -> AdjacencyGraph:
+    """Construct a deterministic adjacency graph from `(u, v)` edges."""
+    node_set = set(str(n) for n in (nodes or ()))
+    dir_map: Dict[str, set] = {}
+    undir_map: Dict[str, set] = {}
+
+    for n in node_set:
+        dir_map.setdefault(n, set())
+        undir_map.setdefault(n, set())
+
+    for u_raw, v_raw in edges:
+        u = str(u_raw)
+        v = str(v_raw)
+        node_set.add(u)
+        node_set.add(v)
+        dir_map.setdefault(u, set()).add(v)
+        dir_map.setdefault(v, set())
+        undir_map.setdefault(u, set()).add(v)
+        undir_map.setdefault(v, set()).add(u)
+        if u == v:
+            undir_map[u].discard(u)
+
+    sorted_nodes = sorted(node_set)
+    node_index = {n: idx for idx, n in enumerate(sorted_nodes)}
+    sorted_edges = {n: sorted(dir_map.get(n, set())) for n in sorted_nodes}
+    sorted_neighbors = {n: sorted(undir_map.get(n, set())) for n in sorted_nodes}
+
+    visited: set = set()
+    components: List[List[str]] = []
+    for start in sorted_nodes:
+        if start in visited:
+            continue
+        comp: List[str] = []
+        queue: List[str] = [start]
+        visited.add(start)
+        head = 0
+        while head < len(queue):
+            curr = queue[head]
+            head += 1
+            comp.append(curr)
+            for nb in sorted_neighbors.get(curr, ()):
+                if nb not in visited:
+                    visited.add(nb)
+                    queue.append(nb)
+        components.append(sorted(comp))
+
+    return AdjacencyGraph(
+        nodes=sorted_nodes,
+        node_index=node_index,
+        edges=sorted_edges,
+        neighbors=sorted_neighbors,
+        components=components,
+    )
+
+
+@dataclass
+class SparseCSR:
+    """Pure-stdlib row-compressed sparse matrix with sorted column indices per row."""
+
+    nrows: int
+    ncols: int
+    rows: List[List[Tuple[int, float]]]
+
+    @classmethod
+    def from_dense(cls, mat: Sequence[Sequence[float]], tol: float = 0.0) -> "SparseCSR":
+        nrows = len(mat)
+        ncols = len(mat[0]) if nrows > 0 else 0
+        rows: List[List[Tuple[int, float]]] = []
+        for r in range(nrows):
+            row_entries: List[Tuple[int, float]] = []
+            for c in range(ncols):
+                val = float(mat[r][c])
+                if abs(val) > tol:
+                    row_entries.append((c, val))
+            rows.append(row_entries)
+        return cls(nrows=nrows, ncols=ncols, rows=rows)
+
+    @classmethod
+    def from_triplets(
+        cls,
+        nrows: int,
+        ncols: int,
+        triplets: Sequence[Tuple[int, int, float]],
+        tol: float = 0.0,
+    ) -> "SparseCSR":
+        acc: List[Dict[int, float]] = [{} for _ in range(nrows)]
+        for r, c, v in triplets:
+            if 0 <= r < nrows and 0 <= c < ncols:
+                acc[r][c] = acc[r].get(c, 0.0) + float(v)
+        rows: List[List[Tuple[int, float]]] = []
+        for r in range(nrows):
+            row_entries = [(c, acc[r][c]) for c in sorted(acc[r].keys()) if abs(acc[r][c]) > tol]
+            rows.append(row_entries)
+        return cls(nrows=nrows, ncols=ncols, rows=rows)
+
+    def to_dense(self) -> List[List[float]]:
+        out = [[0.0] * self.ncols for _ in range(self.nrows)]
+        for r, row in enumerate(self.rows):
+            for c, v in row:
+                out[r][c] = v
+        return out
+
+    def transpose(self) -> "SparseCSR":
+        triplets: List[Tuple[int, int, float]] = []
+        for r, row in enumerate(self.rows):
+            for c, v in row:
+                triplets.append((c, r, v))
+        return SparseCSR.from_triplets(self.ncols, self.nrows, triplets)
+
+    def diagonal(self) -> List[float]:
+        diag = [0.0] * min(self.nrows, self.ncols)
+        for r in range(min(self.nrows, self.ncols)):
+            for c, v in self.rows[r]:
+                if c == r:
+                    diag[r] = v
+                    break
+        return diag
+
+    def nnz(self) -> int:
+        return sum(len(row) for row in self.rows)
+
+
+def sparse_matvec(
+    mat: Union[SparseCSR, Sequence[Sequence[float]], Dict[Tuple[int, int], float]],
+    x: Sequence[float],
+    nrows: Optional[int] = None,
+) -> List[float]:
+    """Compute matrix-vector product `y = A @ x` exploiting non-zero entries only."""
+    if isinstance(mat, SparseCSR):
+        return [sum(v * float(x[c]) for c, v in row) for row in mat.rows]
+    if isinstance(mat, dict):
+        n = nrows if nrows is not None else (max((r for r, _ in mat.keys()), default=-1) + 1)
+        y = [0.0] * n
+        for (r, c) in sorted(mat.keys()):
+            if 0 <= r < n and 0 <= c < len(x):
+                y[r] += float(mat[(r, c)]) * float(x[c])
+        return y
+    return [sum(float(v) * float(x[c]) for c, v in enumerate(row)) for row in mat]
+
+
+# ---------------------------------------------------------------------------
+# 3. Guarded Linear Solvers & Matrix Factorizations (N6, N10)
+# ---------------------------------------------------------------------------
+
+def cholesky_factor(
+    mat: Sequence[Sequence[float]],
+    jitter: float = 1e-12,
+) -> Tuple[List[List[float]], bool]:
+    """Compute lower-triangular Cholesky factor `L` such that `L @ L^T ~= mat`.
+
+    First attempts exact factorization with zero jitter; if semi-definite or
+    mildly indefinite due to rounding, applies escalating diagonal jitter.
+    Returns `(L, success)`.
+    """
+    n = len(mat)
+    if n == 0:
+        return [], True
+
+    sym = [
+        [0.5 * (float(mat[i][j]) + float(mat[j][i])) for j in range(n)]
+        for i in range(n)
+    ]
+
+    shifts = [0.0, max(jitter, 1e-15), 1e-9, 1e-6, 1e-4, 1e-2]
+    for shift in shifts:
+        L = [[0.0] * n for _ in range(n)]
+        ok = True
+        for i in range(n):
+            for j in range(i + 1):
+                s = sym[i][j] + (shift if i == j else 0.0)
+                for k in range(j):
+                    s -= L[i][k] * L[j][k]
+                if i == j:
+                    if s <= 1e-15 or not math.isfinite(s):
+                        ok = False
+                        break
+                    L[i][j] = math.sqrt(s)
+                else:
+                    L[i][j] = s / L[j][j]
+            if not ok:
+                break
+        if ok:
+            return L, True
+
+    # Safe diagonal fallback if matrix is severely indefinite
+    L_diag = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        L_diag[i][i] = math.sqrt(max(sym[i][i], 1e-12))
+    return L_diag, False
+
+
+def _solve_pivoted_dense(
+    A: Sequence[Sequence[float]],
+    b: Sequence[float],
+) -> Tuple[List[float], bool, List[float]]:
+    """Scaled partial-pivoted Gaussian elimination returning `(x, ok, pivots)`."""
+    n = len(A)
+    M = [[float(A[i][j]) for j in range(n)] for i in range(n)]
+    rhs = [float(b[i]) for i in range(n)]
+    pivots: List[float] = []
+
+    for col in range(n):
+        best_row = col
+        best_val = 0.0
+        for r in range(col, n):
+            row_max = max((abs(M[r][c]) for c in range(col, n)), default=0.0)
+            score = abs(M[r][col]) / row_max if row_max > 0.0 else 0.0
+            if score > best_val:
+                best_val = score
+                best_row = r
+        if best_row != col:
+            M[col], M[best_row] = M[best_row], M[col]
+            rhs[col], rhs[best_row] = rhs[best_row], rhs[col]
+
+        piv = M[col][col]
+        pivots.append(piv)
+        if abs(piv) <= 1e-15 or not math.isfinite(piv):
+            return [0.0] * n, False, pivots
+
+        for r in range(col + 1, n):
+            factor = M[r][col] / piv
+            if factor == 0.0:
+                continue
+            M[r][col] = 0.0
+            for c in range(col + 1, n):
+                M[r][c] -= factor * M[col][c]
+            rhs[r] -= factor * rhs[col]
+
+    x = [0.0] * n
+    for r in range(n - 1, -1, -1):
+        acc = rhs[r]
+        for c in range(r + 1, n):
+            acc -= M[r][c] * x[c]
+        if abs(M[r][r]) <= 1e-15:
+            return [0.0] * n, False, pivots
+        x[r] = acc / M[r][r]
+        if not math.isfinite(x[r]):
+            return [0.0] * n, False, pivots
+
+    return x, True, pivots
+
+
+def guarded_linear_solve(
+    A: Sequence[Sequence[float]],
+    b: Sequence[float],
+    reg: float = 1e-12,
+    cond_warn: float = 1e8,
+) -> Dict[str, Any]:
+    """Solve `A @ x = b` with equilibration, pivot monitoring, and Tikhonov regularization.
+
+    Never raises `ZeroDivisionError` or hangs on singular/ill-conditioned systems.
+    """
+    n = len(A)
+    if n == 0:
+        return {
+            "x": [],
+            "success": True,
+            "regularized": False,
+            "rank_deficient": False,
+            "cond_est": 1.0,
+            "conditioning_flag": "well_conditioned",
+            "residual_norm": 0.0,
+        }
+
+    # Row and column equilibration
+    r_scales = [max((abs(float(v)) for v in A[i]), default=1.0) for i in range(n)]
+    r_scales = [rs if rs > 1e-15 else 1.0 for rs in r_scales]
+    M = [[float(A[i][j]) / r_scales[i] for j in range(n)] for i in range(n)]
+    rhs = [float(b[i]) / r_scales[i] for i in range(n)]
+
+    c_scales = [max((abs(M[i][j]) for i in range(n)), default=1.0) for j in range(n)]
+    c_scales = [cs if cs > 1e-15 else 1.0 for cs in c_scales]
+    for i in range(n):
+        for j in range(n):
+            M[i][j] /= c_scales[j]
+
+    y, ok, pivots = _solve_pivoted_dense(M, rhs)
+    max_piv = max((abs(p) for p in pivots), default=1.0)
+    min_piv = min((abs(p) for p in pivots), default=0.0)
+    piv_ratio = (max_piv / min_piv) if (ok and min_piv > 1e-16) else 1e16
+
+    r_ratio = max(r_scales) / max(min(r_scales), 1e-15)
+    c_ratio = max(c_scales) / max(min(c_scales), 1e-15)
+    cond_est = min(1e16, max(piv_ratio, piv_ratio * min(max(r_ratio, c_ratio), 1e4)))
+
+    regularized = False
+    rank_deficient = (not ok) or (min_piv <= 1e-14 * max(1.0, max_piv))
+
+    x = [y[j] / c_scales[j] for j in range(n)] if ok else [0.0] * n
+    res_vec = [sum(float(A[i][j]) * x[j] for j in range(n)) - float(b[i]) for i in range(n)]
+    res_norm = norm2(res_vec) if ok else float("inf")
+    b_norm = max(1.0, norm2([float(v) for v in b]))
+
+    # Engage Tikhonov-regularized normal equations if rank-deficient or unstable residual
+    if (not ok) or rank_deficient or (res_norm > 1e-4 * b_norm and cond_est >= 1e12):
+        regularized = True
+        MtM = [[0.0] * n for _ in range(n)]
+        Mtb = [0.0] * n
+        for i in range(n):
+            row = M[i]
+            ri = rhs[i]
+            for j in range(n):
+                Mtb[j] += row[j] * ri
+                rj = row[j]
+                for k in range(n):
+                    MtM[j][k] += rj * row[k]
+        mtm_scale = max((abs(MtM[i][i]) for i in range(n)), default=1.0)
+        mtm_scale = max(mtm_scale, 1.0)
+        reg_eff = max(reg, 1e-12) * mtm_scale
+        solved_reg = False
+        for _ in range(10):
+            reg_mat = [[MtM[i][j] + (reg_eff if i == j else 0.0) for j in range(n)] for i in range(n)]
+            y_reg, ok_reg, _ = _solve_pivoted_dense(reg_mat, Mtb)
+            if ok_reg:
+                x = [y_reg[j] / c_scales[j] for j in range(n)]
+                solved_reg = True
+                break
+            reg_eff *= 10.0
+        if not solved_reg:
+            x = [0.0] * n
+        res_vec = [sum(float(A[i][j]) * x[j] for j in range(n)) - float(b[i]) for i in range(n)]
+        res_norm = norm2(res_vec)
+        ok = solved_reg
+
+    if rank_deficient or cond_est >= 1e12:
+        cond_flag = "pathological"
+    elif cond_est >= cond_warn:
+        cond_flag = "ill_conditioned"
+    else:
+        cond_flag = "well_conditioned"
+
+    return {
+        "x": x,
+        "success": bool(ok),
+        "regularized": regularized,
+        "rank_deficient": rank_deficient,
+        "cond_est": float(cond_est),
+        "conditioning_flag": cond_flag,
+        "residual_norm": float(res_norm),
+    }
+
+
+def sparse_cg_solve(
+    mat: SparseCSR,
+    b: Sequence[float],
+    tol: float = 1e-10,
+    maxiter: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Jacobi-preconditioned Conjugate Gradient solver for SPD sparse systems."""
+    n = mat.nrows
+    if n == 0:
+        return {"x": [], "success": True, "nit": 0, "residual_norm": 0.0}
+
+    rhs = [float(v) for v in b]
+    b_norm = norm2(rhs)
+    if b_norm <= 1e-15:
+        return {"x": [0.0] * n, "success": True, "nit": 0, "residual_norm": 0.0}
+
+    diag = mat.diagonal()
+    inv_diag = [1.0 / d if abs(d) > 1e-15 else 1.0 for d in diag]
+
+    x = [0.0] * n
+    r = rhs.copy()
+    z = [inv_diag[i] * r[i] for i in range(n)]
+    p = z.copy()
+    rz_old = dot(r, z)
+
+    limit = maxiter if maxiter is not None else max(20, 4 * n)
+    target = max(tol * b_norm, tol * 1e-2)
+    nit = 0
+    res_norm = norm2(r)
+
+    for it in range(1, limit + 1):
+        nit = it
+        Ap = sparse_matvec(mat, p)
+        pAp = dot(p, Ap)
+        if pAp <= 1e-30:
+            break
+        alpha = rz_old / pAp
+        for i in range(n):
+            x[i] += alpha * p[i]
+            r[i] -= alpha * Ap[i]
+        res_norm = norm2(r)
+        if res_norm <= target:
+            return {"x": x, "success": True, "nit": nit, "residual_norm": float(res_norm)}
+        for i in range(n):
+            z[i] = inv_diag[i] * r[i]
+        rz_new = dot(r, z)
+        if abs(rz_old) <= 1e-30:
+            break
+        beta = rz_new / rz_old
+        for i in range(n):
+            p[i] = z[i] + beta * p[i]
+        rz_old = rz_new
+
+    return {
+        "x": x,
+        "success": res_norm <= max(target * 10.0, 1e-7),
+        "nit": nit,
+        "residual_norm": float(res_norm),
+    }

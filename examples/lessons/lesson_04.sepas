@@ -1,0 +1,5 @@
+REALM L04_PactId
+  ◎ A in watts fixed 40
+  ◎ B in watts derived
+  PACT
+    B ≡ A * 2

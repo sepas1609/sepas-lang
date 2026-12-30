@@ -1,0 +1,236 @@
+"""SEPAS Language Server Protocol (LSP) Implementation (JSON-RPC 2.0 over stdio).
+
+Provides:
+- Real-time Scientist-First diagnostics (`textDocument/publishDiagnostics`)
+- Hover tooltips (`textDocument/hover`) showing SI dimension, frame, bounds, and settled equilibrium
+- Glyph & keyword autocomplete (`textDocument/completion`)
+- Lossless document formatting (`textDocument/formatting`)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from typing import Any, BinaryIO, Dict, List, Optional
+
+from sepas import __version__
+from sepas.analyzer import analyze_source
+from sepas.formatter import format_source
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+from sepas.units import dim_name
+
+GLYPH_COMPLETIONS = [
+    {"label": "\\sep", "insertText": "◎ ", "detail": "Sep presence (◎)", "documentation": "Declare a physical or biological Sep quantity."},
+    {"label": "\\sway+", "insertText": "↗ ", "detail": "Positive Sway (↗)", "documentation": "Continuous driving, feeding, or amplifying influence."},
+    {"label": "\\sway-", "insertText": "↘ ", "detail": "Negative Sway (↘)", "documentation": "Continuous draining, inhibiting, or damping influence."},
+    {"label": "\\pact", "insertText": "≡ ", "detail": "Identity Pact (≡)", "documentation": "Exact simultaneous algebraic or structural identity."},
+    {"label": "\\bidir", "insertText": "⇄ ", "detail": "Bidirectional Pact (⇄)", "documentation": "Simultaneous two-way exchange or equilibrium law."},
+    {"label": "\\pass", "insertText": "⫶ ", "detail": "Pass Regime (⫶)", "documentation": "Smooth phase boundary or operating regime shift."},
+    {"label": "\\wall", "insertText": "⊘ ", "detail": "Hard Wall (⊘)", "documentation": "Absolute physical, thermal, biological, or safety invariant."},
+    {"label": "\\stasis", "insertText": "✦ ", "detail": "Stasis Goal (✦)", "documentation": "Target equilibrium, harmony, or Pareto objective."},
+    {"label": "\\field", "insertText": "◫ ", "detail": "Spatial Field (◫)", "documentation": "Spatial continuum, compartment, or membrane."},
+    {"label": "\\rhythm", "insertText": "∿ ", "detail": "Rhythm / Pulse (∿)", "documentation": "Cyclic external forcing or drift."},
+    {"label": "\\echo", "insertText": "⤺ ", "detail": "Echo / Lag (⤺)", "documentation": "Transport delay or biological incubation lag."},
+    {"label": "\\uncert", "insertText": "± ", "detail": "Uncertainty (±)", "documentation": "Measurement error or interval bound."},
+    {"label": "\\bridge", "insertText": "⇌ ", "detail": "Realm Bridge (⇌)", "documentation": "Coupling boundary transferring Seps across two REALMs."},
+    {"label": "\\observe", "insertText": "◉ ", "detail": "Observe (◉)", "documentation": "Derived telemetry quantity or gradient/flux readout."},
+    {"label": "\\feedback", "insertText": "⟳ ", "detail": "Feedback (⟳)", "documentation": "Closed-loop regulation toward a target setpoint."},
+    {"label": "\\envelope", "insertText": "⬡ ", "detail": "Envelope (⬡)", "documentation": "Two-sided safe operating band."},
+    {"label": "\\spectrum", "insertText": "◇ ", "detail": "Spectrum (◇)", "documentation": "Declarative parameter sweep axis inside EXPLORE."},
+    {"label": "\\step", "insertText": "⇢ ", "detail": "Pulse-Step (⇢)", "documentation": "Sweep range increment operator."},
+    {"label": "\\assimilate", "insertText": "≋ ", "detail": "Assimilation (≋)", "documentation": "Live CSV data stream fused into a Sep Vessel."},
+]
+
+
+class SepasLSPServer:
+    """Stateless-friendly JSON-RPC 2.0 LSP server for SEPAS."""
+
+    def __init__(self) -> None:
+        self.documents: Dict[str, str] = {}
+        self.shutdown_requested = False
+
+    def handle_message(self, msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Process one JSON-RPC message and return 0+ outgoing JSON-RPC messages."""
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        params = msg.get("params") or {}
+        outgoing: List[Dict[str, Any]] = []
+
+        if method == "initialize":
+            outgoing.append({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "serverInfo": {"name": "sepas-lsp", "version": __version__},
+                    "capabilities": {
+                        "textDocumentSync": 1,
+                        "hoverProvider": True,
+                        "completionProvider": {"triggerCharacters": ["\\", "@", "~"]},
+                        "documentFormattingProvider": True,
+                    },
+                },
+            })
+        elif method == "initialized":
+            pass
+        elif method == "shutdown":
+            self.shutdown_requested = True
+            outgoing.append({"jsonrpc": "2.0", "id": msg_id, "result": None})
+        elif method == "textDocument/didOpen":
+            td = params.get("textDocument", {})
+            uri = td.get("uri", "")
+            text = td.get("text", "")
+            self.documents[uri] = text
+            outgoing.append(self._publish_diagnostics(uri, text))
+        elif method == "textDocument/didChange":
+            td = params.get("textDocument", {})
+            uri = td.get("uri", "")
+            changes = params.get("contentChanges", [])
+            if changes:
+                self.documents[uri] = changes[-1].get("text", "")
+                outgoing.append(self._publish_diagnostics(uri, self.documents[uri]))
+        elif method == "textDocument/hover":
+            uri = params.get("textDocument", {}).get("uri", "")
+            pos = params.get("position", {"line": 0, "character": 0})
+            outgoing.append({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": self._compute_hover(uri, pos.get("line", 0), pos.get("character", 0)),
+            })
+        elif method == "textDocument/completion":
+            outgoing.append({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"isIncomplete": False, "items": GLYPH_COMPLETIONS},
+            })
+        elif method == "textDocument/formatting":
+            uri = params.get("textDocument", {}).get("uri", "")
+            src = self.documents.get(uri, "")
+            formatted = format_source(src, mode="unicode")
+            lines = src.splitlines()
+            outgoing.append({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": [
+                    {
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": len(lines) + 1, "character": 0},
+                        },
+                        "newText": formatted,
+                    }
+                ],
+            })
+        elif msg_id is not None:
+            outgoing.append({"jsonrpc": "2.0", "id": msg_id, "result": None})
+
+        return outgoing
+
+    def _publish_diagnostics(self, uri: str, text: str) -> Dict[str, Any]:
+        analysis = analyze_source(text, filename=uri)
+        lsp_diags: List[Dict[str, Any]] = []
+        for d in analysis.diagnostics.items:
+            line = max(0, (d.span.line - 1) if d.span else 0)
+            col = max(0, (d.span.column - 1) if d.span else 0)
+            end_col = max(col + 1, (d.span.end_column - 1) if d.span else col + 1)
+            sev = 1 if d.severity.value == "error" else (2 if d.severity.value == "warning" else 3)
+            msg = f"{d.title}: {d.message}"
+            if d.suggestion:
+                msg += f" Suggestion: {d.suggestion}"
+            lsp_diags.append({
+                "range": {
+                    "start": {"line": line, "character": col},
+                    "end": {"line": line, "character": end_col},
+                },
+                "severity": sev,
+                "code": d.code,
+                "source": "sepas",
+                "message": msg,
+            })
+        return {
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": lsp_diags},
+        }
+
+    def _compute_hover(self, uri: str, line_idx: int, char_idx: int) -> Optional[Dict[str, Any]]:
+        src = self.documents.get(uri, "")
+        lines = src.splitlines()
+        if not (0 <= line_idx < len(lines)):
+            return None
+        line = lines[line_idx]
+        # Extract identifier under cursor
+        word = None
+        for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", line):
+            if m.start() <= char_idx <= m.end():
+                word = m.group(0)
+                break
+        if not word:
+            return None
+
+        pgir, analysis = compile_to_pgir(src, filename=uri)
+        if word not in pgir.seps:
+            return None
+
+        sep = pgir.seps[word]
+        settled_txt = ""
+        if analysis.ok:
+            try:
+                res = Settler(pgir).settle()
+                v = res.values_display.get(word)
+                if v is not None:
+                    settled_txt = f"\n- **Equilibrium:** `{v:.4g} {sep.unit_name}`"
+            except Exception:
+                pass
+        md = (
+            f"**Sep `◎ {sep.name}`** (`{sep.mode}`)\n"
+            f"- **Unit:** `{sep.unit_name}` · **SI Dimension:** `{dim_name(sep.unit_dim)}`\n"
+            f"- **Frame:** `{sep.frame or 'Scalar'}`"
+            f"{settled_txt}"
+        )
+        return {"contents": {"kind": "markdown", "value": md}}
+
+
+def read_lsp_message(stream: BinaryIO) -> Optional[Dict[str, Any]]:
+    headers: Dict[str, str] = {}
+    while True:
+        line_b = stream.readline()
+        if not line_b:
+            return None
+        line = line_b.decode("utf-8").strip()
+        if not line:
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    body = stream.read(length)
+    return json.loads(body.decode("utf-8"))
+
+
+def write_lsp_message(stream: BinaryIO, payload: Dict[str, Any]) -> None:
+    body = json.dumps(payload).encode("utf-8")
+    header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+    stream.write(header + body)
+    stream.flush()
+
+
+def main() -> None:
+    server = SepasLSPServer()
+    in_stream = sys.stdin.buffer
+    out_stream = sys.stdout.buffer
+    while True:
+        msg = read_lsp_message(in_stream)
+        if msg is None:
+            break
+        if msg.get("method") == "exit":
+            break
+        for resp in server.handle_message(msg):
+            write_lsp_message(out_stream, resp)
+
+
+if __name__ == "__main__":
+    main()

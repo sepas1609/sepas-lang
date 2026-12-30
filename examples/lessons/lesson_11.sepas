@@ -1,0 +1,6 @@
+REALM L11_Envelope
+  ◎ Volt in volts tunable 10 to 15
+  ENVELOPE
+    ⬡ Safe_Bus holds Volt within 11 to 14 volts
+  STASIS
+    ✦ Volt held near 12.5 volts primary

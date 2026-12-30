@@ -1,0 +1,293 @@
+"""SEPAS Stiffness-Aware Trajectory Integrator with Dense Output (N5)."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from sepas.core.vitals import TOLERANCE_PROFILES
+
+
+# Dormand-Prince RK5(4)7M Butcher tableau & 4th-order dense-output coefficients
+_C2 = 1.0 / 5.0
+_C3 = 3.0 / 10.0
+_C4 = 4.0 / 5.0
+_C5 = 8.0 / 9.0
+
+_A21 = 1.0 / 5.0
+_A31, _A32 = 3.0 / 40.0, 9.0 / 40.0
+_A41, _A42, _A43 = 44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0
+_A51, _A52, _A53, _A54 = 19372.0 / 6561.0, -25360.0 / 2187.0, 64448.0 / 6561.0, -212.0 / 729.0
+_A61, _A62, _A63, _A64, _A65 = (
+    9017.0 / 3168.0,
+    -355.0 / 33.0,
+    46732.0 / 5247.0,
+    49.0 / 176.0,
+    -5103.0 / 18656.0,
+)
+
+_B1 = 35.0 / 384.0
+_B3 = 500.0 / 1113.0
+_B4 = 125.0 / 192.0
+_B5 = -2187.0 / 6784.0
+_B6 = 11.0 / 84.0
+
+_E1 = 71.0 / 57600.0
+_E3 = -71.0 / 16695.0
+_E4 = 71.0 / 1920.0
+_E5 = -17253.0 / 339200.0
+_E6 = 22.0 / 525.0
+_E7 = -1.0 / 40.0
+
+_D1 = -12715105075.0 / 11282082432.0
+_D3 = 87487479700.0 / 32700410799.0
+_D4 = -10690763975.0 / 1880347072.0
+_D5 = 701980252875.0 / 199316789632.0
+_D6 = -1453857185.0 / 822651844.0
+_D7 = 69997945.0 / 29380423.0
+
+
+def _dense_eval(
+    theta: float,
+    y0: List[float],
+    y1: List[float],
+    h: float,
+    k1: List[float],
+    k3: List[float],
+    k4: List[float],
+    k5: List[float],
+    k6: List[float],
+    k7: List[float],
+) -> List[float]:
+    n = len(y0)
+    one_m_th = 1.0 - theta
+    out = [0.0] * n
+    for i in range(n):
+        r1 = y0[i]
+        r2 = y1[i] - y0[i]
+        r3 = h * k1[i] - r2
+        r4 = 2.0 * r2 - h * (k1[i] + k7[i])
+        r5 = h * (
+            _D1 * k1[i]
+            + _D3 * k3[i]
+            + _D4 * k4[i]
+            + _D5 * k5[i]
+            + _D6 * k6[i]
+            + _D7 * k7[i]
+        )
+        out[i] = r1 + theta * (r2 + one_m_th * (r3 + theta * (r4 + one_m_th * r5)))
+    return out
+
+
+def integrate_trajectory(
+    rhs_fn: Callable[[float, List[float]], Sequence[float]],
+    y0: Sequence[float],
+    t_span: Tuple[float, float],
+    sample_times: Sequence[float],
+    profile: str = "balanced",
+    rtol: Optional[float] = None,
+    atol: Optional[float] = None,
+    max_steps: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Integrate `dy/dt = rhs_fn(t, y)` using Dormand-Prince RK5(4)7M with 4th-order dense output.
+
+    Sample times never modify integrator step sizes; outputs are evaluated purely
+    through the continuous dense-output interpolant.
+    """
+    prof_name = profile if profile in TOLERANCE_PROFILES else "balanced"
+    prof = TOLERANCE_PROFILES[prof_name]
+    rtol_v = float(rtol if rtol is not None else prof["rtol"])
+    atol_v = float(atol if atol is not None else prof["atol"])
+    budget = int(max_steps if max_steps is not None else prof["max_ode_steps"])
+
+    t0 = float(t_span[0])
+    t1 = float(t_span[1])
+    span = abs(t1 - t0)
+    y = [float(v) for v in y0]
+    dim = len(y)
+
+    s_times = [float(ts) for ts in sample_times]
+    if dim == 0 or span <= 0.0:
+        return {
+            "t": s_times,
+            "samples": [list(y) for _ in s_times],
+            "steps": 0,
+            "accepted_steps": 0,
+            "rejected_steps": 0,
+            "stiffness_flagged": False,
+            "stiffness_reason": None,
+            "min_step": 0.0,
+            "max_step": 0.0,
+        }
+
+    direction = 1.0 if t1 >= t0 else -1.0
+    indexed_samples = sorted(enumerate(s_times), key=lambda p: direction * p[1])
+    samples_out: List[List[float]] = [list(y) for _ in s_times]
+    s_ptr = 0
+
+    while s_ptr < len(indexed_samples) and direction * (indexed_samples[s_ptr][1] - t0) <= 0.0:
+        orig_idx, _ = indexed_samples[s_ptr]
+        samples_out[orig_idx] = list(y)
+        s_ptr += 1
+
+    def eval_rhs(t_val: float, y_vec: List[float]) -> List[float]:
+        res = rhs_fn(t_val, y_vec)
+        return [float(res[i]) for i in range(dim)]
+
+    k1 = eval_rhs(t0, y)
+    # Initial step heuristic (Hairer-Norsett-Wanner style)
+    sc0 = [atol_v + rtol_v * abs(y[i]) for i in range(dim)]
+    d0 = math.sqrt(sum((y[i] / sc0[i]) ** 2 for i in range(dim)) / dim)
+    d1 = math.sqrt(sum((k1[i] / sc0[i]) ** 2 for i in range(dim)) / dim)
+    if d0 < 1e-5 or d1 < 1e-5:
+        h0 = 1e-6
+    else:
+        h0 = 0.01 * (d0 / d1)
+    h0 = min(h0, 0.1 * span)
+    h = direction * max(h0, 1e-9 * span)
+
+    t = t0
+    accepted = 0
+    rejected = 0
+    total_attempts = 0
+    consec_rej = 0
+    stiff_flat_steps = 0
+    min_step = abs(h)
+    max_step = abs(h)
+    stiffness_flagged = False
+    stiffness_reason: Optional[str] = None
+    h_min_limit = 1e-12 * max(1.0, span)
+
+    while direction * (t1 - t) > 1e-14 * max(1.0, span):
+        if total_attempts >= budget:
+            stiffness_flagged = True
+            stiffness_reason = "step_budget_exhausted"
+            break
+
+        if direction * (t + h - t1) > 0.0:
+            h = t1 - t
+        if abs(h) <= h_min_limit:
+            stiffness_flagged = True
+            stiffness_reason = "step_size_collapse"
+            break
+
+        total_attempts += 1
+        y2 = [y[i] + h * _A21 * k1[i] for i in range(dim)]
+        k2 = eval_rhs(t + _C2 * h, y2)
+        y3 = [y[i] + h * (_A31 * k1[i] + _A32 * k2[i]) for i in range(dim)]
+        k3 = eval_rhs(t + _C3 * h, y3)
+        y4 = [y[i] + h * (_A41 * k1[i] + _A42 * k2[i] + _A43 * k3[i]) for i in range(dim)]
+        k4 = eval_rhs(t + _C4 * h, y4)
+        y5 = [
+            y[i] + h * (_A51 * k1[i] + _A52 * k2[i] + _A53 * k3[i] + _A54 * k4[i])
+            for i in range(dim)
+        ]
+        k5 = eval_rhs(t + _C5 * h, y5)
+        y6 = [
+            y[i]
+            + h * (_A61 * k1[i] + _A62 * k2[i] + _A63 * k3[i] + _A64 * k4[i] + _A65 * k5[i])
+            for i in range(dim)
+        ]
+        k6 = eval_rhs(t + h, y6)
+        y_new = [
+            y[i] + h * (_B1 * k1[i] + _B3 * k3[i] + _B4 * k4[i] + _B5 * k5[i] + _B6 * k6[i])
+            for i in range(dim)
+        ]
+        t_new = t + h
+        k7 = eval_rhs(t_new, y_new)
+
+        if not all(math.isfinite(v) for v in y_new) or not all(math.isfinite(v) for v in k7):
+            rejected += 1
+            consec_rej += 1
+            h *= 0.25
+            if consec_rej >= 10:
+                stiffness_flagged = True
+                stiffness_reason = "consecutive_step_rejections"
+                break
+            continue
+
+        err_sq = 0.0
+        for i in range(dim):
+            err_i = h * (
+                _E1 * k1[i]
+                + _E3 * k3[i]
+                + _E4 * k4[i]
+                + _E5 * k5[i]
+                + _E6 * k6[i]
+                + _E7 * k7[i]
+            )
+            sc_i = atol_v + rtol_v * max(abs(y[i]), abs(y_new[i]))
+            err_sq += (err_i / sc_i) ** 2
+        err_ratio = math.sqrt(err_sq / dim)
+
+        if err_ratio <= 1.0:
+            accepted += 1
+            consec_rej = 0
+            step_delta = math.sqrt(sum((y_new[i] - y[i]) ** 2 for i in range(dim)) / dim)
+            if step_delta <= 10.0 * atol_v:
+                stiff_flat_steps += 1
+            abs_h = abs(h)
+            if abs_h < min_step:
+                min_step = abs_h
+            if abs_h > max_step:
+                max_step = abs_h
+
+            # Interpolate all sample points falling in [t, t_new]
+            while s_ptr < len(indexed_samples) and direction * (indexed_samples[s_ptr][1] - t_new) <= 1e-13 * max(1.0, span):
+                orig_idx, t_s = indexed_samples[s_ptr]
+                theta = (t_s - t) / h if abs(h) > 0.0 else 1.0
+                theta = max(0.0, min(1.0, theta))
+                samples_out[orig_idx] = _dense_eval(theta, y, y_new, h, k1, k3, k4, k5, k6, k7)
+                s_ptr += 1
+
+            t = t_new
+            y = y_new
+            k1 = k7
+
+            if err_ratio <= 1e-16:
+                fac = 5.0
+            else:
+                fac = min(5.0, max(0.2, 0.9 * (err_ratio ** -0.2)))
+            h_next = h * fac
+            if abs(h_next) > span:
+                h_next = direction * span
+            h = h_next
+        else:
+            rejected += 1
+            consec_rej += 1
+            if consec_rej >= 10:
+                stiffness_flagged = True
+                stiffness_reason = "consecutive_step_rejections"
+                break
+            fac = max(0.1, 0.9 * (err_ratio ** -0.2))
+            h *= fac
+            if abs(h) <= 1e-7 * max(1.0, span):
+                stiffness_flagged = True
+                stiffness_reason = "step_size_collapse"
+                break
+
+    # Fill any remaining sample times with final state
+    while s_ptr < len(indexed_samples):
+        orig_idx, _ = indexed_samples[s_ptr]
+        samples_out[orig_idx] = list(y)
+        s_ptr += 1
+
+    if not stiffness_flagged:
+        if rejected >= 10 and rejected > 0.35 * max(1, accepted + rejected):
+            stiffness_flagged = True
+            stiffness_reason = "excessive_rejection_ratio"
+        elif stiff_flat_steps >= 100 and rejected >= 10:
+            stiffness_flagged = True
+            stiffness_reason = "stability_limited_stepping"
+
+    return {
+        "t": s_times,
+        "samples": samples_out,
+        "steps": accepted + rejected,
+        "accepted_steps": accepted,
+        "rejected_steps": rejected,
+        "stiffness_flagged": stiffness_flagged,
+        "stiffness_reason": stiffness_reason,
+        "min_step": float(min_step),
+        "max_step": float(max_step),
+    }

@@ -1,0 +1,59 @@
+"""SEPAS Native Workbench — Editor Intelligence (`gui/editor.sepk`)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+from sepas.lexer import GLYPH_ASCII, GLYPH_UNICODE, TokenKind, tokenize
+
+GLYPH_REFERENCE: List[Dict[str, str]] = [
+    {"kind": k.value, "unicode": GLYPH_UNICODE[k], "ascii": GLYPH_ASCII[k]}
+    for k in TokenKind
+    if k in GLYPH_UNICODE
+]
+
+SECTION_KEYWORDS: List[str] = [
+    "REALM", "DOMAIN", "PROFILE", "FRAME", "DRAW FROM", "PUBLIC", "PRIVATE",
+    "FIELD", "SWAY", "PACT", "CONSERVE", "PASS", "WALL", "STASIS", "PARETO",
+    "RHYTHM", "BRIDGE", "OBSERVE", "FEEDBACK", "ENVELOPE", "PROBE", "WHAT IF",
+    "EXPECT", "EXPLORE", "SCENARIOS", "ASSIMILATE", "SENSITIVITY", "SETTLE",
+]
+
+UNIT_COMPLETIONS: List[str] = [
+    "watts", "kilowatts", "megawatts", "celsius", "kelvin", "pascals", "kpa",
+    "mpa", "bar", "atm", "percent", "ppm", "meters", "cm", "mm", "km", "m2",
+    "m3", "liters", "ml", "grams", "kg", "mg", "seconds", "minutes", "hours",
+    "days", "moles", "micromolar", "nanomolar", "newtons", "joules", "volts",
+    "amps", "msv", "dollars", "cfu", "rpm",
+]
+
+
+def get_editor_completions(prefix: str = "") -> List[Dict[str, str]]:
+    """Return completion candidates across section keywords, glyphs, and SI units."""
+    p = prefix.strip().lower()
+    out: List[Dict[str, str]] = []
+    for kw in SECTION_KEYWORDS:
+        if not p or kw.lower().startswith(p):
+            out.append({"label": kw, "kind": "section", "detail": "SEPAS declarative keyword"})
+    for u in UNIT_COMPLETIONS:
+        if not p or u.startswith(p):
+            out.append({"label": u, "kind": "unit", "detail": "SI / domain physical unit"})
+    for g in GLYPH_REFERENCE:
+        if not p or g["kind"].lower().startswith(p):
+            out.append({"label": g["unicode"], "kind": "glyph", "detail": f"{g['kind']} (ASCII: {g['ascii']})"})
+    return out[:60]
+
+
+def tokenize_for_editor(source: str) -> List[Dict[str, Any]]:
+    """Return lightweight token spans for syntax highlighting in the Workbench editor."""
+    toks = tokenize(source, filename="<editor>")
+    return [
+        {
+            "kind": t.kind.value,
+            "text": t.text,
+            "line": t.span.line,
+            "col": t.span.column,
+        }
+        for t in toks
+        if t.kind not in {TokenKind.EOF, TokenKind.NEWLINE, TokenKind.INDENT, TokenKind.DEDENT}
+    ][:1000]

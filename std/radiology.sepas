@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Radiology Dose & Shielding (v2.0)
+REALM   Std_Radiology
+  DOMAIN   medical-radiology
+  PROFILE  SEPIS
+
+  PUBLIC ◎ Source_Dose_mSv    in msv                 tunable 0.1 to 20
+  PUBLIC ◎ Shield_Atten       in ratio               fixed 0.12
+  PUBLIC ◎ Worker_Dose_mSv    in msv                 derived
+  PUBLIC ◎ Annual_Limit_mSv   in msv                 fixed 5.0
+
+  PACT
+    Worker_Dose_mSv  ≡  Source_Dose_mSv * Shield_Atten
+
+  WALL
+    ⊘ Worker_Dose_mSv above Annual_Limit_mSv  because occupational_exposure_limit

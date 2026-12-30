@@ -1,0 +1,9 @@
+REALM L10_Feedback
+  ◎ Heater in percent tunable 0 to 100
+  ◎ Temp in celsius derived
+  ◎ Base_C in celsius fixed 20
+  ◎ Gain_C in kelvin fixed 0.2
+  PACT
+    Temp ≡ Base_C + Heater * Gain_C
+  FEEDBACK
+    ⟳ Heater regulates Temp toward 30 celsius

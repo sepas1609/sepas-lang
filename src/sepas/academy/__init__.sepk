@@ -1,0 +1,7 @@
+"""SEPAS Academy Education Package (`sepas.academy`)."""
+
+from sepas.academy.lessons import LESSONS_INDEX, QUICK_REFERENCE_TABLES
+from sepas.academy.tour import TOUR_STEPS
+from sepas.academy.tutorbank import QUIZ_ITEMS
+
+__all__ = ["TOUR_STEPS", "QUIZ_ITEMS", "LESSONS_INDEX", "QUICK_REFERENCE_TABLES"]

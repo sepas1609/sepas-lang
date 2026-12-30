@@ -1,0 +1,17 @@
+-- Example 13: Correlated Stochastic Uncertainty Veil (A3)
+REALM   Uncertainty_Veil_DAC
+  DOMAIN   climate-capture
+  PROFILE  SEPAS
+
+  ◎ Sorbent_Capacity  in moles per kg     measured 3.1 ± 0.4
+  ◎ Regen_Energy      in kilojoules per mole measured 58.0 ± 6.0 correlated with Sorbent_Capacity 0.6
+  ◎ Capture_Load      in kilojoules per kg derived
+
+  PACT
+    Capture_Load  ≡  Sorbent_Capacity * Regen_Energy
+
+  WALL
+    ⊘ Capture_Load above 260 kilojoules per kg  because thermal_budget_limit
+
+  STASIS
+    ✦ Capture_Load  held below 220 kilojoules per kg  with 95 percent confidence

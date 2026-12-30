@@ -1,0 +1,52 @@
+"""SEPAS Native Workbench — Onboarding Tour & Glyph Tutor (`gui/tutor.sepk`)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+DEFAULT_TOUR_STEPS: List[Dict[str, str]] = [
+    {"id": "step-1", "title": "Welcome to SEPAS Workbench", "target_selector": "#editor", "summary": "Write declarative Realms using pure SEPAS glyphs."},
+    {"id": "step-2", "title": "Glyph Palette", "target_selector": ".glyph-bar", "summary": "Click any of the 19 bijective glyphs to insert it at the cursor."},
+    {"id": "step-3", "title": "Crystalize (.sepc)", "target_selector": "#btn-compile", "summary": "Compile your Realm into a SHA-256 verified Harmonic Seal."},
+    {"id": "step-4", "title": "Settle Realm", "target_selector": "#btn-run", "summary": "Resolve simultaneous equilibria directly on the native VM."},
+    {"id": "step-5", "title": "Resonance Tracer", "target_selector": "#tab-tracer", "summary": "Trace strain backward through raw source or compiled `.sepc` seals."},
+    {"id": "step-6", "title": "Guided Realm Builder", "target_selector": "#tab-builder", "summary": "Assemble valid Realms in 7 guided steps."},
+    {"id": "step-7", "title": "Harmonic Seal Inspector", "target_selector": "#tab-seal", "summary": "Drop any `.sepc` file to inspect pulses and diffs with no source."},
+    {"id": "step-8", "title": "Session Journal & Receipts", "target_selector": "#tab-journal", "summary": "Snapshot iterations and verify Experiment Receipts offline."},
+    {"id": "step-9", "title": "Interactive REPL", "target_selector": "#tab-repl", "summary": "Inspect live Seps, Walls, and settles right inside the Workbench."},
+    {"id": "step-10", "title": "Command Palette", "target_selector": "#cmd-palette", "summary": "Press Ctrl+K / Cmd+K to jump to any action with full keyboard access."},
+]
+
+
+def get_tour_payload() -> Dict[str, Any]:
+    """Return onboarding tour steps from `sepas.academy.tour` when available."""
+    try:
+        from sepas.academy.tour import TOUR_STEPS
+
+        return {"ok": True, "steps": TOUR_STEPS}
+    except Exception:
+        return {"ok": True, "steps": DEFAULT_TOUR_STEPS}
+
+
+def get_quiz_payload(tier: int = 0) -> Dict[str, Any]:
+    """Return interactive glyph tutor quiz items from `sepas.academy.tutorbank`."""
+    try:
+        from sepas.academy.tutorbank import QUIZ_ITEMS
+
+        items = [q for q in QUIZ_ITEMS if tier == 0 or q.get("tier") == tier]
+        return {"ok": True, "items": items}
+    except Exception:
+        return {
+            "ok": True,
+            "items": [
+                {
+                    "id": "fallback-01",
+                    "glyph": "◎",
+                    "tier": 1,
+                    "prompt": "Which glyph declares a physical quantity (Sep)?",
+                    "choices": ["◎", "⊘", "✦", "◇"],
+                    "answer_index": 0,
+                    "explanation": "◎ (ASCII @) declares a Sep with units and mode.",
+                }
+            ],
+        }

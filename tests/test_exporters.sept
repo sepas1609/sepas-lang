@@ -1,0 +1,103 @@
+"""Phase 6 Exporter Verification Tests: C99 (live gcc compile & run), SPICE, SBML XML, Python Bridge, DOT & SVG."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from sepas.exporters import export_target
+from sepas.explain import explain_realm
+from sepas.ir import compile_to_pgir
+
+EXPORT_REALM = """\
+REALM Sabatier_Test_Plant
+  DOMAIN  astro-isru
+
+  ◎ Feed_Power     in watts            fixed 400
+  ◎ Heater_Power   in watts            tunable 0 to 300
+  ◎ Total_Power    in watts            derived
+  ◎ Reaction_Rate  in moles per second tunable 0 to 5
+
+  CONSERVE
+    REACTION CO2 + 4 H2 ⇄ CH4 + 2 H2O rate Reaction_Rate
+
+  SWAY
+    Total_Power ↗ Reaction_Rate
+
+  PACT
+    Total_Power ≡ Feed_Power + Heater_Power
+
+  WALL
+    ⊘ Total_Power above 650 watts because bus_limit
+
+  STASIS
+    ✦ Total_Power held near 550 watts primary
+"""
+
+
+class TestExporters(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pgir, self.analysis = compile_to_pgir(EXPORT_REALM, "export_test.sepas")
+        self.assertTrue(self.analysis.ok, self.analysis.diagnostics.format_all(EXPORT_REALM))
+
+    def test_c99_export_compiles_and_runs_cleanly(self) -> None:
+        c_code = export_target(self.pgir, "c99")
+        self.assertNotIn("malloc", c_code)
+        self.assertIn("sepas_Sabatier_Test_Plant_step", c_code)
+
+        cc = shutil.which("gcc") or shutil.which("cc")
+        self.assertIsNotNone(cc, "Expected gcc or cc in environment")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            c_file = Path(tmpdir) / "realm.c"
+            exe_file = Path(tmpdir) / "realm_bin"
+            c_file.write_text(c_code, encoding="utf-8")
+            comp = subprocess.run(
+                [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", str(c_file), "-o", str(exe_file), "-lm"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, f"C99 compile failed:\n{comp.stderr}")
+            run = subprocess.run([str(exe_file)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("SAFE=1", run.stdout)
+            self.assertIn("Total_Power = 550.000000 watts", run.stdout)
+
+    def test_spice_export(self) -> None:
+        spice = export_target(self.pgir, "spice")
+        self.assertIn(".op", spice)
+        self.assertIn(".end", spice)
+        self.assertIn("B_pact_", spice)
+        self.assertIn("B_sway_", spice)
+
+    def test_sbml_xml_valid(self) -> None:
+        sbml = export_target(self.pgir, "sbml")
+        root = ET.fromstring(sbml)
+        self.assertTrue(root.tag.endswith("sbml"))
+        self.assertIn("rxn_1", sbml)
+        self.assertIn("sp_CH4", sbml)
+
+    def test_python_bridge_executes(self) -> None:
+        py_code = export_target(self.pgir, "python")
+        ns: dict = {}
+        exec(compile(py_code, "<bridge>", "exec"), ns, ns)
+        out = ns["settle"](Feed_Power=450.0)
+        self.assertTrue(out["converged"])
+        self.assertAlmostEqual(out["values"]["Total_Power"], 550.0, places=3)
+
+    def test_dot_svg_and_explain(self) -> None:
+        dot = export_target(self.pgir, "dot")
+        self.assertIn("digraph", dot)
+        svg = export_target(self.pgir, "svg")
+        self.assertIn("<svg", svg)
+        self.assertIn("</svg>", svg)
+        exp = explain_realm(self.pgir)
+        self.assertIn("Scientific Specification", exp)
+        self.assertIn("$$", exp)
+
+
+if __name__ == "__main__":
+    unittest.main()

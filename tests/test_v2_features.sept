@@ -1,0 +1,86 @@
+"""Tests for SEPAS v2.0 Spectrum Language Features (A1-A12)."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from sepas.compiler import SepasVM, compile_sepas
+from sepas.units import parse_unit, transform_vector_frame
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ATLAS = REPO_ROOT / "examples" / "atlas"
+
+
+class TestV2SpectrumFeatures(unittest.TestCase):
+    def _compile(self, name: str) -> SepasVM:
+        p = ATLAS / name
+        mod, analysis = compile_sepas(p.read_text(encoding="utf-8"), filename=str(p))
+        self.assertTrue(analysis.ok and mod is not None, analysis.diagnostics.format_all(p.read_text(encoding="utf-8")))
+        assert mod is not None
+        return SepasVM(mod)
+
+    def test_spectrum_sweep_a5(self) -> None:
+        out = self._compile("09_spectrum_sweep.sepas").run_spectrum()
+        self.assertEqual(out["point_count"], 10)
+        self.assertIn("Power_Draw", out["reports"])
+
+    def test_multi_realm_bridge_a1(self) -> None:
+        res = self._compile("10_multi_realm_bridge.sepas").run()
+        self.assertFalse(res.is_strained)
+        self.assertAlmostEqual(res.values_display["Waste_Heat"], res.values_display["Radiator_Heat"], delta=1.0)
+
+    def test_2d_field_solver_a2(self) -> None:
+        fp = self._compile("11_field_heatmap_reactor.sepas").run_field_profile()
+        self.assertEqual(len(fp["fields"]), 1)
+        f0 = fp["fields"][0]
+        self.assertEqual(f0["dimensions"], 2)
+        self.assertEqual(f0["nx"], 12)
+        self.assertEqual(f0["ny"], 6)
+
+    def test_rhythm_trajectory_a4(self) -> None:
+        tr = self._compile("12_rhythm_trajectory.sepas").run_trajectory(steps=12)
+        self.assertEqual(tr["steps"], 12)
+        self.assertGreater(tr["rk_steps"], 0)
+
+    def test_uncertainty_veil_a3(self) -> None:
+        uv = self._compile("13_uncertainty_veil.sepas").run_uncertainty(seed=42, method="lhs", draws=32)
+        self.assertEqual(uv["draws"], 32)
+        self.assertGreaterEqual(uv["wall_safe_probability"], 0.0)
+        self.assertLessEqual(uv["wall_safe_probability"], 1.0)
+
+    def test_scenarios_a6(self) -> None:
+        vm = self._compile("14_scenario_constellation.sepas")
+        nom = vm.run_scenario("Nominal")
+        ecl = vm.run_scenario("Eclipse_Mode")
+        self.assertFalse(nom.is_strained)
+        self.assertFalse(ecl.is_strained)
+        self.assertNotEqual(nom.values_display["Solar_Flux"], ecl.values_display["Solar_Flux"])
+
+    def test_assimilation_a7(self) -> None:
+        asym = self._compile("15_assimilation_stream.sepas").run_assimilation()
+        self.assertEqual(len(asym["streams"]), 1)
+        self.assertGreater(asym["streams"][0]["samples_used"], 0)
+
+    def test_pareto_a9_and_sensitivity_a8(self) -> None:
+        par = self._compile("16_pareto_cascade.sepas").run_pareto(points=8)
+        self.assertEqual(par["point_count"], 8)
+        sens = self._compile("09_spectrum_sweep.sepas").run_sensitivity()
+        self.assertGreater(len(sens["ranking"]), 0)
+
+    def test_units_prefixes_and_frame_transforms_a10(self) -> None:
+        self.assertAlmostEqual(parse_unit("yoctometer").scale, 1e-24)
+        self.assertAlmostEqual(parse_unit("yottameter").scale, 1e24)
+        self.assertEqual(parse_unit("dollars").dim, (0, 0, 0, 0, 0, 0, 0))
+        v = transform_vector_frame((1.0, 0.0, 0.0), "body", "world", angle_rad=0.0)
+        self.assertEqual(v, (1.0, 0.0, 0.0))
+
+    def test_draw_visibility_alias_a11(self) -> None:
+        vm = self._compile("18_std_pharma_pk.sepas")
+        self.assertFalse(vm.run().is_strained)
+        names = {s.name for s in vm.module.seps}
+        self.assertTrue(any(n.startswith("pk_") for n in names))
+
+
+if __name__ == "__main__":
+    unittest.main()

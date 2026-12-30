@@ -1,0 +1,118 @@
+"""Phase 5 Verifier Tests: Strain Reports, Formal Wall Proofs, and Experiment Receipts."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+from sepas.verifier import (
+    create_experiment_receipt,
+    generate_strain_report,
+    prove_walls,
+    verify_experiment_receipt,
+)
+
+
+class TestVerifier(unittest.TestCase):
+    def test_strain_report_on_conflicting_realm(self) -> None:
+        src = """\
+REALM Overconstrained_Heater
+  ◎ Supply in watts fixed 100
+  ◎ Heater in watts tunable 0 to 50
+  ◎ Total  in watts derived
+
+  PACT
+    Total ≡ Supply + Heater
+
+  WALL
+    ⊘ Total below 200 watts because freeze_protection
+"""
+        pgir, analysis = compile_to_pgir(src, "conflict.sepas")
+        self.assertTrue(analysis.ok)
+        report = generate_strain_report(pgir)
+        self.assertTrue(report.is_strained)
+        self.assertGreaterEqual(len(report.items), 1)
+        term = report.format_terminal()
+        self.assertIn("freeze_protection", term)
+        self.assertIn("STRAINED", term)
+        html_out = report.format_html()
+        self.assertIn("SEPAS Strain Report", html_out)
+        parsed_json = json.loads(report.to_json())
+        self.assertTrue(parsed_json["is_strained"])
+
+    def test_formal_wall_proof_certificate(self) -> None:
+        safe_src = """\
+REALM Certified_Bus
+  ◎ Power in watts tunable 10 to 80
+  WALL
+    ⊘ Power above 100 watts because fuse_limit
+    ⊘ Power below 5 watts   because idle_floor
+  STASIS
+    ✦ Power held near 50 watts primary
+"""
+        pgir, _ = compile_to_pgir(safe_src)
+        cert = prove_walls(pgir)
+        self.assertEqual(cert.overall_status, "CERTIFIED_SAFE")
+        self.assertTrue(all(wp.status == "PROVEN_GLOBAL" for wp in cert.wall_proofs))
+        data = json.loads(cert.to_json())
+        self.assertEqual(data["certificate_type"], "SEPAS_WALL_PROOF_CERTIFICATE_V1")
+
+    def test_receipt_determinism_and_modification_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            csv_path = root / "trials.csv"
+            csv_path.write_text("Light,Yield\n100,1.0\n200,2.0\n300,3.0\n", encoding="utf-8")
+
+            src_path = root / "demo.sepas"
+            src_text = f"""\
+REALM Receipt_Demo
+  ◎ Light in watts per m2 fixed 200
+  ◎ Yield in grams per liter tunable 0 to 10
+
+  SWAY
+    Light ↗ Yield learned from {csv_path}
+
+  WALL
+    ⊘ Yield above 8 grams per liter because tank_cap
+
+  STASIS
+    ✦ Yield held near 2.0 grams per liter secondary
+"""
+            src_path.write_text(src_text, encoding="utf-8")
+
+            pgir1, _ = compile_to_pgir(src_text, str(src_path))
+            res1 = Settler(pgir1).settle()
+            rec1 = create_experiment_receipt(src_path, pgir1, res1)
+
+            pgir2, _ = compile_to_pgir(src_text, str(src_path))
+            res2 = Settler(pgir2).settle()
+            rec2 = create_experiment_receipt(src_path, pgir2, res2)
+
+            self.assertEqual(rec1["output_sha256"], rec2["output_sha256"])
+
+            rec_path = root / "demo.sepas.receipt.json"
+            rec_path.write_text(json.dumps(rec1, indent=2, sort_keys=True), encoding="utf-8")
+
+            ok, errs = verify_experiment_receipt(rec_path)
+            self.assertTrue(ok, errs)
+
+            # Single-byte change on dataset CSV -> MUST fail verification
+            csv_path.write_text("Light,Yield\n100,1.0\n200,2.1\n300,3.0\n", encoding="utf-8")
+            ok_csv, errs_csv = verify_experiment_receipt(rec_path)
+            self.assertFalse(ok_csv)
+            self.assertTrue(any("Dataset" in e for e in errs_csv))
+
+            # Restore CSV, single-byte change on .sepas source -> MUST fail verification
+            csv_path.write_text("Light,Yield\n100,1.0\n200,2.0\n300,3.0\n", encoding="utf-8")
+            src_path.write_text(src_text + " ", encoding="utf-8")
+            ok_src, errs_src = verify_experiment_receipt(rec_path)
+            self.assertFalse(ok_src)
+            self.assertTrue(any("Source file SHA-256" in e for e in errs_src))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,35 @@
+"""Tests for SEPAS v2.0 Realm Atlas (`examples/atlas/` & `examples/lessons/`)."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from sepas.compiler import compile_sepas
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestRealmAtlas(unittest.TestCase):
+    def test_atlas_realms_compile_cleanly(self) -> None:
+        files = sorted((REPO_ROOT / "examples" / "atlas").glob("*.sepas"))
+        self.assertGreaterEqual(len(files), 10)
+        for f in files:
+            mod, analysis = compile_sepas(f.read_text(encoding="utf-8"), filename=str(f))
+            self.assertTrue(analysis.ok and mod is not None, f.name)
+
+    def test_all_20_micro_lessons_compile_cleanly(self) -> None:
+        files = sorted((REPO_ROOT / "examples" / "lessons").glob("*.sepas"))
+        self.assertEqual(len(files), 20)
+        for f in files:
+            mod, analysis = compile_sepas(f.read_text(encoding="utf-8"), filename=str(f))
+            self.assertTrue(analysis.ok and mod is not None, f.name)
+
+    def test_atlas_docs_exist(self) -> None:
+        self.assertTrue((REPO_ROOT / "examples" / "atlas" / "ATLAS_INDEX.md").is_file())
+        self.assertTrue((REPO_ROOT / "examples" / "atlas" / "DEFERRED.md").is_file())
+        self.assertTrue((REPO_ROOT / "examples" / "data" / "README.md").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

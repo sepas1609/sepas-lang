@@ -1,0 +1,14 @@
+-- Example 17: Dual-Mode Auto-Heal Conflict Realm (C1)
+REALM   AutoHeal_Conflict_Demo
+  DOMAIN   thermal-safety
+  PROFILE  SEPAS
+
+  ◎ Heater_Power      in watts            fixed 900.0
+  ◎ Cooling_Capacity  in watts            fixed 600.0
+  ◎ Thermal_Excess    in watts            derived
+
+  PACT
+    Thermal_Excess  ≡  Heater_Power - Cooling_Capacity
+
+  WALL
+    ⊘ Thermal_Excess above 100 watts  because vessel_overtemp

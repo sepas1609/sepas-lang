@@ -1,0 +1,280 @@
+"""SEPAS Native Workbench — 14 Deterministic Inline SVG Charts (`gui/charts.sepk`).
+
+Zero external libraries, zero network requests, pure inline SVG markup.
+Every chart is deterministic, keyboard-accessible, and theme-aware.
+"""
+
+from __future__ import annotations
+
+import html
+import math
+from typing import Any, Dict, List, Optional, Sequence
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val), quote=True)
+
+
+def svg_hbar_chart(items: Sequence[Dict[str, Any]], title: str = "Equilibrium Values") -> str:
+    """Horizontal bar chart for settled Sep values (preserves `svgHBarChart` contract)."""
+    rows = list(items)[:14]
+    width, row_h = 560, 26
+    height = 46 + max(1, len(rows)) * row_h
+    max_abs = max((abs(float(r.get("value", 0.0))) for r in rows), default=1.0) or 1.0
+    parts: List[str] = []
+    for i, r in enumerate(rows):
+        y = 34 + i * row_h
+        val = float(r.get("value", 0.0))
+        bw = max(2.0, (abs(val) / max_abs) * 280.0)
+        color = "#dc2626" if r.get("strained") else "#0e7490"
+        parts.append(
+            f'<text x="12" y="{y + 14}" font-size="11" fill="currentColor">{_esc(r.get("label", ""))}</text>'
+            f'<rect x="190" y="{y + 3}" width="{bw:.1f}" height="15" rx="3" fill="{color}" />'
+            f'<text x="{198 + bw:.1f}" y="{y + 14}" font-size="10" fill="currentColor">{val:.4g} {_esc(r.get("unit", ""))}</text>'
+        )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        f'class="sepas-chart" role="img" aria-label="{_esc(title)}">'
+        f'<text x="12" y="20" font-size="13" font-weight="600" fill="currentColor">{_esc(title)}</text>'
+        + "".join(parts)
+        + "</svg>"
+    )
+
+
+def svg_wall_margin_gauge(walls: Sequence[Dict[str, Any]]) -> str:
+    """Per-Wall Margin Gauge showing clearance distance to hard invariants."""
+    return svg_hbar_chart(
+        [
+            {
+                "label": w.get("reason", "wall"),
+                "value": float(w.get("margin_display", 0.0)),
+                "unit": w.get("display_unit", ""),
+                "strained": bool(w.get("violated", False)),
+            }
+            for w in walls
+        ],
+        title="Wall Margin Gauge",
+    )
+
+
+def svg_trajectory_ribbon(snapshots: Sequence[Dict[str, Any]], sep_name: str) -> str:
+    """Trajectory Ribbon line chart with Confidence Veil uncertainty band."""
+    snaps = list(snapshots)
+    w, h = 560, 220
+    pad_l, pad_r, pad_t, pad_b = 48, 20, 32, 30
+    if not snaps:
+        return svg_hbar_chart([], title=f"Trajectory Ribbon — {sep_name}")
+    ys = [float(s.get("values_display", {}).get(sep_name, 0.0)) for s in snaps]
+    us = [float(s.get("uncertainties_display", {}).get(sep_name, 0.0)) for s in snaps]
+    y_lo = min(y - u for y, u in zip(ys, us))
+    y_hi = max(y + u for y, u in zip(ys, us))
+    span_y = max(1e-6, y_hi - y_lo)
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+    n = max(1, len(snaps) - 1)
+    pts = []
+    upper = []
+    lower = []
+    for i, (yv, uv) in enumerate(zip(ys, us)):
+        x = pad_l + pw * i / n
+        y = pad_t + ph * (1.0 - (yv - y_lo) / span_y)
+        yu = pad_t + ph * (1.0 - (yv + uv - y_lo) / span_y)
+        yl = pad_t + ph * (1.0 - (yv - uv - y_lo) / span_y)
+        pts.append(f"{x:.1f},{y:.1f}")
+        upper.append(f"{x:.1f},{yu:.1f}")
+        lower.append(f"{x:.1f},{yl:.1f}")
+    veil_poly = " ".join(upper + list(reversed(lower)))
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'class="sepas-chart" role="img" aria-label="Trajectory Ribbon {_esc(sep_name)}">'
+        f'<text x="12" y="20" font-size="13" font-weight="600" fill="currentColor">Trajectory Ribbon — {_esc(sep_name)}</text>'
+        f'<polygon points="{veil_poly}" fill="#0e7490" fill-opacity="0.18" />'
+        f'<polyline points="{" ".join(pts)}" fill="none" stroke="#0e7490" stroke-width="2.2" />'
+        f'<text x="{pad_l}" y="{h - 8}" font-size="10" fill="currentColor">t0</text>'
+        f'<text x="{w - pad_r - 18}" y="{h - 8}" font-size="10" fill="currentColor">t{len(snaps)}</text>'
+        "</svg>"
+    )
+
+
+def svg_field_heatmap(matrix: Sequence[Sequence[float]], title: str = "Field Heatmap") -> str:
+    """2D spatial Field heatmap in pure inline SVG."""
+    grid = [list(row) for row in matrix]
+    if not grid or not grid[0]:
+        return svg_hbar_chart([], title=title)
+    ny, nx = len(grid), len(grid[0])
+    flat = [v for r in grid for v in r]
+    v_lo, v_hi = min(flat), max(flat)
+    span = max(1e-6, v_hi - v_lo)
+    cw, ch = max(12, 420 // nx), max(12, 180 // ny)
+    w, h = nx * cw + 24, ny * ch + 44
+    rects: List[str] = []
+    for j, row in enumerate(grid):
+        for i, val in enumerate(row):
+            t = (val - v_lo) / span
+            red = int(14 + 210 * t)
+            grn = int(116 - 50 * abs(t - 0.5))
+            blu = int(144 - 110 * t)
+            rects.append(
+                f'<rect x="{12 + i * cw}" y="{32 + j * ch}" width="{cw - 1}" height="{ch - 1}" '
+                f'fill="rgb({red},{grn},{blu})"><title>{val:.4g}</title></rect>'
+            )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'class="sepas-chart" role="img" aria-label="{_esc(title)}">'
+        f'<text x="12" y="20" font-size="13" font-weight="600" fill="currentColor">{_esc(title)}</text>'
+        + "".join(rects)
+        + "</svg>"
+    )
+
+
+def svg_pareto_curve(frontier: Sequence[Dict[str, Any]], label_a: str = "Objective A", label_b: str = "Objective B") -> str:
+    """Pareto Cascade multi-objective trade-off frontier chart."""
+    pts = list(frontier)
+    w, h = 480, 220
+    pad_l, pad_r, pad_t, pad_b = 50, 20, 32, 34
+    if not pts:
+        return svg_hbar_chart([], title="Pareto Cascade")
+    xs = [float(p.get("obj_a", p.get("weight", 0.0))) for p in pts]
+    ys = [float(p.get("obj_b", 0.0)) for p in pts]
+    x_lo, x_hi = min(xs), max(xs)
+    y_lo, y_hi = min(ys), max(ys)
+    sx, sy = max(1e-6, x_hi - x_lo), max(1e-6, y_hi - y_lo)
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+    coords = []
+    dots = []
+    for x0, y0, p in zip(xs, ys, pts):
+        cx = pad_l + pw * (x0 - x_lo) / sx
+        cy = pad_t + ph * (1.0 - (y0 - y_lo) / sy)
+        coords.append(f"{cx:.1f},{cy:.1f}")
+        col = "#dc2626" if p.get("is_strained") else "#0e7490"
+        dots.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4" fill="{col}" />')
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'class="sepas-chart" role="img" aria-label="Pareto Cascade">'
+        f'<text x="12" y="20" font-size="13" font-weight="600" fill="currentColor">Pareto Cascade — {_esc(label_a)} vs {_esc(label_b)}</text>'
+        f'<polyline points="{" ".join(coords)}" fill="none" stroke="#0e7490" stroke-width="1.8" />'
+        + "".join(dots)
+        + f'<text x="{w // 2}" y="{h - 8}" font-size="10" text-anchor="middle" fill="currentColor">{_esc(label_a)}</text>'
+        + "</svg>"
+    )
+
+
+def svg_pulse_frequency(histogram: Dict[str, int]) -> str:
+    """Harmonic Pulse Frequency mix chart for a compiled `.sepc` seal."""
+    items = [{"label": op, "value": cnt, "unit": "ops"} for op, cnt in sorted(histogram.items(), key=lambda kv: -kv[1])]
+    return svg_hbar_chart(items, title="Pulse Frequency (.sepc)")
+
+
+def svg_convergence_trace(history: Sequence[float], title: str = "Convergence Trace") -> str:
+    """Residual convergence curve (log-scaled) from Equilibrator Vitals."""
+    vals = [max(1e-12, abs(float(v))) for v in history]
+    if not vals:
+        vals = [1e-6]
+    w, h = 480, 160
+    logs = [math.log10(v) for v in vals]
+    lo, hi = min(logs) - 0.5, max(logs) + 0.5
+    span = max(1e-6, hi - lo)
+    pts = []
+    for i, lv in enumerate(logs):
+        x = 36 + (w - 56) * i / max(1, len(logs) - 1)
+        y = 30 + (h - 56) * (1.0 - (lv - lo) / span)
+        pts.append(f"{x:.1f},{y:.1f}")
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'class="sepas-chart" role="img" aria-label="{_esc(title)}">'
+        f'<text x="12" y="20" font-size="13" font-weight="600" fill="currentColor">{_esc(title)}</text>'
+        f'<polyline points="{" ".join(pts)}" fill="none" stroke="#0f766e" stroke-width="2.2" />'
+        "</svg>"
+    )
+
+
+def svg_whatif_matrix(matrix_data: Dict[str, Any]) -> str:
+    """2D counterfactual What-If Matrix heatmap."""
+    mat = matrix_data.get("matrix", [])
+    num_grid = [[float(c.get("min_wall_margin", 0.0)) for c in row] for row in mat]
+    title = f"What-If Matrix ({matrix_data.get('sep_a', '')} × {matrix_data.get('sep_b', '')})"
+    return svg_field_heatmap(num_grid, title=title)
+
+
+def svg_spectrum_curve(spectrum: Dict[str, Any]) -> str:
+    """Spectrum sweep outcome curve across the first explored axis."""
+    pts = spectrum.get("points", [])
+    reports = spectrum.get("reports", [])
+    target = reports[0] if reports else ""
+    snaps = [
+        {"values_display": {target: p.get("outputs", {}).get(target, 0.0)}, "uncertainties_display": {target: 0.0}}
+        for p in pts
+    ]
+    return svg_trajectory_ribbon(snaps, target or "Spectrum")
+
+
+def svg_confidence_veil(quantiles: Dict[str, Dict[str, float]], title: str = "Confidence Veil") -> str:
+    """Quantile summary bar chart (50th / 95th) for uncertainty envelopes."""
+    items = [
+        {"label": name, "value": float(q.get("95", q.get("50", 0.0))), "unit": "p95"}
+        for name, q in sorted(quantiles.items())
+    ]
+    return svg_hbar_chart(items, title=title)
+
+
+def svg_scenario_matrix(results: Sequence[Dict[str, Any]]) -> str:
+    """Scenario Constellation comparison chart of minimum Wall margins."""
+    items = [
+        {
+            "label": r.get("scenario", "scenario"),
+            "value": float(r.get("min_wall_margin", 0.0)),
+            "unit": "",
+            "strained": bool(r.get("is_strained", False)),
+        }
+        for r in results
+    ]
+    return svg_hbar_chart(items, title="Scenario Constellation")
+
+
+def svg_assimilation_decay(stream: Dict[str, Any]) -> str:
+    """Assimilation Stream exponential decay weight curve."""
+    n = max(4, min(40, int(stream.get("samples_used", 20) or 20)))
+    rate = float(stream.get("decay_rate", 0.05))
+    snaps = [
+        {"values_display": {"weight": math.exp(-rate * (n - 1 - i))}, "uncertainties_display": {"weight": 0.0}}
+        for i in range(n)
+    ]
+    return svg_trajectory_ribbon(snaps, "weight")
+
+
+def svg_realm_topology(nodes: Sequence[Dict[str, Any]], edges: Sequence[Dict[str, Any]]) -> str:
+    """Compact inline SVG graph for Realm topology."""
+    from sepas.compiler.debugger import _render_bloom_svg
+
+    return _render_bloom_svg(list(nodes), list(edges), "Realm Topology")
+
+
+def svg_seal_diff_chart(diff_data: Dict[str, Any]) -> str:
+    """Delta bar chart comparing two Harmonic Seals."""
+    items = [
+        {
+            "label": w.get("wall", "wall"),
+            "value": float(w.get("delta", 0.0)),
+            "unit": "",
+            "strained": w.get("change") == "regressed",
+        }
+        for w in diff_data.get("wall_changes", [])
+    ]
+    return svg_hbar_chart(items, title="Seal Diff — Wall Margin Deltas")
+
+
+CHART_CATALOG: List[str] = [
+    "equilibrium_hbar",
+    "wall_margin_gauge",
+    "trajectory_ribbon",
+    "field_heatmap",
+    "pareto_curve",
+    "pulse_frequency",
+    "convergence_trace",
+    "whatif_matrix",
+    "spectrum_curve",
+    "confidence_veil",
+    "scenario_matrix",
+    "assimilation_decay",
+    "realm_topology",
+    "seal_diff_chart",
+]

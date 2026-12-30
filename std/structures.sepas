@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Structural Load & Yield Envelope (v2.0)
+REALM   Std_Structures
+  DOMAIN   structural-mechanics
+  PROFILE  SEPAS
+
+  PUBLIC ◎ Applied_Load_N     in newtons             tunable 100 to 50000
+  PUBLIC ◎ Cross_Area_M2      in m2                  fixed 0.002
+  PUBLIC ◎ Axial_Stress_Pa    in pascals             derived
+  PUBLIC ◎ Yield_Stress_Pa    in pascals             fixed 250000000.0
+
+  PACT
+    Axial_Stress_Pa  ≡  Applied_Load_N / Cross_Area_M2
+
+  WALL
+    ⊘ Axial_Stress_Pa above Yield_Stress_Pa  because material_yield_limit

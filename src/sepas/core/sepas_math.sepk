@@ -1,0 +1,33 @@
+"""SEPAS Frozen v1.0 Mathematical & Equilibrium Kernel Facade."""
+
+from __future__ import annotations
+
+from sepas.core.algebra import (
+    _clamp,
+    _dot,
+    _norm2,
+    _project,
+    quantile_linear,
+)
+from sepas.core.relax import (
+    RelaxResult,
+    _grad_central,
+    _projected_grad,
+    sepas_minimize_bounded,
+    sepas_minimize_constrained,
+)
+from sepas.core.symbolic import (
+    SepasSymExpr,
+    SepasSymMatrix,
+    parse_sepas_expr,
+)
+
+__all__ = [
+    "RelaxResult",
+    "SepasSymExpr",
+    "SepasSymMatrix",
+    "parse_sepas_expr",
+    "quantile_linear",
+    "sepas_minimize_bounded",
+    "sepas_minimize_constrained",
+]

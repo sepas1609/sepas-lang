@@ -1,0 +1,203 @@
+"""SEPAS Visual Phenomenon Studio — Self-Contained Local Interactive Web App.
+
+Zero external CDN dependencies. Serves an interactive HTML/SVG/JS Phenomenon
+Graph with live sliders for every tunable/sensed Sep, real-time equilibrium
+readouts, uncertainty bars, PASS regime meters, and Strain highlights.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, Optional, Tuple
+
+from sepas.exporters import export_svg
+from sepas.ir import PhenomenonGraph
+from sepas.settler import Settler
+from sepas.verifier import generate_strain_report
+
+
+def render_studio_html(pgir: PhenomenonGraph) -> str:
+    """Build the self-contained single-page HTML/CSS/JS Studio UI."""
+    settler = Settler(pgir)
+    initial = settler.settle()
+    svg = export_svg(pgir, initial)
+    init_json = json.dumps(initial.to_dict())
+    pgir_json = pgir.to_json()
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SEPAS Studio — {html.escape(pgir.name)}</title>
+<style>
+  :root {{ --bg:#0b1120; --panel:#111827; --border:#1f2937; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }}
+  header {{ display:flex; align-items:center; justify-content:space-between; padding:1rem 1.5rem; border-bottom:1px solid var(--border); background:#0f172a; }}
+  header h1 {{ margin:0; font-size:1.15rem; letter-spacing:.02em; }}
+  .badge {{ padding:4px 10px; border-radius:999px; font-size:.78rem; font-weight:700; }}
+  .badge.ok {{ background:#064e3b; color:#6ee7b7; }}
+  .badge.err {{ background:#7f1d1d; color:#fca5a5; }}
+  .grid {{ display:grid; grid-template-columns: 1.25fr 1fr; gap:1rem; padding:1rem 1.5rem; }}
+  @media (max-width:960px) {{ .grid {{ grid-template-columns:1fr; }} }}
+  .card {{ background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:1rem; }}
+  .card h2 {{ margin:0 0 .75rem 0; font-size:.95rem; color:var(--accent); text-transform:uppercase; letter-spacing:.05em; }}
+  #graph-box svg {{ width:100%; height:auto; border-radius:8px; }}
+  .slider-row {{ margin-bottom:.75rem; }}
+  .slider-row label {{ display:flex; justify-content:space-between; font-size:.85rem; margin-bottom:2px; }}
+  input[type=range] {{ width:100%; accent-color:var(--accent); }}
+  table {{ width:100%; border-collapse:collapse; font-size:.85rem; }}
+  th, td {{ text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }}
+  th {{ color:var(--muted); font-weight:600; }}
+  .wall-pill {{ display:inline-block; padding:2px 8px; border-radius:6px; font-size:.75rem; font-weight:700; }}
+  .wall-ok {{ background:#064e3b; color:#6ee7b7; }}
+  .wall-warn {{ background:#78350f; color:#fde68a; }}
+  .wall-err {{ background:#7f1d1d; color:#fca5a5; }}
+</style>
+</head>
+<body>
+<header>
+  <h1>◎ SEPAS Visual Phenomenon Studio · {html.escape(pgir.name)}</h1>
+  <span id="status-badge" class="badge {'err' if initial.is_strained else 'ok'}">{'STRAINED' if initial.is_strained else 'IN STASIS'}</span>
+</header>
+<div class="grid">
+  <div class="card">
+    <h2>Phenomenon Graph</h2>
+    <div id="graph-box">{svg}</div>
+    <h2 style="margin-top:1rem;">Hard WALL Safety Margins</h2>
+    <div id="walls-box"></div>
+  </div>
+  <div class="card">
+    <h2>Live Controls (Sensed &amp; Fixed Inputs)</h2>
+    <div id="controls-box"></div>
+    <h2 style="margin-top:1rem;">Equilibrium Readouts (± Uncertainty)</h2>
+    <table>
+      <thead><tr><th>Sep</th><th>Value</th><th>± Unc</th><th>Unit</th><th>Mode</th></tr></thead>
+      <tbody id="readouts-body"></tbody>
+    </table>
+  </div>
+</div>
+<script>
+const PGIR = {pgir_json};
+let STATE = {init_json};
+const overrides = {{}};
+
+function renderControls() {{
+  const box = document.getElementById('controls-box');
+  box.innerHTML = '';
+  for (const [name, sep] of Object.entries(PGIR.seps)) {{
+    if (!['sensed_live', 'measured', 'fixed'].includes(sep.mode)) continue;
+    const val = STATE.values_display[name] ?? 0;
+    const lo = sep.si_low !== null ? (sep.si_low - sep.unit_offset)/sep.unit_scale : Math.min(0, val * 0.2);
+    const hi = sep.si_high !== null ? (sep.si_high - sep.unit_offset)/sep.unit_scale : Math.max(val * 2.0, val + 10);
+    const row = document.createElement('div');
+    row.className = 'slider-row';
+    row.innerHTML = `<label><span>${{name}}</span><span id="lbl_${{name}}">${{val.toFixed(3)}} ${{sep.unit_name}}</span></label>` +
+      `<input type="range" min="${{lo}}" max="${{hi}}" step="${{(hi-lo)/200 || 0.1}}" value="${{val}}">`;
+    const inp = row.querySelector('input');
+    inp.addEventListener('input', async () => {{
+      overrides[name] = parseFloat(inp.value);
+      document.getElementById('lbl_' + name).textContent = overrides[name].toFixed(3) + ' ' + sep.unit_name;
+      await refreshSettle();
+    }});
+    box.appendChild(row);
+  }}
+}}
+
+function renderState() {{
+  const badge = document.getElementById('status-badge');
+  badge.textContent = STATE.is_strained ? 'STRAINED' : 'IN STASIS';
+  badge.className = 'badge ' + (STATE.is_strained ? 'err' : 'ok');
+
+  const tbody = document.getElementById('readouts-body');
+  tbody.innerHTML = '';
+  for (const [name, sep] of Object.entries(PGIR.seps)) {{
+    const v = STATE.values_display[name] ?? 0;
+    const u = STATE.uncertainties_display[name] ?? 0;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><b>${{name}}</b></td><td>${{v.toFixed(4)}}</td><td>${{u > 1e-9 ? '± ' + u.toFixed(4) : '—'}}</td><td>${{sep.unit_name}}</td><td>${{sep.mode}}</td>`;
+    tbody.appendChild(tr);
+  }}
+
+  const wbox = document.getElementById('walls-box');
+  wbox.innerHTML = '';
+  for (const w of STATE.wall_statuses) {{
+    const cls = w.violated ? 'wall-err' : (w.uncertainty_hazard ? 'wall-warn' : 'wall-ok');
+    const lbl = w.violated ? 'VIOLATED' : (w.uncertainty_hazard ? 'UNCERTAINTY HAZARD' : 'SAFE');
+    const div = document.createElement('div');
+    div.style.marginBottom = '6px';
+    div.innerHTML = `<span class="wall-pill ${{cls}}">${{lbl}}</span> <b>${{w.reason}}</b> · margin: ${{w.margin_display.toFixed(4)}} ${{w.display_unit}}`;
+    wbox.appendChild(div);
+  }}
+}}
+
+async function refreshSettle() {{
+  const resp = await fetch('/api/settle', {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{overrides}})
+  }});
+  const data = await resp.json();
+  STATE = data.result;
+  if (data.svg) document.getElementById('graph-box').innerHTML = data.svg;
+  renderState();
+}}
+
+renderControls();
+renderState();
+</script>
+</body>
+</html>"""
+
+
+def create_studio_server(pgir: PhenomenonGraph, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+    """Create a local HTTP server for SEPAS Visual Phenomenon Studio."""
+    settler = Settler(pgir)
+    studio_html = render_studio_html(pgir).encode("utf-8")
+
+    class StudioHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path in {"/", "/index.html"}:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(studio_html)))
+                self.end_headers()
+                self.wfile.write(studio_html)
+            elif self.path == "/api/pgir":
+                body = pgir.to_json().encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path == "/api/settle":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8"))
+                overrides = payload.get("overrides", {})
+                res = settler.settle(overrides_display=overrides)
+                svg = export_svg(pgir, res)
+                strain = generate_strain_report(pgir, res).to_dict()
+                body = json.dumps({"result": res.to_dict(), "svg": svg, "strain": strain}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    return ThreadingHTTPServer((host, port), StudioHandler)

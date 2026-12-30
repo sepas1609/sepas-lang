@@ -1,0 +1,8 @@
+-- SEPAS Standard Library: Neuro-Mechanical & Bioelectronic Prosthetics
+REALM Std_Neuro
+  DOMAIN   neuro-engineering
+  PROFILE  SEPIS
+  AUTHOR   SEPAS Standard Library v1.0
+
+  ◎ Human_Reflex_Lag     in ms                       fixed 45.0
+  ◎ Safe_Skin_Pressure   in kpa                      fixed 60.0

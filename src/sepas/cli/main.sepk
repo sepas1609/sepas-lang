@@ -1,0 +1,500 @@
+"""SEPAS v1.0 Full Command-Line Interface (`sepas`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import webbrowser
+from pathlib import Path
+from typing import List, Optional
+
+from sepas import __version__
+from sepas.analyzer import analyze_source
+from sepas.cli.repl import SepasRepl
+from sepas.exporters import export_target
+from sepas.explain import explain_realm
+from sepas.formatter import format_source
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+from sepas.studio import create_studio_server
+from sepas.verifier import (
+    create_experiment_receipt,
+    generate_strain_report,
+    prove_walls,
+    verify_experiment_receipt,
+)
+
+
+def _read_sepas(path_str: str) -> tuple[Path, str]:
+    p = Path(path_str)
+    if not p.is_file():
+        print(f"ERROR: File not found: {p}", file=sys.stderr)
+        sys.exit(2)
+    return p, p.read_text(encoding="utf-8")
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    p, src = _read_sepas(args.file)
+    analysis = analyze_source(src, filename=str(p))
+    if analysis.diagnostics.items:
+        print(analysis.diagnostics.format_all(src))
+    if analysis.ok:
+        n_realms = len(analysis.program.realms)
+        n_seps = len({s.decl.name for s in analysis.seps.values()})
+        print(f"OK: {p} passed all syntax, unit, frame, and stoichiometry checks ({n_realms} realm(s), {n_seps} Sep(s)).")
+        return 0
+    return 1
+
+
+def cmd_settle(args: argparse.Namespace) -> int:
+    p, src = _read_sepas(args.file)
+    pgir, analysis = compile_to_pgir(src, filename=str(p))
+    if not analysis.ok:
+        print(analysis.diagnostics.format_all(src), file=sys.stderr)
+        return 1
+
+    settler = Settler(pgir)
+    if args.live or args.duration is not None:
+        res = settler.simulate(
+            duration_s=float(args.duration or 3600.0),
+            steps=int(args.steps or 12),
+            live_csv=Path(args.live) if args.live else None,
+        )
+    else:
+        res = settler.settle()
+
+    if args.receipt:
+        rec = create_experiment_receipt(p, pgir, res)
+        out_p = Path(args.receipt)
+        out_p.write_text(json.dumps(rec, indent=2, sort_keys=True), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
+    else:
+        status = "STRAINED" if res.is_strained else "STASIS REACHED"
+        print(f"=== SEPAS SETTLER: {pgir.name} [{status}] ===")
+        for name in pgir.sep_order():
+            val = res.values_display[name]
+            unc = res.uncertainties_display.get(name, 0.0)
+            u_str = f" ± {unc:.4g}" if unc > 1e-9 else ""
+            print(f"  ◎ {name:24s} {val:12.4g}{u_str:14s} {res.units[name]}")
+        if res.wall_statuses:
+            print("\nWALL Safety Margins:")
+            for w in res.wall_statuses:
+                tag = "VIOLATED" if w.violated else ("UNCERT-HAZARD" if w.uncertainty_hazard else "SAFE")
+                print(f"  ⊘ [{tag:13s}] {w.reason:28s} margin = {w.margin_display:.4g} {w.display_unit}")
+        if res.epistemic_warnings:
+            print("\nEpistemic Warnings:")
+            for ew in res.epistemic_warnings:
+                print(f"  ! {ew['message']}")
+        if res.trajectory:
+            print(f"\nTrajectory simulated across {len(res.trajectory)} continuous snapshots.")
+        if args.receipt:
+            print(f"\nExperiment Receipt saved: {args.receipt}")
+
+    return 0 if not res.is_strained else 2
+
+
+def cmd_strain(args: argparse.Namespace) -> int:
+    p, src = _read_sepas(args.file)
+    pgir, analysis = compile_to_pgir(src, filename=str(p))
+    if not analysis.ok:
+        print(analysis.diagnostics.format_all(src), file=sys.stderr)
+        return 1
+
+    res = None
+    if args.data:
+        res = Settler(pgir).simulate(live_csv=Path(args.data))
+    report = generate_strain_report(pgir, result=res)
+    if args.html:
+        Path(args.html).write_text(report.format_html(), encoding="utf-8")
+    if args.json:
+        print(report.to_json())
+    else:
+        print(report.format_terminal())
+    return 0
+
+
+def cmd_prove(args: argparse.Namespace) -> int:
+    p, src = _read_sepas(args.file)
+    pgir, analysis = compile_to_pgir(src, filename=str(p))
+    if not analysis.ok:
+        print(analysis.diagnostics.format_all(src), file=sys.stderr)
+        return 1
+    cert = prove_walls(pgir)
+    cert_json = cert.to_json()
+    if args.out:
+        Path(args.out).write_text(cert_json, encoding="utf-8")
+    print(f"=== SEPAS WALL PROOF CERTIFICATE: {cert.realm_name} ===")
+    print(f"Overall Status: {cert.overall_status}")
+    print(f"PGIR SHA-256:   {cert.pgir_sha256[:16]}...")
+    for wp in cert.wall_proofs:
+        print(f"  ⊘ {wp.wall_id} ({wp.reason}): {wp.status} (margin = {wp.equilibrium_margin_display:.4g} {wp.display_unit})")
+    if args.out:
+        print(f"Certificate written to: {args.out}")
+    return 0 if cert.overall_status != "UNSAFE_COUNTEREXAMPLE" else 2
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    p, src = _read_sepas(args.file)
+    pgir, analysis = compile_to_pgir(src, filename=str(p))
+    if not analysis.ok:
+        print(analysis.diagnostics.format_all(src), file=sys.stderr)
+        return 1
+    print(explain_realm(pgir))
+    return 0
+
+
+def cmd_fmt(args: argparse.Namespace) -> int:
+    p, src = _read_sepas(args.file)
+    mode = "ascii" if args.ascii else "unicode"
+    formatted = format_source(src, mode=mode)
+    if args.check:
+        if formatted == src:
+            print(f"OK: {p} is formatted ({mode}).")
+            return 0
+        print(f"DIFF: {p} requires formatting ({mode}).")
+        return 1
+    if args.write:
+        p.write_text(formatted, encoding="utf-8")
+        print(f"Formatted {p} in {mode} mode.")
+        return 0
+    print(formatted, end="")
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    p, src = _read_sepas(args.file)
+    pgir, analysis = compile_to_pgir(src, filename=str(p))
+    if not analysis.ok:
+        print(analysis.diagnostics.format_all(src), file=sys.stderr)
+        return 1
+    out_text = export_target(pgir, args.target)
+    if args.out:
+        Path(args.out).write_text(out_text, encoding="utf-8")
+        print(f"Exported {args.target} to {args.out}")
+    else:
+        print(out_text)
+    return 0
+
+
+def cmd_verify_receipt(args: argparse.Namespace) -> int:
+    ok, mismatches = verify_experiment_receipt(Path(args.receipt))
+    if ok:
+        print(f"VERIFIED: Experiment receipt '{args.receipt}' matches source, libraries, datasets, and settled outputs.")
+        return 0
+    print(f"VERIFICATION FAILED for '{args.receipt}':", file=sys.stderr)
+    for m in mismatches:
+        print(f"  - {m}", file=sys.stderr)
+    return 1
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    target = Path(args.target)
+    files = [target] if target.is_file() else sorted(target.glob("*.sepas"))
+    total_probes = 0
+    failed_probes = 0
+    for f in files:
+        src = f.read_text(encoding="utf-8")
+        pgir, analysis = compile_to_pgir(src, filename=str(f))
+        if not analysis.ok:
+            print(f"FAIL [compile] {f}")
+            print(analysis.diagnostics.format_all(src))
+            failed_probes += 1
+            continue
+        probes = Settler(pgir).run_probes()
+        for pr in probes:
+            total_probes += 1
+            if pr["passed"]:
+                print(f"PASS {f.name} :: {pr['probe']} (min_margin={pr['min_wall_margin']})")
+            else:
+                failed_probes += 1
+                print(f"FAIL {f.name} :: {pr['probe']} -> {pr['checks']}")
+    print(f"\nExecuted {total_probes} PROBE(s) across {len(files)} file(s): {total_probes - failed_probes} passed, {failed_probes} failed.")
+    return 0 if failed_probes == 0 else 1
+
+
+def cmd_repl(args: argparse.Namespace) -> int:
+    SepasRepl().run()
+    return 0
+
+
+def cmd_studio(args: argparse.Namespace) -> int:
+    p, src = _read_sepas(args.file)
+    pgir, analysis = compile_to_pgir(src, filename=str(p))
+    if not analysis.ok:
+        print(analysis.diagnostics.format_all(src), file=sys.stderr)
+        return 1
+    server = create_studio_server(pgir, host="127.0.0.1", port=int(args.port))
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"SEPAS Visual Phenomenon Studio running at {url} (Ctrl+C to stop)")
+    if not args.no_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    proj_dir = Path(args.name)
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    proj_name = proj_dir.name
+    profile_map = {
+        "astro": ("SEPAX", "astro-systems", "std/astro"),
+        "bio": ("SEPIS", "synthetic-biology", "std/bio"),
+        "materials": ("SEPAS", "materials-science", "std/materials"),
+        "general": ("SEPAS", "general-science", "std/thermo"),
+    }
+    prof, dom, lib = profile_map[args.profile]
+    manifest = {
+        "name": proj_name,
+        "version": "0.1.0",
+        "sepas_version": __version__,
+        "profile": prof,
+        "domain": dom,
+        "entry": f"{proj_name}.sepas",
+    }
+    (proj_dir / "realm.manifest").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    realm_src = f"""-- {args.name} SEPAS Realm
+REALM   {proj_name.replace('-', '_')}
+  DOMAIN      {dom}
+  PROFILE     {prof}
+  DRAW FROM   {lib}
+
+  ◎ Input_Load    in watts   sensed live 100.0 ± 2.0
+  ◎ Control_Gain  in watts   tunable 0 to 200
+  ◎ Net_Output    in watts   derived
+
+  PACT
+    Net_Output    ≡   Input_Load + Control_Gain
+
+  WALL
+    ⊘ Net_Output above 250 watts   because thermal_ceiling
+
+  STASIS
+    ✦ Net_Output  held near 180 watts   primary
+"""
+    (proj_dir / f"{proj_name}.sepas").write_text(realm_src, encoding="utf-8")
+    print(f"Initialized SEPAS project '{args.name}' (profile={prof}) at {proj_dir}/")
+    return 0
+
+
+def cmd_explore(args: argparse.Namespace) -> int:
+    from sepas.compiler import SepasVM, compile_sepas
+
+    p, src = _read_sepas(args.file)
+    mod, analysis = compile_sepas(src, filename=str(p))
+    if not analysis.ok or mod is None:
+        print(analysis.diagnostics.format_all(src), file=sys.stderr)
+        return 1
+    out = SepasVM(mod).run_spectrum(max_points=int(args.max_points))
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"=== SEPAS SPECTRUM SWEEP: {mod.realm_name} ({out['point_count']} points) ===")
+        for pt in out["points"][:20]:
+            flag = "STRAINED" if pt["is_strained"] else "SAFE"
+            print(f"  [{flag:8s}] {pt['inputs']} -> {pt['outputs']} (min_margin={pt['min_wall_margin']})")
+    return 0
+
+
+def cmd_sensitivity(args: argparse.Namespace) -> int:
+    from sepas.compiler import SepasVM, compile_sepas
+
+    p, src = _read_sepas(args.file)
+    mod, analysis = compile_sepas(src, filename=str(p))
+    if not analysis.ok or mod is None:
+        print(analysis.diagnostics.format_all(src), file=sys.stderr)
+        return 1
+    out = SepasVM(mod).run_sensitivity(target_name=args.target)
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"=== SEPAS SENSITIVITY PRISM: {mod.realm_name} -> {out['target']} ===")
+        for r in out["ranking"]:
+            bar = "█" * max(1, int(r["share_percent"] / 5))
+            print(f"  @{r['slot']:02d} {r['sep']:22s} {r['share_percent']:5.1f}% {bar:<20s} ({r['helpful_direction']})")
+    return 0
+
+
+def cmd_fuzz(args: argparse.Namespace) -> int:
+    from sepas.testing.forge import fuzz_frontend_and_vm
+
+    report = fuzz_frontend_and_vm(seed=int(args.seed), count=int(args.count))
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"=== SEPAS FORTRESS FUZZ (seed={args.seed}, count={args.count}): {report.get('passed', 0)} OK, {report.get('crashes', 0)} crashes ===")
+    return 0 if report.get("crashes", 0) == 0 else 1
+
+
+def cmd_coverage(args: argparse.Namespace) -> int:
+    from sepas.testing.ledger import evaluate_coverage_ledger
+
+    rep = evaluate_coverage_ledger()
+    if args.json:
+        print(json.dumps(rep, indent=2, sort_keys=True))
+    else:
+        print(f"=== SEPAS SPEC COVERAGE LEDGER: {rep.get('covered', 0)}/{rep.get('total', 0)} items ===")
+    return 0
+
+
+def cmd_bundle_desktop(args: argparse.Namespace) -> int:
+    repo_root = Path(__file__).resolve().parent.parent.parent.parent
+    out_dir = Path(args.out) if args.out else repo_root / "dist_bundle"
+    app_dir = out_dir / "SEPAS_Workbench.app" / "Contents"
+    mac_dir = app_dir / "MacOS"
+    res_dir = app_dir / "Resources"
+    mac_dir.mkdir(parents=True, exist_ok=True)
+    res_dir.mkdir(parents=True, exist_ok=True)
+
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>SEPAS Workbench</string>
+  <key>CFBundleDisplayName</key><string>SEPAS Workbench</string>
+  <key>CFBundleIdentifier</key><string>org.sepas.workbench</string>
+  <key>CFBundleVersion</key><string>{__version__}</string>
+  <key>CFBundleExecutable</key><string>sepas-gui-entry</string>
+</dict>
+</plist>
+"""
+    (app_dir / "Info.plist").write_text(plist, encoding="utf-8")
+    desktop_entry = f"""[Desktop Entry]
+Type=Application
+Name=SEPAS Native Workbench
+Version={__version__}
+Comment=Self-Equilibrating Phenomenon Articulation System Workbench
+Exec={repo_root / 'bin' / 'sepas-gui'}
+Terminal=false
+Categories=Science;Education;
+"""
+    (out_dir / "sepas-workbench.desktop").write_text(desktop_entry, encoding="utf-8")
+    print(f"BUNDLED desktop resources at {out_dir} (Info.plist + sepas-workbench.desktop)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="sepas", description="SEPAS v2.0 Spectrum — Self-Equilibrating Phenomenon Articulation System")
+    p.add_argument("--version", action="version", version=f"sepas {__version__}")
+    p.add_argument("--bundle-desktop", action="store_true", help="Emit macOS/Linux desktop launcher resources")
+    p.add_argument("--out", help="Output directory for --bundle-desktop")
+    sub = p.add_subparsers(dest="command", required=False)
+
+    c_chk = sub.add_parser("check", help="Validate syntax, units, frames, stoichiometry, and feasibility")
+    c_chk.add_argument("file")
+    c_chk.set_defaults(func=cmd_check)
+
+    c_set = sub.add_parser("settle", help="Resolve static equilibrium or continuous trajectory")
+    c_set.add_argument("file")
+    c_set.add_argument("--live", help="Path to live sensor stream CSV")
+    c_set.add_argument("--duration", type=float, help="Simulation duration in seconds")
+    c_set.add_argument("--steps", type=int, default=12, help="Number of simulation steps")
+    c_set.add_argument("--receipt", help="Output path for cryptographic Experiment Receipt (.json)")
+    c_set.add_argument("--json", action="store_true", help="Emit JSON output")
+    c_set.set_defaults(func=cmd_settle)
+
+    c_str = sub.add_parser("strain", help="Run Strain analysis and root-cause attribution")
+    c_str.add_argument("file")
+    c_str.add_argument("--data", help="Optional experimental/sensor CSV")
+    c_str.add_argument("--html", help="Save standalone HTML Strain Report")
+    c_str.add_argument("--json", action="store_true", help="Emit JSON output")
+    c_str.set_defaults(func=cmd_strain)
+
+    c_prv = sub.add_parser("prove", help="Verify WALL invariants and emit Proof Certificate")
+    c_prv.add_argument("file")
+    c_prv.add_argument("--out", help="Output path for .sepas.cert.json")
+    c_prv.set_defaults(func=cmd_prove)
+
+    c_exp = sub.add_parser("explain", help="Generate plain-English + LaTeX scientific summary")
+    c_exp.add_argument("file")
+    c_exp.set_defaults(func=cmd_explain)
+
+    c_fmt = sub.add_parser("fmt", help="Lossless auto-formatter & Unicode/ASCII glyph converter")
+    c_fmt.add_argument("file")
+    g_fmt = c_fmt.add_mutually_exclusive_group()
+    g_fmt.add_argument("--unicode", action="store_true")
+    g_fmt.add_argument("--ascii", action="store_true")
+    c_fmt.add_argument("--check", action="store_true")
+    c_fmt.add_argument("--write", action="store_true")
+    c_fmt.set_defaults(func=cmd_fmt)
+
+    c_ex = sub.add_parser("export", help="Export realm to c99, spice, sbml, python, dot, svg, or json")
+    c_ex.add_argument("file")
+    c_ex.add_argument("--target", required=True, choices=["c99", "spice", "sbml", "python", "dot", "svg", "json"])
+    c_ex.add_argument("--out", help="Output file path")
+    c_ex.set_defaults(func=cmd_export)
+
+    c_vr = sub.add_parser("verify-receipt", help="Re-run and cryptographically verify an Experiment Receipt")
+    c_vr.add_argument("receipt")
+    c_vr.set_defaults(func=cmd_verify_receipt)
+
+    c_tst = sub.add_parser("test", help="Execute all declarative PROBE scenarios in a file or directory")
+    c_tst.add_argument("target")
+    c_tst.set_defaults(func=cmd_test)
+
+    c_rep = sub.add_parser("repl", help="Launch interactive equilibrium laboratory")
+    c_rep.set_defaults(func=cmd_repl)
+
+    c_stu = sub.add_parser("studio", help="Launch local interactive Visual Phenomenon Studio")
+    c_stu.add_argument("file")
+    c_stu.add_argument("--port", type=int, default=8765)
+    c_stu.add_argument("--no-browser", action="store_true")
+    c_stu.set_defaults(func=cmd_studio)
+
+    c_ini = sub.add_parser("init", help="Scaffold a new SEPAS project with realm.manifest")
+    c_ini.add_argument("name")
+    c_ini.add_argument("--profile", choices=["astro", "bio", "materials", "general"], default="general")
+    c_ini.set_defaults(func=cmd_init)
+
+    c_ex_sp = sub.add_parser("explore", help="Execute declarative EXPLORE parameter sweep")
+    c_ex_sp.add_argument("file")
+    c_ex_sp.add_argument("--max-points", type=int, default=256)
+    c_ex_sp.add_argument("--json", action="store_true")
+    c_ex_sp.set_defaults(func=cmd_explore)
+
+    c_sens = sub.add_parser("sensitivity", help="Compute Sensitivity Prism ranking")
+    c_sens.add_argument("file")
+    c_sens.add_argument("--target")
+    c_sens.add_argument("--json", action="store_true")
+    c_sens.set_defaults(func=cmd_sensitivity)
+
+    c_fuzz = sub.add_parser("fuzz", help="Run deterministic Fortress fuzzing")
+    c_fuzz.add_argument("--seed", type=int, default=0)
+    c_fuzz.add_argument("--count", type=int, default=50)
+    c_fuzz.add_argument("--json", action="store_true")
+    c_fuzz.set_defaults(func=cmd_fuzz)
+
+    c_cov = sub.add_parser("coverage", help="Inspect 3-way SEPAS specification coverage ledger")
+    c_cov.add_argument("--json", action="store_true")
+    c_cov.set_defaults(func=cmd_coverage)
+
+    c_bd = sub.add_parser("bundle-desktop", help="Generate desktop launcher bundle resources")
+    c_bd.add_argument("--out", help="Output directory")
+    c_bd.set_defaults(func=cmd_bundle_desktop)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.bundle_desktop:
+        return cmd_bundle_desktop(args)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 0
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

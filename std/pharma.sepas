@@ -1,0 +1,17 @@
+-- SEPAS Standard Library: Pharmacology PK/PD (v2.0)
+REALM   Std_Pharma_PK
+  DOMAIN   pharmacology
+  PROFILE  SEPIS
+
+  PUBLIC ◎ Drug_Dose_Mg       in milligrams          tunable 10 to 500
+  PUBLIC ◎ Clearance_L_Hr     in liters per hour     fixed 4.5
+  PUBLIC ◎ Volume_Dist_L      in liters              fixed 30.0
+  PUBLIC ◎ Plasma_Conc_MgL    in milligrams per liter derived
+  PUBLIC ◎ Efficacy_Floor     in milligrams per liter fixed 2.0
+  PUBLIC ◎ Toxicity_Ceiling   in milligrams per liter fixed 15.0
+
+  PACT
+    Plasma_Conc_MgL  ≡  Drug_Dose_Mg / Volume_Dist_L
+
+  WALL
+    ⊘ Plasma_Conc_MgL above Toxicity_Ceiling  because hepatotoxicity_limit

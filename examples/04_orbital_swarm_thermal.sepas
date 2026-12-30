@@ -1,0 +1,47 @@
+-- Flagship Realm 04: Multi-Realm Coupled Spacecraft Thermal & Power Equilibrium
+REALM   Orbital_Power_Bus
+  DOMAIN      astro-thermal-power
+  PROFILE     SEPAX
+  FRAME       Spacecraft_Body
+  DRAW FROM   std/thermo
+
+  ◎ Solar_Input       in watts                sensed live 850.0 ± 15.0
+  ◎ Payload_Power     in watts                tunable 100 to 600
+  ◎ Waste_Heat        in watts                derived
+  ◎ Thermal_Eff       in unitless             fixed 0.65
+
+  PACT
+    Waste_Heat        ≡   Payload_Power * Thermal_Eff
+
+  WALL
+    ⊘ Payload_Power above 580 watts           because battery_discharge_limit
+
+  STASIS
+    ✦ Payload_Power   held near 420 watts     primary
+
+  RHYTHM
+    ∿ Solar_Input   period 90 minutes   amplitude 400 watts   baseline 500 watts   phase 0 radians
+
+REALM   Orbital_Radiator_Deck
+  DOMAIN      astro-thermal-power
+  PROFILE     SEPAX
+  FRAME       Spacecraft_Body
+
+  ◎ Radiator_Heat     in watts                derived
+  ◎ Deck_Temp         in kelvin               tunable 220 to 360
+  ◎ Emissivity        in unitless             fixed 0.88
+  ◎ Radiator_Area     in m2                   fixed 1.5
+  ◎ Sigma_Rad         in watts per m2 per K^4 fixed 5.670374419e-8
+
+  PACT
+    Radiator_Heat     ≡   Emissivity * Sigma_Rad * Radiator_Area * (Deck_Temp ^ 4)
+
+  WALL
+    ⊘ Deck_Temp above 335 kelvin              because avionics_overtemp
+    ⊘ Deck_Temp below 240 kelvin              because battery_freeze_limit
+
+  STASIS
+    ✦ Deck_Temp       held near 295 kelvin    secondary
+
+BRIDGE
+  Orbital_Radiator_Deck.Radiator_Heat   ⇌   Orbital_Power_Bus.Waste_Heat

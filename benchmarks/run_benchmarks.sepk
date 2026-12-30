@@ -1,0 +1,94 @@
+"""SEPAS v1.0 Convergence Accuracy, Scaling & Latency Benchmarks."""
+
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+
+
+def bench_analytical_accuracy() -> dict:
+    src = """\
+REALM Stefan_Boltzmann_Bench
+  ◎ Solar_Load  in watts                  fixed 1000.0
+  ◎ Emissivity  in unitless               fixed 0.85
+  ◎ Sigma_SB    in watts per m2 per K^4   fixed 5.670374419e-8
+  ◎ Area        in m2                     fixed 2.0
+  ◎ Rad_Heat    in watts                  derived
+  ◎ Plate_Temp  in kelvin                 tunable 100 to 600
+  PACT
+    Rad_Heat ≡ Emissivity * Sigma_SB * Area * (Plate_Temp ^ 4)
+    Rad_Heat ⇄ Solar_Load
+"""
+    t0 = time.perf_counter()
+    pgir, _ = compile_to_pgir(src)
+    res = Settler(pgir).settle()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    exact = (1000.0 / (0.85 * 5.670374419e-8 * 2.0)) ** 0.25
+    abs_err = abs(res.values_display["Plate_Temp"] - exact)
+    return {"exact_K": exact, "settled_K": res.values_display["Plate_Temp"], "abs_err_K": abs_err, "latency_ms": elapsed_ms}
+
+
+def bench_flagship_realms() -> list[dict]:
+    root = Path(__file__).resolve().parent.parent / "examples"
+    rows = []
+    for p in sorted(root.glob("*.sepas")):
+        src = p.read_text(encoding="utf-8")
+        t0 = time.perf_counter()
+        pgir, _ = compile_to_pgir(src, str(p))
+        t_comp = (time.perf_counter() - t0) * 1000.0
+        t1 = time.perf_counter()
+        res = Settler(pgir).settle()
+        t_settle = (time.perf_counter() - t1) * 1000.0
+        rows.append({
+            "realm": p.name,
+            "seps": len(pgir.seps),
+            "compile_ms": round(t_comp, 2),
+            "settle_ms": round(t_settle, 2),
+            "strained": res.is_strained,
+        })
+    return rows
+
+
+def bench_scaling(sizes: tuple[int, ...] = (5, 15, 30)) -> list[dict]:
+    rows = []
+    for n in sizes:
+        lines = ["REALM Scaling_Test"]
+        for i in range(n):
+            lines.append(f"  ◎ X_{i} in watts tunable 0 to 100")
+        lines.append("  ◎ Sum_P in watts derived")
+        lines.append("  PACT")
+        lines.append("    Sum_P ≡ " + " + ".join(f"X_{i}" for i in range(n)))
+        lines.append("  WALL")
+        lines.append(f"    ⊘ Sum_P above {n * 60.0} watts because cap")
+        lines.append("  STASIS")
+        for i in range(n):
+            lines.append(f"    ✦ X_{i} held near 70 watts primary")
+        src = "\n".join(lines) + "\n"
+        t0 = time.perf_counter()
+        pgir, _ = compile_to_pgir(src)
+        res = Settler(pgir).settle()
+        ms = (time.perf_counter() - t0) * 1000.0
+        rows.append({"tunables": n, "total_ms": round(ms, 2), "converged": res.converged, "sum_watts": round(res.values_display["Sum_P"], 3)})
+    return rows
+
+
+def main() -> None:
+    print("=== 1. Analytical Accuracy (Stefan-Boltzmann) ===")
+    acc = bench_analytical_accuracy()
+    print(f"  Exact={acc['exact_K']:.6f} K | Settled={acc['settled_K']:.6f} K | |err|={acc['abs_err_K']:.2e} K | {acc['latency_ms']:.2f} ms")
+
+    print("\n=== 2. Flagship Realms Compile & Settle Latency ===")
+    for r in bench_flagship_realms():
+        print(f"  {r['realm']:34s} | Seps={r['seps']:2d} | compile={r['compile_ms']:6.2f} ms | settle={r['settle_ms']:6.2f} ms | strained={r['strained']}")
+
+    print("\n=== 3. Constrained Scaling Benchmark ===")
+    for r in bench_scaling():
+        print(f"  N={r['tunables']:2d} tunables | total={r['total_ms']:7.2f} ms | converged={r['converged']} | Sum_P={r['sum_watts']} W")
+
+
+if __name__ == "__main__":
+    main()

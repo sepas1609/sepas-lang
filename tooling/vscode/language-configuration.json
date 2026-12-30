@@ -1,0 +1,9 @@
+{
+  "comments": { "lineComment": "--" },
+  "brackets": [["(", ")"]],
+  "autoClosingPairs": [["(", ")"], ["\"", "\""]],
+  "indentationRules": {
+    "increaseIndentPattern": "^\\s*(REALM|FIELD|SWAY|PACT|CONSERVE|PASS|WALL|STASIS|RHYTHM|BRIDGE|PROBE)\\b.*$",
+    "decreaseIndentPattern": "^$"
+  }
+}

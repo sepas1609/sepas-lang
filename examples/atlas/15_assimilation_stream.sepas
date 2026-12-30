@@ -1,0 +1,14 @@
+-- Example 15: Live Assimilation Stream (A7)
+REALM   Assimilation_Stream_Dome
+  DOMAIN   biosphere-monitoring
+  PROFILE  SEPIS
+
+  ◎ Dome_Temp         in celsius          measured 22.0 ± 0.5
+  ◎ Dome_Temp_Sensor  in celsius          observed
+  ◎ Temp_Ceiling      in celsius          fixed 28.0
+
+  ASSIMILATE
+    ◉ Dome_Temp_Sensor  ≋  Dome_Temp  from ../data/dome_live_stream.csv  window 120 samples  decay 0.05 per hour
+
+  WALL
+    ⊘ Dome_Temp above Temp_Ceiling  because canopy_heat_stress

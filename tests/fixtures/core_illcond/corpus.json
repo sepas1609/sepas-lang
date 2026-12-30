@@ -1,0 +1,68 @@
+{
+  "corpus_version": "2.0",
+  "description": "SEPAS Equilibrator Core Ill-Conditioning Lab (N10)",
+  "cases": [
+    {
+      "id": "near_singular_pact_system",
+      "category": "linear_conditioning",
+      "A": [[1.0, 1.0], [1.0, 1.0000000001]],
+      "b": [2.0, 2.0000000001],
+      "expected": {
+        "success": true,
+        "conditioning_flags_allowed": ["ill_conditioned", "pathological"],
+        "max_residual": 1e-6
+      }
+    },
+    {
+      "id": "rank_deficient_pact_system",
+      "category": "linear_conditioning",
+      "A": [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [1.0, 1.0, 1.0]],
+      "b": [6.0, 12.0, 3.0],
+      "expected": {
+        "success": true,
+        "regularized": true,
+        "rank_deficient": true,
+        "conditioning_flag": "pathological"
+      }
+    },
+    {
+      "id": "degenerate_bounds",
+      "category": "bound_degeneracy",
+      "bounds": [[5.0, 5.00000000000001], [0.0, 10.0]],
+      "x0": [5.0, 2.0],
+      "expected": {
+        "converged": true,
+        "x0_range": [5.0, 5.00000000000002]
+      }
+    },
+    {
+      "id": "magnitude_extremes",
+      "category": "scale_separation",
+      "unit_scales": [1e-6, 1000000.0],
+      "targets": [3e-6, 2000000.0],
+      "expected": {
+        "converged": true,
+        "min_scale_ratio": 100000000000.0,
+        "rel_tol": 1e-5
+      }
+    },
+    {
+      "id": "near_parallel_walls",
+      "category": "wall_conditioning",
+      "expected": {
+        "converged": true,
+        "max_violation": 1e-5
+      }
+    },
+    {
+      "id": "conflicting_infeasible_walls",
+      "category": "early_strain",
+      "expected": {
+        "strained": true,
+        "success": false,
+        "min_conflict_count": 1,
+        "early_termination": true
+      }
+    }
+  ]
+}

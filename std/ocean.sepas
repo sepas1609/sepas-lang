@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Ocean Engineering & Buoyancy (v2.0)
+REALM   Std_Ocean
+  DOMAIN   marine-engineering
+  PROFILE  SEPAS
+
+  PUBLIC ◎ Displaced_Vol_M3   in m3                  tunable 1 to 200
+  PUBLIC ◎ Seawater_Density   in kg per m3           fixed 1025.0
+  PUBLIC ◎ Gravity_Accel      in meters per s^2      fixed 9.81
+  PUBLIC ◎ Buoyant_Force_N    in newtons             derived
+
+  PACT
+    Buoyant_Force_N  ≡  Displaced_Vol_M3 * Seawater_Density * Gravity_Accel
+
+  WALL
+    ⊘ Displaced_Vol_M3 above 250 m3  because hull_volume_limit

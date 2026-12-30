@@ -1,0 +1,1051 @@
+"""SEPAS Self-Contained Equilibrium Relaxer: Frozen v1.0 & Adaptive AL + Projected L-BFGS v2.0."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from sepas.core.algebra import (
+    _clamp,
+    _dot,
+    _norm2,
+    _project,
+    clamp,
+    dot,
+    norm2,
+    norm_inf,
+    project_box,
+)
+from sepas.core.vitals import TOLERANCE_PROFILES, EquilibratorVitals
+
+
+# ---------------------------------------------------------------------------
+# 1. Frozen v1.0 Equilibrium Relaxers (bit-identical float operations)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RelaxResult:
+    x: List[float]
+    fun: float
+    success: bool
+    nit: int
+
+
+def _grad_central(
+    fn: Callable[[List[float]], float],
+    x: List[float],
+    bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+) -> List[float]:
+    n = len(x)
+    g = [0.0] * n
+    f0 = fn(x)
+    for i in range(n):
+        h = 1e-6 * max(1.0, abs(x[i]))
+        lo, hi = bounds[i]
+        xp = x.copy()
+        xm = x.copy()
+        can_p = hi is None or (x[i] + h <= hi)
+        can_m = lo is None or (x[i] - h >= lo)
+        if can_p and can_m:
+            xp[i] = x[i] + h
+            xm[i] = x[i] - h
+            g[i] = (fn(xp) - fn(xm)) / (2.0 * h)
+        elif can_p:
+            xp[i] = x[i] + h
+            g[i] = (fn(xp) - f0) / h
+        elif can_m:
+            xm[i] = x[i] - h
+            g[i] = (f0 - fn(xm)) / h
+        else:
+            g[i] = 0.0
+    return g
+
+
+def _projected_grad(
+    x: List[float],
+    g: List[float],
+    bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+) -> List[float]:
+    pg = [0.0] * len(x)
+    for i, gi in enumerate(g):
+        lo, hi = bounds[i]
+        if lo is not None and x[i] <= lo + 1e-12 and gi > 0.0:
+            pg[i] = 0.0
+        elif hi is not None and x[i] >= hi - 1e-12 and gi < 0.0:
+            pg[i] = 0.0
+        else:
+            pg[i] = gi
+    return pg
+
+
+def sepas_minimize_bounded(
+    fn: Callable[[List[float]], float],
+    x0: Sequence[float],
+    bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+    maxiter: int = 250,
+    gtol: float = 1e-8,
+    memory: int = 7,
+) -> RelaxResult:
+    """Projected L-BFGS with Armijo backtracking + coordinate polish."""
+    n = len(x0)
+    if n == 0:
+        return RelaxResult(x=[], fun=float(fn([])), success=True, nit=0)
+
+    x = _project([float(v) for v in x0], bounds)
+    f = float(fn(x))
+    g = _grad_central(fn, x, bounds)
+
+    s_hist: List[List[float]] = []
+    y_hist: List[List[float]] = []
+    rho_hist: List[float] = []
+
+    it = 0
+    for it in range(1, maxiter + 1):
+        pg = _projected_grad(x, g, bounds)
+        if _norm2(pg) < gtol:
+            break
+
+        # Two-loop L-BFGS direction on projected gradient
+        q = pg.copy()
+        alphas: List[float] = []
+        for s, y, rho in zip(reversed(s_hist), reversed(y_hist), reversed(rho_hist)):
+            a = rho * _dot(s, q)
+            alphas.append(a)
+            for i in range(n):
+                q[i] -= a * y[i]
+        if y_hist:
+            sy = _dot(s_hist[-1], y_hist[-1])
+            yy = _dot(y_hist[-1], y_hist[-1])
+            gamma = sy / yy if yy > 1e-18 else 1.0
+        else:
+            g_norm = _norm2(pg)
+            gamma = 1.0 / max(1.0, g_norm)
+        r = [gamma * qi for qi in q]
+        for s, y, rho, a in zip(s_hist, y_hist, rho_hist, reversed(alphas)):
+            b = rho * _dot(y, r)
+            for i in range(n):
+                r[i] += s[i] * (a - b)
+        d = [-ri for ri in r]
+
+        # Ensure descent along projected gradient
+        if _dot(d, pg) >= -1e-14:
+            d = [-gi for gi in pg]
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
+
+        # Projected Armijo backtracking line search
+        step = 1.0
+        accepted = False
+        x_new = x
+        f_new = f
+        for _ in range(28):
+            cand = _project([x[i] + step * d[i] for i in range(n)], bounds)
+            fc = float(fn(cand))
+            diff = [cand[i] - x[i] for i in range(n)]
+            if math.isfinite(fc) and fc <= f + 1e-4 * _dot(g, diff):
+                x_new = cand
+                f_new = fc
+                accepted = True
+                break
+            step *= 0.5
+
+        if not accepted:
+            # Try pure negative projected gradient fallback
+            d_pg = [-gi for gi in pg]
+            step = 1.0 / max(1.0, _norm2(pg))
+            for _ in range(20):
+                cand = _project([x[i] + step * d_pg[i] for i in range(n)], bounds)
+                fc = float(fn(cand))
+                if math.isfinite(fc) and fc < f - 1e-14:
+                    x_new = cand
+                    f_new = fc
+                    accepted = True
+                    break
+                step *= 0.5
+
+        if not accepted:
+            break
+
+        g_new = _grad_central(fn, x_new, bounds)
+        s_vec = [x_new[i] - x[i] for i in range(n)]
+        y_vec = [g_new[i] - g[i] for i in range(n)]
+        sy = _dot(s_vec, y_vec)
+        if sy > 1e-14 * _norm2(s_vec) * _norm2(y_vec):
+            if len(s_hist) >= memory:
+                s_hist.pop(0)
+                y_hist.pop(0)
+                rho_hist.pop(0)
+            s_hist.append(s_vec)
+            y_hist.append(y_vec)
+            rho_hist.append(1.0 / sy)
+
+        df = abs(f - f_new)
+        x, f, g = x_new, f_new, g_new
+        if df < 1e-12 * max(1.0, abs(f)) and _norm2(s_vec) < 1e-10:
+            break
+
+    return RelaxResult(x=x, fun=f, success=True, nit=it)
+
+
+def sepas_minimize_constrained(
+    objective: Callable[[List[float]], float],
+    x0: Sequence[float],
+    bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+    eq_constraints: Sequence[Callable[[List[float]], float]] = (),
+    ineq_constraints: Sequence[Callable[[List[float]], float]] = (),
+    max_outer: int = 8,
+) -> RelaxResult:
+    """Augmented-Lagrangian constrained equilibrium relaxer (`eq == 0`, `ineq >= 0`)."""
+    n = len(x0)
+    if n == 0:
+        return RelaxResult(x=[], fun=float(objective([])), success=True, nit=0)
+
+    if not eq_constraints and not ineq_constraints:
+        return sepas_minimize_bounded(objective, x0, bounds, maxiter=250)
+
+    x = _project([float(v) for v in x0], bounds)
+    lam_eq = [0.0] * len(eq_constraints)
+    lam_ineq = [0.0] * len(ineq_constraints)
+    mu = 10.0
+    total_it = 0
+
+    for _outer in range(max_outer):
+        def aug_lagrangian(z: List[float]) -> float:
+            val = float(objective(z))
+            for idx, cfn in enumerate(eq_constraints):
+                c = float(cfn(z))
+                val += lam_eq[idx] * c + 0.5 * mu * c * c
+            for idx, gfn in enumerate(ineq_constraints):
+                # Convention: g(z) >= 0; violation when g(z) < 0
+                g = float(gfn(z))
+                # Rockafellar-Wets smooth augmented Lagrangian term for inequality
+                shifted = lam_ineq[idx] - mu * g
+                if shifted > 0.0:
+                    val += (shifted * shifted - lam_ineq[idx] * lam_ineq[idx]) / (2.0 * mu)
+                else:
+                    val -= (lam_ineq[idx] * lam_ineq[idx]) / (2.0 * mu)
+            return val
+
+        res = sepas_minimize_bounded(aug_lagrangian, x, bounds, maxiter=160, gtol=1e-7)
+        x = res.x
+        total_it += res.nit
+
+        max_c = 0.0
+        for idx, cfn in enumerate(eq_constraints):
+            c = float(cfn(x))
+            lam_eq[idx] += mu * c
+            max_c = max(max_c, abs(c))
+        for idx, gfn in enumerate(ineq_constraints):
+            g = float(gfn(x))
+            lam_ineq[idx] = max(0.0, lam_ineq[idx] - mu * g)
+            if g < 0.0:
+                max_c = max(max_c, -g)
+
+        if max_c < 1e-6 and _outer >= 2:
+            break
+        mu = min(mu * 6.0, 1e7)
+
+    return RelaxResult(x=x, fun=float(objective(x)), success=True, nit=total_it)
+
+
+# ---------------------------------------------------------------------------
+# 2. SEPAS v2.0 Adaptive AL + Projected L-BFGS Engine (N1, N7, N9, N10)
+# ---------------------------------------------------------------------------
+
+def _safe_eval_scalar(fn: Callable[[List[float]], float], z: List[float]) -> float:
+    try:
+        v = float(fn(z))
+        return v if math.isfinite(v) else float("nan")
+    except Exception:
+        return float("nan")
+
+
+def _grad_central_scaled(
+    fn: Callable[[List[float]], float],
+    u: List[float],
+    u_bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+    is_fixed: Sequence[bool],
+) -> List[float]:
+    n = len(u)
+    g = [0.0] * n
+    f0 = _safe_eval_scalar(fn, u)
+    if not math.isfinite(f0):
+        return g
+    for i in range(n):
+        if is_fixed[i]:
+            g[i] = 0.0
+            continue
+        lo, hi = u_bounds[i]
+        h = 1e-6 * max(1.0, abs(u[i]))
+        if lo is not None and hi is not None and (hi - lo) < 2.2 * h:
+            h = 0.25 * max(hi - lo, 0.0)
+        if h <= 1e-15:
+            g[i] = 0.0
+            continue
+        can_p = hi is None or (u[i] + h <= hi)
+        can_m = lo is None or (u[i] - h >= lo)
+        if can_p and can_m:
+            up = u.copy()
+            um = u.copy()
+            up[i] = u[i] + h
+            um[i] = u[i] - h
+            fp = _safe_eval_scalar(fn, up)
+            fm = _safe_eval_scalar(fn, um)
+            if math.isfinite(fp) and math.isfinite(fm):
+                g[i] = (fp - fm) / (2.0 * h)
+            elif math.isfinite(fp):
+                g[i] = (fp - f0) / h
+            elif math.isfinite(fm):
+                g[i] = (f0 - fm) / h
+        elif can_p:
+            up = u.copy()
+            up[i] = u[i] + h
+            fp = _safe_eval_scalar(fn, up)
+            if math.isfinite(fp):
+                g[i] = (fp - f0) / h
+        elif can_m:
+            um = u.copy()
+            um[i] = u[i] - h
+            fm = _safe_eval_scalar(fn, um)
+            if math.isfinite(fm):
+                g[i] = (f0 - fm) / h
+    return g
+
+
+def _projected_grad_scaled(
+    u: Sequence[float],
+    g: Sequence[float],
+    u_bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+    is_fixed: Sequence[bool],
+) -> List[float]:
+    pg = [0.0] * len(u)
+    for i, gi in enumerate(g):
+        if is_fixed[i]:
+            pg[i] = 0.0
+            continue
+        lo, hi = u_bounds[i]
+        tol_lo = 1e-12 * max(1.0, abs(lo)) if lo is not None else 0.0
+        tol_hi = 1e-12 * max(1.0, abs(hi)) if hi is not None else 0.0
+        if lo is not None and u[i] <= lo + tol_lo and gi > 0.0:
+            pg[i] = 0.0
+        elif hi is not None and u[i] >= hi - tol_hi and gi < 0.0:
+            pg[i] = 0.0
+        else:
+            pg[i] = gi
+    return pg
+
+
+def _projected_lbfgs_wolfe(
+    fn: Callable[[List[float]], float],
+    u0: List[float],
+    u_bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+    is_fixed: Sequence[bool],
+    maxiter: int,
+    gtol: float,
+    memory: int,
+    ls_stats: Dict[str, int],
+) -> Tuple[List[float], float, List[float], int]:
+    """Projected L-BFGS with Oren-Luenberger scaling and fused box-projected Wolfe line search."""
+    n = len(u0)
+    u = list(u0)
+    for i in range(n):
+        if is_fixed[i]:
+            lo, hi = u_bounds[i]
+            if lo is not None and hi is not None:
+                u[i] = 0.5 * (lo + hi)
+    u = project_box(u, u_bounds)
+
+    f = _safe_eval_scalar(fn, u)
+    ls_stats["evals"] += 1
+    if not math.isfinite(f):
+        return u, f, [0.0] * n, 0
+
+    g = _grad_central_scaled(fn, u, u_bounds, is_fixed)
+    s_hist: List[List[float]] = []
+    y_hist: List[List[float]] = []
+    rho_hist: List[float] = []
+
+    c1 = 1e-4
+    c2 = 0.9
+    nit = 0
+
+    for it in range(1, maxiter + 1):
+        pg = _projected_grad_scaled(u, g, u_bounds, is_fixed)
+        pg_norm = norm2(pg)
+        if pg_norm <= gtol:
+            break
+        nit = it
+
+        # Two-loop L-BFGS with Oren-Luenberger initial Hessian scaling
+        q = pg.copy()
+        alphas: List[float] = []
+        for s_v, y_v, rho in zip(reversed(s_hist), reversed(y_hist), reversed(rho_hist)):
+            a = rho * dot(s_v, q)
+            alphas.append(a)
+            for i in range(n):
+                q[i] -= a * y_v[i]
+
+        if y_hist:
+            sy = dot(s_hist[-1], y_hist[-1])
+            yy = dot(y_hist[-1], y_hist[-1])
+            gamma = clamp(sy / yy, 1e-8, 1e8) if yy > 1e-18 else 1.0
+        else:
+            gamma = 1.0 / max(1.0, pg_norm)
+            h_c = 1e-4 * max(1.0, norm2(u)) / max(pg_norm, 1e-16)
+            cand_p = project_box([u[i] - h_c * pg[i] for i in range(n)], u_bounds)
+            d_p = [cand_p[i] - u[i] for i in range(n)]
+            d_p_sq = dot(d_p, d_p)
+            if d_p_sq > 1e-24:
+                fp = _safe_eval_scalar(fn, cand_p)
+                ls_stats["evals"] += 1
+                if math.isfinite(fp):
+                    d2 = 2.0 * (fp - f - dot(g, d_p)) / d_p_sq
+                    if d2 > 1e-12:
+                        gamma = clamp(1.0 / d2, 1e-8, 1e8)
+
+        r = [gamma * qi for qi in q]
+        for s_v, y_v, rho, a in zip(s_hist, y_hist, rho_hist, reversed(alphas)):
+            b = rho * dot(y_v, r)
+            for i in range(n):
+                r[i] += s_v[i] * (a - b)
+        d = [-ri for ri in r]
+
+        # Mask active-bound components from search direction
+        for i in range(n):
+            if is_fixed[i]:
+                d[i] = 0.0
+                continue
+            lo, hi = u_bounds[i]
+            tol_lo = 1e-12 * max(1.0, abs(lo)) if lo is not None else 0.0
+            tol_hi = 1e-12 * max(1.0, abs(hi)) if hi is not None else 0.0
+            if lo is not None and u[i] <= lo + tol_lo and d[i] < 0.0:
+                d[i] = 0.0
+            elif hi is not None and u[i] >= hi - tol_hi and d[i] > 0.0:
+                d[i] = 0.0
+
+        if dot(d, pg) >= -1e-14:
+            d = [-gi for gi in pg]
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
+
+        # Fused box-projected Wolfe line search
+        accepted = False
+        u_new = u
+        f_new = f
+        g_new = g
+
+        # First evaluate alpha = 1.0
+        alpha = 1.0
+        cand = project_box([u[i] + alpha * d[i] for i in range(n)], u_bounds)
+        fc = _safe_eval_scalar(fn, cand)
+        ls_stats["evals"] += 1
+        diff = [cand[i] - u[i] for i in range(n)]
+        slope0 = dot(g, diff)
+
+        if not math.isfinite(fc):
+            ls_stats["rejections"] += 1
+
+        if math.isfinite(fc) and fc <= f + c1 * slope0:
+            g_cand = _grad_central_scaled(fn, cand, u_bounds, is_fixed)
+            pg_cand = _projected_grad_scaled(cand, g_cand, u_bounds, is_fixed)
+            if norm2(pg_cand) <= gtol or norm2(diff) <= 1e-15:
+                u_new, f_new, g_new = cand, fc, g_cand
+                accepted = True
+                ls_stats["wolfe_accepts"] += 1
+            else:
+                # Check curvature on non-newly-clamped components
+                free_slope0 = 0.0
+                free_slope1 = 0.0
+                for i in range(n):
+                    if is_fixed[i]:
+                        continue
+                    lo, hi = u_bounds[i]
+                    hit_lo = lo is not None and cand[i] <= lo + 1e-12 * max(1.0, abs(lo)) and d[i] < 0.0
+                    hit_hi = hi is not None and cand[i] >= hi - 1e-12 * max(1.0, abs(hi)) and d[i] > 0.0
+                    if not (hit_lo or hit_hi):
+                        free_slope0 += g[i] * diff[i]
+                        free_slope1 += g_cand[i] * diff[i]
+
+                if free_slope1 >= c2 * free_slope0:
+                    u_new, f_new, g_new = cand, fc, g_cand
+                    accepted = True
+                    ls_stats["wolfe_accepts"] += 1
+                else:
+                    # Expand step when still descending strongly (helps linear / flat slopes reach bounds fast)
+                    best_u, best_f, best_g = cand, fc, g_cand
+                    alpha_hi = 2.0
+                    for _ in range(16):
+                        cand_e = project_box([u[i] + alpha_hi * d[i] for i in range(n)], u_bounds)
+                        if all(abs(cand_e[i] - best_u[i]) <= 1e-15 for i in range(n)):
+                            break
+                        fce = _safe_eval_scalar(fn, cand_e)
+                        ls_stats["evals"] += 1
+                        diff_e = [cand_e[i] - u[i] for i in range(n)]
+                        if not math.isfinite(fce):
+                            ls_stats["rejections"] += 1
+                            break
+                        if fce <= f + c1 * dot(g, diff_e) and fce < best_f:
+                            g_ce = _grad_central_scaled(fn, cand_e, u_bounds, is_fixed)
+                            best_u, best_f, best_g = cand_e, fce, g_ce
+                            pg_ce = _projected_grad_scaled(cand_e, g_ce, u_bounds, is_fixed)
+                            if norm2(pg_ce) <= gtol:
+                                break
+                            slope_e = dot(g_ce, diff_e) / max(alpha_hi, 1e-16)
+                            if slope_e >= c2 * dot(g, diff_e) / max(alpha_hi, 1e-16):
+                                break
+                            alpha_hi *= 2.0
+                        else:
+                            break
+                    u_new, f_new, g_new = best_u, best_f, best_g
+                    accepted = True
+                    ls_stats["wolfe_accepts"] += 1
+        else:
+            # Projected Armijo backtracking fallback (with safeguarded quadratic step estimate)
+            step = 0.5
+            if math.isfinite(fc) and slope0 < 0.0 and (fc - f - slope0) > 1e-18:
+                step = clamp(-0.5 * slope0 / (fc - f - slope0), 0.05, 0.5)
+            for _ in range(28):
+                ls_stats["armijo_backtracks"] += 1
+                cand_b = project_box([u[i] + step * d[i] for i in range(n)], u_bounds)
+                fcb = _safe_eval_scalar(fn, cand_b)
+                ls_stats["evals"] += 1
+                diff_b = [cand_b[i] - u[i] for i in range(n)]
+                if not math.isfinite(fcb):
+                    ls_stats["rejections"] += 1
+                elif fcb <= f + c1 * dot(g, diff_b):
+                    u_new = cand_b
+                    f_new = fcb
+                    g_new = _grad_central_scaled(fn, cand_b, u_bounds, is_fixed)
+                    accepted = True
+                    break
+                step *= 0.5
+
+        if not accepted:
+            ls_stats["pg_fallbacks"] += 1
+            d_pg = [-gi for gi in pg]
+            step = 1.0 / max(1.0, norm2(pg))
+            for _ in range(20):
+                cand_p = project_box([u[i] + step * d_pg[i] for i in range(n)], u_bounds)
+                fcp = _safe_eval_scalar(fn, cand_p)
+                ls_stats["evals"] += 1
+                if not math.isfinite(fcp):
+                    ls_stats["rejections"] += 1
+                elif fcp < f - 1e-14 * max(1.0, abs(f)):
+                    u_new = cand_p
+                    f_new = fcp
+                    g_new = _grad_central_scaled(fn, cand_p, u_bounds, is_fixed)
+                    accepted = True
+                    break
+                step *= 0.5
+
+        if not accepted:
+            break
+
+        s_vec = [u_new[i] - u[i] for i in range(n)]
+        y_vec = [g_new[i] - g[i] for i in range(n)]
+        sy = dot(s_vec, y_vec)
+        if sy > 1e-14 * norm2(s_vec) * norm2(y_vec):
+            if len(s_hist) >= memory:
+                s_hist.pop(0)
+                y_hist.pop(0)
+                rho_hist.pop(0)
+            s_hist.append(s_vec)
+            y_hist.append(y_vec)
+            rho_hist.append(1.0 / sy)
+
+        df = abs(f - f_new)
+        u, f, g = u_new, f_new, g_new
+        if df < 1e-12 * max(1.0, abs(f)) and norm2(s_vec) < 1e-10:
+            break
+
+    return u, f, g, nit
+
+
+def solve_augmented_lagrangian(
+    objective: Callable[[List[float]], float],
+    x0: Sequence[float],
+    bounds: Sequence[Tuple[Optional[float], Optional[float]]],
+    eq_constraints: Sequence[Callable[[List[float]], float]] = (),
+    ineq_constraints: Sequence[Callable[[List[float]], float]] = (),
+    profile: str = "balanced",
+    unit_scales: Optional[Sequence[float]] = None,
+    record_vitals: bool = True,
+    constraint_labels: Optional[Sequence[str]] = None,
+    seed: int = 0,
+    initial_lam_eq: Optional[Sequence[float]] = None,
+    initial_lam_ineq: Optional[Sequence[float]] = None,
+    warm_start: Optional[Dict[str, Any]] = None,
+) -> Tuple[RelaxResult, Dict[str, Any]]:
+    """Adaptive Augmented-Lagrangian + Projected L-BFGS equilibrator with Vitals telemetry.
+
+    Conventions:
+      - Equality constraints:   `h_i(x) == 0`
+      - Inequality constraints: `g_j(x) >= 0`
+    """
+    prof_name = profile if profile in TOLERANCE_PROFILES else "balanced"
+    prof = TOLERANCE_PROFILES[prof_name]
+    feas_tol = float(prof["feas_tol"])
+    stat_tol = float(prof["stat_tol"])
+    comp_tol = float(prof["comp_tol"])
+    gtol = min(float(prof["gtol"]), 0.1 * stat_tol)
+    max_outer = int(prof["max_outer"])
+    max_inner = int(prof["max_inner"])
+    memory = int(prof["lbfgs_memory"])
+
+    n = len(x0)
+    m_eq = len(eq_constraints)
+    m_ineq = len(ineq_constraints)
+    ls_stats: Dict[str, int] = {
+        "evals": 0,
+        "wolfe_accepts": 0,
+        "armijo_backtracks": 0,
+        "pg_fallbacks": 0,
+        "rejections": 0,
+    }
+
+    if n == 0:
+        f0 = _safe_eval_scalar(objective, [])
+        vitals = EquilibratorVitals(
+            profile=prof_name,
+            converged=math.isfinite(f0),
+            strained=not math.isfinite(f0),
+            seed=seed,
+            binding_needle="dual_stationarity",
+            line_search_stats=ls_stats,
+            scale_report={"scales": [], "min_scale": 1.0, "max_scale": 1.0, "scale_ratio": 1.0, "fixed_indices": []},
+        )
+        info = {
+            "vitals": vitals if record_vitals else None,
+            "vitals_dict": vitals.to_dict(),
+            "vitals_digest": vitals.digest(),
+            "binding_needle": vitals.binding_needle,
+            "strained": vitals.strained,
+            "conflict_set": [],
+            "lam_eq": [],
+            "lam_ineq": [],
+            "primal_feasibility": 0.0,
+            "dual_stationarity": 0.0,
+            "complementarity": 0.0,
+            "line_search_stats": ls_stats,
+            "penalty_trajectory": [],
+            "conditioning_estimate": 1.0,
+            "conditioning_flag": "well_conditioned",
+            "scale_report": vitals.scale_report,
+            "outer_iterations": 0,
+            "inner_iterations": 0,
+        }
+        return RelaxResult(x=[], fun=f0, success=vitals.converged, nit=0), info
+
+    warm_status = "cold"
+    x_init_seq = list(x0)
+    if warm_start is not None:
+        if warm_start.get("x") is not None and len(warm_start["x"]) == n:
+            x_init_seq = [float(v) for v in warm_start["x"]]
+            warm_status = "hit"
+        if initial_lam_eq is None and warm_start.get("lam_eq") is not None:
+            initial_lam_eq = warm_start["lam_eq"]
+        if initial_lam_ineq is None and warm_start.get("lam_ineq") is not None:
+            initial_lam_ineq = warm_start["lam_ineq"]
+
+    # 1. Scale & Bound Guarding (N1, N10)
+    inverted_conflicts: List[Dict[str, Any]] = []
+    is_fixed: List[bool] = [False] * n
+    s: List[float] = [1.0] * n
+    for i in range(n):
+        lo, hi = bounds[i]
+        if lo is not None and hi is not None and lo > hi:
+            inverted_conflicts.append({
+                "kind": "inverted_bound",
+                "index": i,
+                "label": f"bound_{i}",
+                "violation": float(lo - hi),
+            })
+        elif lo is not None and hi is not None:
+            is_fixed[i] = (hi - lo) <= 1e-12 * max(1.0, abs(lo), abs(hi))
+
+        if unit_scales is not None and i < len(unit_scales) and float(unit_scales[i]) > 0.0:
+            raw_s = float(unit_scales[i])
+        else:
+            span = abs(hi - lo) if (lo is not None and hi is not None) else 0.0
+            raw_s = max(1.0, abs(float(x_init_seq[i])), span)
+        s[i] = clamp(raw_s, 1e-12, 1e12)
+
+    min_s = min(s)
+    max_s = max(s)
+    scale_ratio = max_s / max(min_s, 1e-18)
+    fixed_indices = [i for i, fx in enumerate(is_fixed) if fx]
+    scale_report: Dict[str, Any] = {
+        "scales": list(s),
+        "min_scale": float(min_s),
+        "max_scale": float(max_s),
+        "scale_ratio": float(scale_ratio),
+        "fixed_indices": fixed_indices,
+    }
+
+    if inverted_conflicts:
+        x_clamped = [float(x0[i]) for i in range(n)]
+        f_val = _safe_eval_scalar(objective, x_clamped)
+        vitals = EquilibratorVitals(
+            profile=prof_name,
+            converged=False,
+            strained=True,
+            seed=seed,
+            binding_needle="primal_feasibility",
+            line_search_stats=ls_stats,
+            conditioning_estimate=scale_ratio,
+            conditioning_flag="pathological",
+            scale_report=scale_report,
+            conflict_set=inverted_conflicts,
+        )
+        info = {
+            "vitals": vitals if record_vitals else None,
+            "vitals_dict": vitals.to_dict(),
+            "vitals_digest": vitals.digest(),
+            "binding_needle": "primal_feasibility",
+            "strained": True,
+            "conflict_set": inverted_conflicts,
+            "lam_eq": [0.0] * m_eq,
+            "lam_ineq": [0.0] * m_ineq,
+            "primal_feasibility": max(c["violation"] for c in inverted_conflicts),
+            "dual_stationarity": 0.0,
+            "complementarity": 0.0,
+            "line_search_stats": ls_stats,
+            "penalty_trajectory": [],
+            "conditioning_estimate": float(scale_ratio),
+            "conditioning_flag": "pathological",
+            "scale_report": scale_report,
+            "outer_iterations": 0,
+            "inner_iterations": 0,
+        }
+        return RelaxResult(x=x_clamped, fun=f_val, success=False, nit=0), info
+
+    u_bounds: List[Tuple[Optional[float], Optional[float]]] = []
+    for i, (lo, hi) in enumerate(bounds):
+        u_lo = (lo / s[i]) if lo is not None else None
+        u_hi = (hi / s[i]) if hi is not None else None
+        u_bounds.append((u_lo, u_hi))
+
+    def to_x(u_vec: Sequence[float]) -> List[float]:
+        return [u_vec[i] * s[i] for i in range(n)]
+
+    u = [float(x_init_seq[i]) / s[i] for i in range(n)]
+    for i in range(n):
+        if is_fixed[i]:
+            lo_u, hi_u = u_bounds[i]
+            if lo_u is not None and hi_u is not None:
+                u[i] = 0.5 * (lo_u + hi_u)
+    u = project_box(u, u_bounds)
+
+    # Constraint characteristic scaling in u-coordinates
+    eq_scales: List[float] = []
+    for cfn in eq_constraints:
+        gu = _grad_central_scaled(lambda uv, f=cfn: f(to_x(uv)), u, u_bounds, is_fixed)
+        gn = norm_inf(gu)
+        if unit_scales is not None or (gn > 1e-18 and (gn < 1e-3 or gn > 1e3)):
+            eq_scales.append(clamp(gn, 1e-12, 1e12) if gn > 1e-18 else 1.0)
+        else:
+            eq_scales.append(1.0)
+
+    ineq_scales: List[float] = []
+    for gfn in ineq_constraints:
+        gu = _grad_central_scaled(lambda uv, f=gfn: f(to_x(uv)), u, u_bounds, is_fixed)
+        gn = norm_inf(gu)
+        if unit_scales is not None or (gn > 1e-18 and (gn < 1e-3 or gn > 1e3)):
+            ineq_scales.append(clamp(gn, 1e-12, 1e12) if gn > 1e-18 else 1.0)
+        else:
+            ineq_scales.append(1.0)
+
+    labels_eq = [
+        str(constraint_labels[i]) if (constraint_labels and i < len(constraint_labels)) else f"eq_{i}"
+        for i in range(m_eq)
+    ]
+    labels_ineq = [
+        str(constraint_labels[m_eq + j]) if (constraint_labels and (m_eq + j) < len(constraint_labels)) else f"ineq_{j}"
+        for j in range(m_ineq)
+    ]
+
+    lam_eq_tilde = [
+        float(initial_lam_eq[i]) * eq_scales[i] if (initial_lam_eq is not None and i < len(initial_lam_eq)) else 0.0
+        for i in range(m_eq)
+    ]
+    lam_ineq_tilde = [
+        max(0.0, float(initial_lam_ineq[j]) * ineq_scales[j]) if (initial_lam_ineq is not None and j < len(initial_lam_ineq)) else 0.0
+        for j in range(m_ineq)
+    ]
+    mu = 10.0
+
+    primal_hist: List[float] = []
+    dual_hist: List[float] = []
+    comp_hist: List[float] = []
+    penalty_traj: List[float] = []
+
+    total_inner = 0
+    outer_used = 0
+    converged = False
+    strained = False
+    conflict_set: List[Dict[str, Any]] = []
+
+    prev_r_primal = float("inf")
+    prev_u = u.copy()
+    stall_count = 0
+
+    last_sat_iter = {"primal_feasibility": -1, "dual_stationarity": -1, "complementarity": -1}
+    prev_sat = {"primal_feasibility": False, "dual_stationarity": False, "complementarity": False}
+
+    n_outer = 1 if (m_eq == 0 and m_ineq == 0) else max_outer
+
+    r_primal = 0.0
+    r_dual = 0.0
+    r_comp = 0.0
+
+    for outer in range(n_outer):
+        outer_used = outer + 1
+        if m_eq > 0 or m_ineq > 0:
+            penalty_traj.append(float(mu))
+
+        def aug_lagrangian_u(uv: List[float]) -> float:
+            xv = to_x(uv)
+            val = _safe_eval_scalar(objective, xv)
+            if not math.isfinite(val):
+                return float("nan")
+            for idx, cfn in enumerate(eq_constraints):
+                c_raw = _safe_eval_scalar(cfn, xv)
+                if not math.isfinite(c_raw):
+                    return float("nan")
+                c = c_raw / eq_scales[idx]
+                val += lam_eq_tilde[idx] * c + 0.5 * mu * c * c
+            for idx, gfn in enumerate(ineq_constraints):
+                g_raw = _safe_eval_scalar(gfn, xv)
+                if not math.isfinite(g_raw):
+                    return float("nan")
+                g = g_raw / ineq_scales[idx]
+                shifted = lam_ineq_tilde[idx] - mu * g
+                if shifted > 0.0:
+                    val += (shifted * shifted - lam_ineq_tilde[idx] * lam_ineq_tilde[idx]) / (2.0 * mu)
+                else:
+                    val -= (lam_ineq_tilde[idx] * lam_ineq_tilde[idx]) / (2.0 * mu)
+            return val
+
+        u_next, _, _, inner_nit = _projected_lbfgs_wolfe(
+            aug_lagrangian_u,
+            u,
+            u_bounds,
+            is_fixed,
+            maxiter=max_inner,
+            gtol=gtol,
+            memory=memory,
+            ls_stats=ls_stats,
+        )
+        total_inner += inner_nit
+        step_rel = norm2([u_next[i] - prev_u[i] for i in range(n)]) / max(1.0, norm2(u_next))
+        u = u_next
+        x_curr = to_x(u)
+
+        # Evaluate constraints and update multipliers
+        h_vals: List[float] = []
+        g_vals: List[float] = []
+        r_primal = 0.0
+        prev_lam_norm = norm2(lam_eq_tilde) + norm2(lam_ineq_tilde)
+
+        for idx, cfn in enumerate(eq_constraints):
+            c_raw = _safe_eval_scalar(cfn, x_curr)
+            c = c_raw / eq_scales[idx] if math.isfinite(c_raw) else float("inf")
+            h_vals.append(c)
+            lam_eq_tilde[idx] += mu * c
+            r_primal = max(r_primal, abs(c))
+
+        for idx, gfn in enumerate(ineq_constraints):
+            g_raw = _safe_eval_scalar(gfn, x_curr)
+            g_v = g_raw / ineq_scales[idx] if math.isfinite(g_raw) else float("-inf")
+            g_vals.append(g_v)
+            lam_ineq_tilde[idx] = max(0.0, lam_ineq_tilde[idx] - mu * g_v)
+            if g_v < 0.0:
+                r_primal = max(r_primal, -g_v)
+
+        new_lam_norm = norm2(lam_eq_tilde) + norm2(lam_ineq_tilde)
+        dual_delta_rel = abs(new_lam_norm - prev_lam_norm) / max(1.0, new_lam_norm)
+
+        # Compute dual Lagrangian stationarity in u-space
+        grad_f_u = _grad_central_scaled(lambda uv: objective(to_x(uv)), u, u_bounds, is_fixed)
+        grad_L_u = list(grad_f_u)
+        for idx, cfn in enumerate(eq_constraints):
+            if abs(lam_eq_tilde[idx]) > 0.0:
+                gc = _grad_central_scaled(lambda uv, f=cfn, sc=eq_scales[idx]: f(to_x(uv)) / sc, u, u_bounds, is_fixed)
+                for i in range(n):
+                    grad_L_u[i] += lam_eq_tilde[idx] * gc[i]
+        for idx, gfn in enumerate(ineq_constraints):
+            if lam_ineq_tilde[idx] > 0.0:
+                gg = _grad_central_scaled(lambda uv, f=gfn, sc=ineq_scales[idx]: f(to_x(uv)) / sc, u, u_bounds, is_fixed)
+                for i in range(n):
+                    grad_L_u[i] -= lam_ineq_tilde[idx] * gg[i]
+
+        pg_L = _projected_grad_scaled(u, grad_L_u, u_bounds, is_fixed)
+        grad_scale = max(1.0, norm_inf(grad_f_u))
+        r_dual = norm_inf(pg_L) / grad_scale
+        r_comp_raw = max((abs(lam_ineq_tilde[j] * g_vals[j]) for j in range(m_ineq)), default=0.0)
+        r_comp = r_comp_raw / grad_scale
+
+        primal_hist.append(float(r_primal))
+        dual_hist.append(float(r_dual))
+        comp_hist.append(float(r_comp))
+
+        cur_sat = {
+            "primal_feasibility": r_primal <= feas_tol,
+            "dual_stationarity": r_dual <= stat_tol,
+            "complementarity": r_comp <= comp_tol,
+        }
+        for key, ok in cur_sat.items():
+            if ok and not prev_sat[key]:
+                last_sat_iter[key] = outer
+            elif not ok:
+                last_sat_iter[key] = -1
+        prev_sat = cur_sat
+
+        if cur_sat["primal_feasibility"] and cur_sat["dual_stationarity"] and cur_sat["complementarity"]:
+            converged = True
+            break
+
+        # Early strain detection (N1, N10)
+        if (m_eq > 0 or m_ineq > 0) and mu >= 1e5 and r_primal > max(10.0 * feas_tol, 1e-4) and outer >= 2:
+            if r_primal >= 0.95 * prev_r_primal and step_rel <= 1e-6:
+                stall_count += 1
+            else:
+                stall_count = 0
+            if stall_count >= 2:
+                strained = True
+                break
+        elif (m_eq > 0 or m_ineq > 0) and r_primal > max(10.0 * feas_tol, 1e-4) and outer >= 2:
+            if r_primal >= 0.98 * prev_r_primal and step_rel <= 1e-8 and mu >= 1e4:
+                stall_count += 1
+                if stall_count >= 2:
+                    strained = True
+                    break
+
+        # Feasibility-ratio-driven adaptive penalty escalation
+        if m_eq > 0 or m_ineq > 0:
+            if r_primal <= feas_tol:
+                pass
+            elif dual_delta_rel > 0.25 and r_primal < 0.5 * prev_r_primal:
+                pass
+            else:
+                factor = 6.0 if r_primal > 0.5 * prev_r_primal else 3.0
+                mu = min(mu * factor, 1e9)
+
+        prev_r_primal = r_primal
+        prev_u = u.copy()
+
+    # Build conflict set if strained or infeasible at end
+    x_final = to_x(u)
+    if not converged and r_primal > max(10.0 * feas_tol, 1e-4):
+        strained = True
+    if strained or r_primal > feas_tol:
+        for idx, cfn in enumerate(eq_constraints):
+            c_raw = _safe_eval_scalar(cfn, x_final)
+            viol = abs(c_raw / eq_scales[idx]) if math.isfinite(c_raw) else float("inf")
+            if viol > feas_tol:
+                conflict_set.append({
+                    "kind": "eq",
+                    "index": idx,
+                    "label": labels_eq[idx],
+                    "violation": float(viol),
+                })
+        for idx, gfn in enumerate(ineq_constraints):
+            g_raw = _safe_eval_scalar(gfn, x_final)
+            viol = max(0.0, -g_raw / ineq_scales[idx]) if math.isfinite(g_raw) else float("inf")
+            if viol > feas_tol:
+                conflict_set.append({
+                    "kind": "ineq",
+                    "index": idx,
+                    "label": labels_ineq[idx],
+                    "violation": float(viol),
+                })
+        conflict_set.sort(key=lambda item: (-item["violation"], item["label"]))
+
+    # Determine binding needle (slowest criterion)
+    ratios = {
+        "primal_feasibility": r_primal / max(feas_tol, 1e-18),
+        "dual_stationarity": r_dual / max(stat_tol, 1e-18),
+        "complementarity": r_comp / max(comp_tol, 1e-18),
+    }
+    if m_eq == 0 and m_ineq == 0:
+        binding_needle = "dual_stationarity"
+    elif strained:
+        binding_needle = "primal_feasibility"
+    elif converged:
+        # Latest satisfied criterion, tie-broken by highest normalized residual ratio
+        binding_needle = max(
+            ("primal_feasibility", "dual_stationarity", "complementarity"),
+            key=lambda k: (last_sat_iter[k], ratios[k]),
+        )
+    else:
+        binding_needle = max(
+            ("primal_feasibility", "dual_stationarity", "complementarity"),
+            key=lambda k: ratios[k],
+        )
+
+    # Conditioning estimate from gradient spread & scale ratio
+    grad_final = _grad_central_scaled(lambda uv: objective(to_x(uv)), u, u_bounds, is_fixed)
+    nz_grads = [abs(v) for v in grad_final if abs(v) > 1e-15]
+    if len(nz_grads) >= 2:
+        grad_ratio = max(nz_grads) / max(min(nz_grads), 1e-12)
+    else:
+        grad_ratio = 1.0
+    cond_est = min(1e16, max(scale_ratio, grad_ratio, 1.0))
+    if strained or cond_est >= 1e12:
+        cond_flag = "pathological" if (cond_est >= 1e12 or (strained and conflict_set)) else "ill_conditioned"
+    elif cond_est >= 1e6:
+        cond_flag = "ill_conditioned"
+    else:
+        cond_flag = "well_conditioned"
+
+    lam_eq_out = [lam_eq_tilde[i] / eq_scales[i] for i in range(m_eq)]
+    lam_ineq_out = [lam_ineq_tilde[j] / ineq_scales[j] for j in range(m_ineq)]
+    f_final = _safe_eval_scalar(objective, x_final)
+    success = bool(converged and not strained and math.isfinite(f_final))
+
+    vitals = EquilibratorVitals(
+        profile=prof_name,
+        converged=success,
+        strained=strained,
+        seed=seed,
+        outer_iterations=outer_used,
+        inner_iterations=total_inner,
+        primal_feasibility_history=primal_hist,
+        dual_stationarity_history=dual_hist,
+        complementarity_history=comp_hist,
+        penalty_trajectory=penalty_traj,
+        line_search_stats=ls_stats,
+        conditioning_estimate=float(cond_est),
+        conditioning_flag=cond_flag,
+        scale_report=scale_report,
+        stiffness_flagged=False,
+        basin_report={},
+        warm_start_status=warm_status,
+        binding_needle=binding_needle,
+        conflict_set=conflict_set,
+    )
+
+    info: Dict[str, Any] = {
+        "vitals": vitals if record_vitals else None,
+        "vitals_dict": vitals.to_dict(),
+        "vitals_digest": vitals.digest(),
+        "binding_needle": binding_needle,
+        "strained": strained,
+        "conflict_set": conflict_set,
+        "lam_eq": lam_eq_out,
+        "lam_ineq": lam_ineq_out,
+        "primal_feasibility": float(r_primal),
+        "dual_stationarity": float(r_dual),
+        "complementarity": float(r_comp),
+        "line_search_stats": ls_stats,
+        "penalty_trajectory": penalty_traj,
+        "conditioning_estimate": float(cond_est),
+        "conditioning_flag": cond_flag,
+        "scale_report": scale_report,
+        "outer_iterations": outer_used,
+        "inner_iterations": total_inner,
+    }
+    return RelaxResult(x=x_final, fun=f_final, success=success, nit=total_inner), info

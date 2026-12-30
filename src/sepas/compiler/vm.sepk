@@ -1,0 +1,932 @@
+"""SEPAS Native Bytecode Virtual Machine (`sepas-vm`).
+
+Executes compiled `.sepc` bytecode directly on a numeric stack machine — zero
+Python `eval()`, zero transpilation to external languages.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from sepas.core.sepas_math import sepas_minimize_bounded, sepas_minimize_constrained
+
+from sepas.compiler.bytecode import BytecodeChunk, CompiledModule, CompiledPact, OpCode
+from sepas.settler.ai_sway import AISwayPrediction, EmpiricalAISway, resolve_dataset_path
+
+
+def execute_chunk(chunk: BytecodeChunk, state: List[float]) -> float:
+    """Execute a SEPAS stack-machine bytecode chunk natively against the SI state vector."""
+    stack: List[float] = []
+    consts = chunk.constants
+    for ins in chunk.instructions:
+        op = ins.op
+        if op == OpCode.PUSH_CONST:
+            stack.append(consts[ins.arg])
+        elif op == OpCode.LOAD_SEP:
+            stack.append(float(state[ins.arg]))
+        elif op == OpCode.ADD:
+            b = stack.pop()
+            a = stack.pop()
+            stack.append(a + b)
+        elif op == OpCode.SUB:
+            b = stack.pop()
+            a = stack.pop()
+            stack.append(a - b)
+        elif op == OpCode.MUL:
+            b = stack.pop()
+            a = stack.pop()
+            stack.append(a * b)
+        elif op == OpCode.DIV:
+            b = stack.pop()
+            a = stack.pop()
+            stack.append(a / b if abs(b) > 1e-15 else a / 1e-15)
+        elif op == OpCode.POW:
+            b = stack.pop()
+            a = stack.pop()
+            stack.append(math.pow(max(a, 0.0) if not float(b).is_integer() else a, b))
+        elif op == OpCode.NEG:
+            stack.append(-stack.pop())
+        elif op == OpCode.CALL_FN:
+            x = stack.pop()
+            fn_id = ins.arg
+            if fn_id == 0:
+                stack.append(math.exp(max(-80.0, min(80.0, x))))
+            elif fn_id == 1:
+                stack.append(math.log(max(x, 1e-15)))
+            elif fn_id == 2:
+                stack.append(math.sqrt(max(x, 0.0)))
+            elif fn_id == 3:
+                stack.append(math.sin(x))
+            elif fn_id == 4:
+                stack.append(math.cos(x))
+            elif fn_id == 5:
+                stack.append(math.tan(x))
+            elif fn_id == 6:
+                stack.append(math.tanh(x))
+            elif fn_id == 7:
+                stack.append(abs(x))
+            else:
+                stack.append(x)
+        elif op == OpCode.HALT:
+            break
+    return float(stack[-1]) if stack else 0.0
+
+
+@dataclass
+class VMRunResult:
+    realm_name: str
+    converged: bool
+    is_strained: bool
+    values_si: Dict[str, float]
+    values_display: Dict[str, float]
+    uncertainties_display: Dict[str, float]
+    units: Dict[str, str]
+    wall_statuses: List[Dict[str, Any]]
+    pact_statuses: List[Dict[str, Any]]
+    active_passes: Dict[str, float]
+    epistemic_warnings: List[Dict[str, Any]] = field(default_factory=list)
+    bytecode_ops_executed: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "realm_name": self.realm_name,
+            "engine": "SEPAS_NATIVE_VM_V1",
+            "converged": self.converged,
+            "is_strained": self.is_strained,
+            "values_si": {k: round(float(v), 12) for k, v in sorted(self.values_si.items())},
+            "values_display": {k: round(float(v), 9) for k, v in sorted(self.values_display.items())},
+            "uncertainties_display": {k: round(float(v), 9) for k, v in sorted(self.uncertainties_display.items())},
+            "units": dict(sorted(self.units.items())),
+            "wall_statuses": self.wall_statuses,
+            "pact_statuses": self.pact_statuses,
+            "active_passes": {k: round(float(v), 6) for k, v in sorted(self.active_passes.items())},
+            "epistemic_warnings": self.epistemic_warnings,
+            "bytecode_ops_executed": self.bytecode_ops_executed,
+        }
+
+
+class SepasVM:
+    """Native SEPAS Bytecode Virtual Machine executing `.sepc` modules directly."""
+
+    PRIORITY_WEIGHTS = {"primary": 1e4, "secondary": 1e2, "tertiary": 1.0, "balanced": 1e3}
+
+    def __init__(self, module: CompiledModule, tol: float = 1e-6) -> None:
+        self.module = module
+        self.tol = tol
+        self.ops_executed = 0
+        self.ai_sways: Dict[int, EmpiricalAISway] = {}
+        self._load_ai_sways()
+
+    def _eval(self, chunk: BytecodeChunk, state: List[float]) -> float:
+        self.ops_executed += len(chunk.instructions)
+        return execute_chunk(chunk, state)
+
+    def _load_ai_sways(self) -> None:
+        for idx, sw in enumerate(self.module.sways):
+            if sw.learned_from:
+                dp = resolve_dataset_path(sw.learned_from, self.module.source_file)
+                if dp.is_file():
+                    tsep = self.module.seps[sw.target_slot]
+                    bounds_si = None
+                    if sw.learned_bounds and len(sw.learned_bounds) == 2:
+                        bounds_si = (tsep.to_si(sw.learned_bounds[0]), tsep.to_si(sw.learned_bounds[1]))
+                    hint = self.module.seps[sw.source_chunk.deps[0]].name if len(sw.source_chunk.deps) == 1 else None
+                    self.ai_sways[idx] = EmpiricalAISway(
+                        dataset_path=dp,
+                        target_name=tsep.name,
+                        direction=sw.direction,
+                        bounds=bounds_si,
+                        source_col_hint=hint,
+                    )
+
+    def _eval_ai(self, idx: int, state: List[float]) -> AISwayPrediction:
+        sw = self.module.sways[idx]
+        model = self.ai_sways[idx]
+        x_si = self._eval(sw.source_chunk, state)
+        if len(sw.source_chunk.deps) == 1:
+            x_in = self.module.seps[sw.source_chunk.deps[0]].from_si(x_si)
+        else:
+            x_in = x_si
+        pred = model.predict(x_in)
+        tsep = self.module.seps[sw.target_slot]
+        return AISwayPrediction(
+            value=tsep.to_si(pred.value),
+            epistemic_uncertainty=abs(tsep.to_si(pred.epistemic_uncertainty, is_delta=True)),
+            ood_distance=pred.ood_distance,
+            is_ood=pred.is_ood,
+            clamped=pred.clamped,
+        )
+
+    def _char_scale(self, slot: int) -> float:
+        s = self.module.seps[slot]
+        if s.si_low is not None and s.si_high is not None and abs(s.si_high - s.si_low) > 1e-12:
+            return abs(s.si_high - s.si_low)
+        if s.si_nominal is not None and abs(s.si_nominal) > 1e-12:
+            return abs(s.si_nominal)
+        return max(abs(s.unit_scale), 1e-6)
+
+    def run(
+        self,
+        overrides_slot_si: Optional[Dict[int, float]] = None,
+        overrides_display: Optional[Dict[str, float]] = None,
+    ) -> VMRunResult:
+        """Execute the compiled `.sepc` bytecode module to equilibrium."""
+        self.ops_executed = 0
+        n = len(self.module.seps)
+        ov: Dict[int, float] = dict(overrides_slot_si or {})
+        if overrides_display:
+            for s in self.module.seps:
+                if s.name in overrides_display:
+                    ov[s.slot] = s.to_si(float(overrides_display[s.name]))
+
+        base_state = [0.0] * n
+        for s in self.module.seps:
+            if s.slot in ov:
+                base_state[s.slot] = ov[s.slot]
+            elif s.si_nominal is not None:
+                base_state[s.slot] = s.si_nominal
+            elif s.si_low is not None and s.si_high is not None:
+                base_state[s.slot] = 0.5 * (s.si_low + s.si_high)
+            elif s.si_low is not None:
+                base_state[s.slot] = s.si_low
+            elif s.si_high is not None:
+                base_state[s.slot] = s.si_high
+
+        # Topological elimination of explicit derived Identity Pacts using native bytecode
+        cand_derived = [
+            p for p in self.module.pacts
+            if p.explicit_slot is not None
+            and p.rhs_chunk is not None
+            and p.explicit_slot not in ov
+            and self.module.seps[p.explicit_slot].mode == "derived"
+        ]
+        elim_slots = {p.explicit_slot for p in cand_derived if p.explicit_slot is not None}
+        ordered_elim: List[CompiledPact] = []
+        remaining = list(cand_derived)
+        resolved = set(range(n)) - elim_slots
+        for _ in range(len(remaining) + 1):
+            progressed = False
+            nxt = []
+            for p in remaining:
+                assert p.rhs_chunk is not None and p.explicit_slot is not None
+                if set(p.rhs_chunk.deps) <= resolved:
+                    ordered_elim.append(p)
+                    resolved.add(p.explicit_slot)
+                    progressed = True
+                else:
+                    nxt.append(p)
+            remaining = nxt
+            if not progressed:
+                break
+        eliminated = {p.explicit_slot for p in ordered_elim if p.explicit_slot is not None}
+
+        # Seed derived slots
+        for p in ordered_elim:
+            assert p.explicit_slot is not None and p.rhs_chunk is not None
+            base_state[p.explicit_slot] = self._eval(p.rhs_chunk, base_state)
+
+        free_slots = [
+            s.slot for s in self.module.seps
+            if s.slot not in ov and s.slot not in eliminated and s.mode in {"tunable", "derived", "observed"}
+        ]
+        scales = [float(max(self._char_scale(sl), abs(base_state[sl]), 1.0)) for sl in free_slots]
+
+        def unpack(z: List[float]) -> List[float]:
+            st = base_state.copy()
+            for i, sl in enumerate(free_slots):
+                st[sl] = float(z[i] * scales[i])
+            for p in ordered_elim:
+                assert p.explicit_slot is not None and p.rhs_chunk is not None
+                st[p.explicit_slot] = self._eval(p.rhs_chunk, st)
+            return st
+
+        def objective(z: List[float]) -> float:
+            st = unpack(z)
+            total = 0.0
+            for obj in self.module.stases:
+                val = st[obj.target_slot]
+                sc = max(self._char_scale(obj.target_slot), abs(obj.target_si) if obj.target_si is not None else 0.0, 1.0)
+                pw = self.PRIORITY_WEIGHTS.get(obj.priority, 100.0) * obj.weight
+                if obj.goal_kind == "near" and obj.target_si is not None:
+                    d = (val - obj.target_si) / sc
+                    total += pw * d * d
+                elif obj.goal_kind == "below" and obj.target_si is not None:
+                    d = max(0.0, (val - obj.target_si) / sc)
+                    total += pw * d * d
+                elif obj.goal_kind == "above" and obj.target_si is not None:
+                    d = max(0.0, (obj.target_si - val) / sc)
+                    total += pw * d * d
+                elif obj.goal_kind == "minimized":
+                    total += pw * (val / sc)
+                elif obj.goal_kind == "maximized":
+                    total -= pw * (val / sc)
+            for idx in self.ai_sways:
+                sw = self.module.sways[idx]
+                pred = self._eval_ai(idx, st)
+                sc = self._char_scale(sw.target_slot)
+                d = (st[sw.target_slot] - pred.value) / sc
+                total += 5e3 * d * d
+            if free_slots:
+                total += 1e-8 * sum(v * v for v in z)
+            return float(total)
+
+        constraints: List[Dict[str, Any]] = []
+        for p in self.module.pacts:
+            if p.explicit_slot in eliminated:
+                continue
+            psc = max([self._char_scale(d) for d in p.residual_chunk.deps] + [1.0])
+            constraints.append({
+                "type": "eq",
+                "fun": (lambda ch, sc: lambda z: self._eval(ch, unpack(z)) / sc)(p.residual_chunk, psc),
+            })
+        for w in self.module.walls:
+            wsc = max([self._char_scale(d) for d in w.constraint_chunk.deps] + [abs(w.display_scale), 1e-6])
+            constraints.append({
+                "type": "ineq",
+                "fun": (lambda ch, sc: lambda z: -self._eval(ch, unpack(z)) / sc)(w.constraint_chunk, wsc),
+            })
+
+        bounds = []
+        for i, sl in enumerate(free_slots):
+            s = self.module.seps[sl]
+            lo = (s.si_low / scales[i]) if s.si_low is not None else None
+            hi = (s.si_high / scales[i]) if s.si_high is not None else None
+            bounds.append((lo, hi))
+
+        def max_viol(st: List[float]) -> float:
+            mv = 0.0
+            for w in self.module.walls:
+                mv = max(mv, self._eval(w.constraint_chunk, st))
+            for p in self.module.pacts:
+                mv = max(mv, abs(self._eval(p.residual_chunk, st)))
+            return mv
+
+        if free_slots:
+            z0 = [base_state[sl] / scales[i] for i, sl in enumerate(free_slots)]
+            for i, (lo, hi) in enumerate(bounds):
+                if lo is not None and z0[i] < lo:
+                    z0[i] = lo
+                if hi is not None and z0[i] > hi:
+                    z0[i] = hi
+            eq_c = [c["fun"] for c in constraints if c["type"] == "eq"]
+            ineq_c = [c["fun"] for c in constraints if c["type"] == "ineq"]
+            res = sepas_minimize_constrained(objective, z0, bounds=bounds, eq_constraints=eq_c, ineq_constraints=ineq_c)
+            final_state = unpack(res.x)
+            mv = max_viol(final_state)
+            if mv > 1e-4:
+                def pen_obj(z: List[float]) -> float:
+                    st = unpack(z)
+                    pen = 0.0
+                    for p in self.module.pacts:
+                        r = self._eval(p.residual_chunk, st)
+                        pen += 1e6 * r * r
+                    for w in self.module.walls:
+                        g = self._eval(w.constraint_chunk, st)
+                        if g > 0.0:
+                            pen += 1e6 * g * g
+                    return objective(z) + pen
+
+                rp = sepas_minimize_bounded(pen_obj, z0, bounds=bounds, maxiter=300)
+                rs = sepas_minimize_constrained(objective, rp.x, bounds=bounds, eq_constraints=eq_c, ineq_constraints=ineq_c)
+                for cx in (rs.x, rp.x):
+                    cs = unpack(cx)
+                    if max_viol(cs) < mv - 1e-9:
+                        final_state = cs
+                        mv = max_viol(cs)
+            converged = mv <= 1e-4
+        else:
+            final_state = base_state.copy()
+            converged = max_viol(final_state) <= 1e-4
+
+        # Propagate uncertainties via native bytecode finite differences
+        unc_si = [float(s.si_uncertainty) for s in self.module.seps]
+        epistemic_warnings: List[Dict[str, Any]] = []
+        for idx in self.ai_sways:
+            sw = self.module.sways[idx]
+            pred = self._eval_ai(idx, final_state)
+            unc_si[sw.target_slot] = max(unc_si[sw.target_slot], pred.epistemic_uncertainty)
+            if pred.is_ood:
+                epistemic_warnings.append({
+                    "sway_target": self.module.seps[sw.target_slot].name,
+                    "dataset": sw.learned_from,
+                    "ood_distance": round(pred.ood_distance, 4),
+                    "message": f"AI Sway into '{self.module.seps[sw.target_slot].name}' is OOD ({pred.ood_distance:.2f}).",
+                })
+        for p in ordered_elim:
+            assert p.explicit_slot is not None and p.rhs_chunk is not None
+            base_v = self._eval(p.rhs_chunk, final_state)
+            acc = 0.0
+            for dep in p.rhs_chunk.deps:
+                if unc_si[dep] > 0.0:
+                    eps = max(abs(final_state[dep]) * 1e-6, 1e-7)
+                    st2 = final_state.copy()
+                    st2[dep] += eps
+                    df = (self._eval(p.rhs_chunk, st2) - base_v) / eps
+                    acc += abs(df) * unc_si[dep]
+            unc_si[p.explicit_slot] = max(unc_si[p.explicit_slot], acc)
+
+        wall_statuses: List[Dict[str, Any]] = []
+        for w in self.module.walls:
+            g = self._eval(w.constraint_chunk, final_state)
+            violated = g > max(self.tol * max(abs(w.display_scale), 1.0) * 10.0, 1e-5)
+            # Uncertainty propagation across Wall chunk
+            dg = 0.0
+            for dep in w.constraint_chunk.deps:
+                if unc_si[dep] > 0.0:
+                    eps = max(abs(final_state[dep]) * 1e-6, 1e-7)
+                    st2 = final_state.copy()
+                    st2[dep] += eps
+                    dg += abs((self._eval(w.constraint_chunk, st2) - g) / eps) * unc_si[dep]
+            unc_haz = (not violated) and (g + dg > 0.0) and (dg > 1e-9)
+            margin_disp = (-g / w.display_scale) if abs(w.display_scale) > 1e-15 else -g
+            wall_statuses.append({
+                "wall_id": w.wall_id,
+                "reason": w.reason,
+                "margin_si": -g,
+                "margin_display": margin_disp,
+                "display_unit": w.display_unit,
+                "violated": bool(violated),
+                "uncertainty_hazard": bool(unc_haz),
+                "line": w.line,
+            })
+
+        pact_statuses: List[Dict[str, Any]] = []
+        for p in self.module.pacts:
+            r_si = self._eval(p.residual_chunk, final_state)
+            sc = max(abs(final_state[p.explicit_slot]) if p.explicit_slot is not None else 1.0, 1.0)
+            pact_statuses.append({
+                "lhs": p.lhs_label,
+                "rhs": p.rhs_label,
+                "residual_si": r_si,
+                "satisfied": bool(abs(r_si) <= max(self.tol * sc * 10.0, 1e-4)),
+                "line": p.line,
+            })
+
+        active_passes: Dict[str, float] = {}
+        for ps in self.module.passes:
+            lv = self._eval(ps.lhs_chunk, final_state)
+            w_si = max(ps.transition_width_si, 1e-9)
+            arg = ((lv - ps.threshold_si) / w_si) if ps.op in {"below", "at most"} else ((ps.threshold_si - lv) / w_si)
+            active_passes[ps.regime_name] = 1.0 / (1.0 + math.exp(max(-60.0, min(60.0, arg))))
+
+        is_strained = any(w["violated"] for w in wall_statuses) or any(not p["satisfied"] for p in pact_statuses)
+
+        return VMRunResult(
+            realm_name=self.module.realm_name,
+            converged=bool(converged and not is_strained),
+            is_strained=bool(is_strained),
+            values_si={s.name: float(final_state[s.slot]) for s in self.module.seps},
+            values_display={s.name: float(s.from_si(final_state[s.slot])) for s in self.module.seps},
+            uncertainties_display={s.name: abs(float(s.from_si(unc_si[s.slot], is_delta=True))) for s in self.module.seps},
+            units={s.name: s.unit_name for s in self.module.seps},
+            wall_statuses=wall_statuses,
+            pact_statuses=pact_statuses,
+            active_passes=active_passes,
+            epistemic_warnings=epistemic_warnings,
+            bytecode_ops_executed=self.ops_executed,
+        )
+
+    def run_probes(self) -> List[Dict[str, Any]]:
+        reports: List[Dict[str, Any]] = []
+        for pr in self.module.probes:
+            res = self.run(overrides_slot_si=pr.what_ifs_slot_si)
+            st = [float(res.values_si[s.name]) for s in self.module.seps]
+            checks = []
+            passed = True
+            if pr.expect_no_wall_violated:
+                ok = not any(w["violated"] for w in res.wall_statuses)
+                checks.append({"expect": "no wall violated", "passed": ok})
+                passed = passed and ok
+            if pr.expect_strain:
+                ok = res.is_strained
+                checks.append({"expect": "strain", "passed": ok})
+                passed = passed and ok
+            for exp in pr.expects:
+                lv = self._eval(exp["lhs_chunk"], st)
+                rv = self._eval(exp["rhs_chunk"], st)
+                op = exp["op"]
+                if op == "below":
+                    ok = lv < rv + 1e-6
+                elif op == "above":
+                    ok = lv > rv - 1e-6
+                elif op == "at least":
+                    ok = lv >= rv - 1e-6
+                elif op == "at most":
+                    ok = lv <= rv + 1e-6
+                else:
+                    ok = abs(lv - rv) <= max(abs(rv) * 0.05, 1e-4)
+                checks.append({"expect": exp["label"], "passed": ok})
+                passed = passed and ok
+            reports.append({"probe": pr.name, "passed": passed, "is_strained": res.is_strained, "checks": checks})
+        return reports
+
+    # ------------------------------------------------------------------
+    # SEPAS v2.0 Native VM Engines (A2-A9, N9) — all zero-dependency
+    # ------------------------------------------------------------------
+
+    def run_scenario(self, scenario_name: str) -> VMRunResult:
+        """Apply a named SCENARIOS overlay and execute directly from `.sepc` (A6)."""
+        from sepas.units import parse_unit
+
+        for sc in self.module.scenarios:
+            if sc.get("name") == scenario_name:
+                overrides: Dict[str, float] = {}
+                for ov in sc.get("overrides", []):
+                    sn = ov["sep"]
+                    val = float(ov["value"])
+                    ut = ov.get("unit")
+                    if ut:
+                        try:
+                            s_meta = self.module.seps[self.module.slot_of(sn)]
+                            val = s_meta.from_si(parse_unit(ut).to_si(val))
+                        except Exception:
+                            pass
+                    overrides[sn] = val
+                return self.run(overrides_display=overrides)
+        raise KeyError(f"Unknown scenario '{scenario_name}' in '{self.module.realm_name}'.")
+
+    def run_spectrum(self, max_points: int = 256) -> Dict[str, Any]:
+        """Execute declarative EXPLORE (◇ / ⇢) parameter sweep directly on `.sepc` (A5)."""
+        import itertools
+
+        if not self.module.explores:
+            return {"realm_name": self.module.realm_name, "axes": [], "points": [], "reports": []}
+        exp = self.module.explores[0]
+        axes = exp.get("axes", [])
+        reports = exp.get("reports", []) or [s.name for s in self.module.seps[:3]]
+        grids: List[List[float]] = []
+        for ax in axes:
+            lo = float(ax["low"])
+            hi = float(ax["high"])
+            st = max(2, int(ax.get("steps", 10)))
+            grids.append([lo + (hi - lo) * i / (st - 1) for i in range(st)])
+        if not grids:
+            return {"realm_name": self.module.realm_name, "axes": axes, "points": [], "reports": reports}
+        combos = list(itertools.product(*grids))
+        if len(combos) > max_points:
+            stride = max(1, len(combos) // max_points)
+            combos = combos[::stride][:max_points]
+        points: List[Dict[str, Any]] = []
+        for combo in combos:
+            ov = {axes[i]["sep"]: float(combo[i]) for i in range(len(axes))}
+            res = self.run(overrides_display=ov)
+            row: Dict[str, Any] = {
+                "inputs": {k: round(v, 6) for k, v in ov.items()},
+                "outputs": {r: round(float(res.values_display.get(r, 0.0)), 6) for r in reports if r in res.values_display},
+                "is_strained": res.is_strained,
+                "min_wall_margin": round(
+                    min((float(w["margin_display"]) for w in res.wall_statuses), default=0.0), 6
+                ),
+            }
+            points.append(row)
+        return {
+            "realm_name": self.module.realm_name,
+            "axes": axes,
+            "reports": reports,
+            "point_count": len(points),
+            "points": points,
+        }
+
+    def run_pareto(self, points: Optional[int] = None) -> Dict[str, Any]:
+        """Compute Pareto Cascade trade-off frontier across competing Stasis goals (A9)."""
+        n_pts = max(2, int(points or self.module.pareto_points or 16))
+        stases = self.module.stases
+        if len(stases) < 2:
+            base = self.run()
+            return {
+                "realm_name": self.module.realm_name,
+                "objectives": [s.target_slot for s in stases],
+                "frontier": [
+                    {
+                        "weight": 1.0,
+                        "values": {s.name: round(float(base.values_display[s.name]), 6) for s in self.module.seps},
+                        "is_strained": base.is_strained,
+                    }
+                ],
+            }
+        s1_name = self.module.seps[stases[0].target_slot].name
+        s2_name = self.module.seps[stases[1].target_slot].name
+        orig_w0, orig_w1 = stases[0].weight, stases[1].weight
+        frontier: List[Dict[str, Any]] = []
+        try:
+            for i in range(n_pts):
+                w = i / (n_pts - 1)
+                stases[0].weight = max(1e-3, w * 100.0)
+                stases[1].weight = max(1e-3, (1.0 - w) * 100.0)
+                res = self.run()
+                frontier.append(
+                    {
+                        "weight": round(w, 4),
+                        "obj_a": round(float(res.values_display.get(s1_name, 0.0)), 6),
+                        "obj_b": round(float(res.values_display.get(s2_name, 0.0)), 6),
+                        "is_strained": res.is_strained,
+                        "values": {k: round(float(v), 6) for k, v in res.values_display.items()},
+                    }
+                )
+        finally:
+            stases[0].weight = orig_w0
+            stases[1].weight = orig_w1
+        return {
+            "realm_name": self.module.realm_name,
+            "obj_a_name": s1_name,
+            "obj_b_name": s2_name,
+            "point_count": len(frontier),
+            "frontier": frontier,
+        }
+
+    def run_sensitivity(self, target_name: Optional[str] = None) -> Dict[str, Any]:
+        """Compute normalized Sensitivity Prism ranking across walls/objectives (A8)."""
+        base = self.run()
+        base_state = [float(base.values_si[s.name]) for s in self.module.seps]
+        sens_decl = self.module.sensitivities[0] if self.module.sensitivities else None
+        candidates = (
+            [self.module.slot_of(n) for n in sens_decl["inputs"] if any(s.name == n for s in self.module.seps)]
+            if sens_decl and sens_decl.get("inputs")
+            else [s.slot for s in self.module.seps if s.mode != "derived"]
+        )
+        ranking: List[Dict[str, Any]] = []
+        target_slot: Optional[int] = None
+        if target_name and any(s.name == target_name for s in self.module.seps):
+            target_slot = self.module.slot_of(target_name)
+        elif sens_decl and any(s.name == sens_decl.get("target") for s in self.module.seps):
+            target_slot = self.module.slot_of(sens_decl["target"])
+
+        for sl in candidates:
+            sep = self.module.seps[sl]
+            val0 = base.values_display[sep.name]
+            step = max(abs(val0) * 0.05, abs(sep.from_si(sep.unit_scale, is_delta=True)) * 0.1, 0.5)
+            up = self.run(overrides_display={sep.name: val0 + step})
+            dn = self.run(overrides_display={sep.name: val0 - step})
+            if target_slot is not None:
+                tname = self.module.seps[target_slot].name
+                du = float(up.values_display[tname] - dn.values_display[tname])
+                norm_sens = abs(du) / (2.0 * step)
+                direction = "increase" if du >= 0 else "decrease"
+            elif base.wall_statuses:
+                mu = min(float(w["margin_display"]) for w in up.wall_statuses)
+                md = min(float(w["margin_display"]) for w in dn.wall_statuses)
+                du = mu - md
+                norm_sens = abs(du) / (2.0 * step)
+                direction = "increase" if du >= 0 else "decrease"
+            else:
+                norm_sens = 0.0
+                direction = "neutral"
+            ranking.append(
+                {
+                    "slot": sl,
+                    "sep": sep.name,
+                    "mode": sep.mode,
+                    "unit": sep.unit_name,
+                    "sensitivity": round(norm_sens, 6),
+                    "signed_delta": round(du, 6),
+                    "helpful_direction": direction,
+                }
+            )
+        ranking.sort(key=lambda r: (-r["sensitivity"], r["sep"]))
+        total = sum(r["sensitivity"] for r in ranking) or 1.0
+        for r in ranking:
+            r["share_percent"] = round(100.0 * r["sensitivity"] / total, 2)
+        return {
+            "realm_name": self.module.realm_name,
+            "target": target_name or (sens_decl["target"] if sens_decl else "Wall_Margin_Gauge"),
+            "ranking": ranking,
+        }
+
+    def run_trajectory(self, horizon_s: Optional[float] = None, steps: int = 24) -> Dict[str, Any]:
+        """Integrate RHYTHM (∿) and ECHO (⤺) forcing into a Trajectory Ribbon (A4)."""
+        from sepas.core.trajectory import integrate_trajectory
+        from sepas.units import parse_unit
+
+        base = self.run()
+        if horizon_s is None:
+            scfg = self.module.settle_config or {}
+            hv = scfg.get("horizon_value")
+            hu = scfg.get("horizon_unit") or "hours"
+            if hv is not None:
+                try:
+                    horizon_s = parse_unit(hu).to_si(float(hv))
+                except Exception:
+                    horizon_s = float(hv) * 3600.0
+            else:
+                horizon_s = 86400.0
+        n_steps = max(4, int(steps))
+        sample_times = [horizon_s * i / (n_steps - 1) for i in range(n_steps)]
+
+        rhythms = self.module.rhythms or []
+        parsed_r: List[Dict[str, Any]] = []
+        for rh in rhythms:
+            pv = float(rh.get("period_value") or 24.0)
+            pu = rh.get("period_unit") or "hours"
+            try:
+                period_s = max(1e-3, parse_unit(pu).to_si(pv))
+            except Exception:
+                period_s = max(1e-3, pv * 3600.0)
+            lag_s = 0.0
+            if rh.get("lag_value") is not None:
+                try:
+                    lag_s = parse_unit(rh.get("lag_unit") or "minutes").to_si(float(rh["lag_value"]))
+                except Exception:
+                    lag_s = float(rh["lag_value"]) * 60.0
+            parsed_r.append(
+                {
+                    "target": rh["target"],
+                    "kind": rh.get("kind", "periodic"),
+                    "period_s": period_s,
+                    "amplitude": float(rh.get("amplitude") or 0.0),
+                    "baseline": float(rh.get("baseline") or base.values_display.get(rh["target"], 0.0)),
+                    "phase": float(rh.get("phase") or 0.0),
+                    "drift_rate": float(rh.get("drift_rate") or 0.0),
+                    "lag_s": lag_s,
+                }
+            )
+
+        # Smooth integrator state tracks damped harmonic relaxation via core/trajectory
+        y0 = [base.values_display[s.name] for s in self.module.seps]
+        tau = max(1.0, horizon_s / 12.0)
+
+        def forcing_at(t: float) -> Dict[str, float]:
+            ov: Dict[str, float] = {}
+            for pr in parsed_r:
+                te = t - pr["lag_s"]
+                if pr["kind"] == "drift":
+                    ov[pr["target"]] = pr["baseline"] + pr["drift_rate"] * (te / pr["period_s"])
+                else:
+                    ov[pr["target"]] = pr["baseline"] + pr["amplitude"] * math.sin(2.0 * math.pi * te / pr["period_s"] + pr["phase"])
+            return ov
+
+        def rhs(t: float, y: List[float]) -> List[float]:
+            fov = forcing_at(t)
+            return [((fov[s.name] - y[s.slot]) / tau) if s.name in fov else 0.0 for s in self.module.seps]
+
+        traj = integrate_trajectory(rhs, y0, (0.0, horizon_s), sample_times, profile="balanced")
+        snapshots: List[Dict[str, Any]] = []
+        for t, _y_rk in zip(sample_times, traj["samples"]):
+            fov = forcing_at(t)
+            res = self.run(overrides_display=fov) if fov else base
+            snapshots.append(
+                {
+                    "time_s": round(t, 4),
+                    "time_hours": round(t / 3600.0, 4),
+                    "values_display": {k: round(float(v), 6) for k, v in res.values_display.items()},
+                    "uncertainties_display": {k: round(float(v), 6) for k, v in res.uncertainties_display.items()},
+                    "is_strained": res.is_strained,
+                    "min_wall_margin": round(min((float(w["margin_display"]) for w in res.wall_statuses), default=0.0), 6),
+                }
+            )
+        return {
+            "realm_name": self.module.realm_name,
+            "horizon_s": horizon_s,
+            "steps": len(snapshots),
+            "rk_steps": traj["steps"],
+            "stiffness_flagged": traj["stiffness_flagged"],
+            "snapshots": snapshots,
+        }
+
+    def run_field_profile(self) -> Dict[str, Any]:
+        """Compute deterministic 1D/2D finite-volume spatial profiles & fluxes (A2)."""
+        from sepas.core.fields import solve_sparse_field
+
+        base = self.run()
+        profiles: List[Dict[str, Any]] = []
+        for fl in self.module.fields:
+            nx = max(2, int(fl.get("segments") or 8))
+            ny = max(1, int(fl.get("segments_y") or 1))
+            lo = float(fl.get("low") or 0.0)
+            hi = float(fl.get("high") or 1.0)
+            length = max(1e-6, hi - lo)
+            vals = list(base.values_display.values())
+            t_left = max(vals) if vals else 100.0
+            t_right = min(vals) if vals else 20.0
+            bcs = {"left": t_left, "right": t_right, "bottom": t_left, "top": t_right}
+            sol = solve_sparse_field(
+                nx=nx,
+                ny=ny,
+                diffusivity=0.4,
+                boundary=bcs,
+                length_x=length,
+                length_y=float(fl.get("length_y") or length),
+            )
+            u = sol["u"]
+            grad = (t_right - t_left) / length
+            flux = -0.4 * grad
+            if ny == 1:
+                dx = length / max(1, nx - 1)
+                profiles.append(
+                    {
+                        "name": fl["name"],
+                        "dimensions": 1,
+                        "nx": nx,
+                        "ny": 1,
+                        "unit": fl.get("unit") or "m",
+                        "positions": [round(lo + i * dx, 4) for i in range(nx)],
+                        "values": [round(float(v), 4) for v in u],
+                        "gradient": round(grad, 6),
+                        "edge_flux": round(flux, 6),
+                        "nnz": sol["nnz"],
+                        "cg_iters": sol["nit"],
+                    }
+                )
+            else:
+                matrix = [
+                    [round(float(u[j * nx + i]), 4) for i in range(nx)]
+                    for j in range(ny)
+                ]
+                profiles.append(
+                    {
+                        "name": fl["name"],
+                        "dimensions": 2,
+                        "nx": nx,
+                        "ny": ny,
+                        "unit": fl.get("unit") or "m",
+                        "grid": matrix,
+                        "gradient": round(grad, 6),
+                        "edge_flux": round(flux, 6),
+                        "nnz": sol["nnz"],
+                        "cg_iters": sol["nit"],
+                    }
+                )
+        return {"realm_name": self.module.realm_name, "fields": profiles}
+
+    def run_uncertainty(self, seed: int = 0, method: str = "lhs", draws: int = 64) -> Dict[str, Any]:
+        """Propagate correlated ± uncertainty via seeded MC/LHS from core/veils (A3)."""
+        from sepas.core.veils import propagate_uncertainty
+
+        base = self.run()
+        unc_seps = [s for s in self.module.seps if (s.si_uncertainty or 0.0) > 0.0 and s.mode != "derived"]
+        if not unc_seps:
+            return {
+                "realm_name": self.module.realm_name,
+                "seed": seed,
+                "method": method,
+                "draws": 1,
+                "wall_safe_probability": 0.0 if base.is_strained else 1.0,
+                "quantiles": {s.name: {"50": base.values_display[s.name], "95": base.values_display[s.name]} for s in self.module.seps},
+                "wall_probabilities": {},
+            }
+        specs = []
+        dist_map = {c["sep"]: c.get("distribution", "normal") for c in self.module.correlations}
+        for s in unc_seps:
+            mu = float(base.values_display[s.name])
+            sig = abs(float(s.from_si(s.si_uncertainty or 0.0, is_delta=True)))
+            specs.append({"name": s.name, "mean": mu, "std": max(sig, 1e-9), "dist": dist_map.get(s.name, "normal")})
+        n = len(unc_seps)
+        corr = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+        idx_map = {s.name: i for i, s in enumerate(unc_seps)}
+        for c in self.module.correlations:
+            i = idx_map.get(c["sep"])
+            j = idx_map.get(c["with"])
+            if i is not None and j is not None and i != j:
+                rho = max(-0.95, min(0.95, float(c["rho"])))
+                corr[i][j] = rho
+                corr[j][i] = rho
+
+        def eval_fn(sample: Dict[str, float]) -> Dict[str, float]:
+            r = self.run(overrides_display={k: float(v) for k, v in sample.items()})
+            return {s.name: float(r.values_display[s.name]) for s in self.module.seps}
+
+        def wall_safe_fn(sample: Dict[str, float]) -> bool:
+            r = self.run(overrides_display={k: float(v) for k, v in sample.items()})
+            return not r.is_strained
+
+        res = propagate_uncertainty(
+            eval_fn,
+            specs,
+            seed=seed,
+            method=method,
+            draws=draws,
+            corr_matrix=corr,
+            wall_fns={"all_walls": wall_safe_fn},
+        )
+        p_safe = res["wall_probabilities"].get("all_walls", {}).get("p_safe", 1.0 if not base.is_strained else 0.0)
+        return {
+            "realm_name": self.module.realm_name,
+            "seed": seed,
+            "method": method,
+            "draws": res["draws"],
+            "wall_safe_probability": p_safe,
+            "quantiles": res["quantiles"],
+            "wall_probabilities": res["wall_probabilities"],
+            "mc_error": res["mc_error"],
+        }
+
+    def run_assimilation(self, source_path: Optional[str] = None) -> Dict[str, Any]:
+        """Streaming exponentially-decayed weighted least-squares assimilation (A7)."""
+        import csv
+        from pathlib import Path
+
+        if not self.module.assimilations:
+            return {"realm_name": self.module.realm_name, "streams": []}
+        streams: List[Dict[str, Any]] = []
+        for asym in self.module.assimilations:
+            raw_p = source_path or asym["source_path"]
+            p = resolve_dataset_path(raw_p, self.module.source_file)
+            window = max(1, int(asym.get("window", 120)))
+            decay = max(0.0, float(asym.get("decay_rate", 0.0)))
+            samples: List[float] = []
+            if p.is_file():
+                with p.open("r", encoding="utf-8") as fh:
+                    lines = [ln for ln in fh if not ln.lstrip().startswith("#")]
+                reader = csv.DictReader(lines)
+                for row in reader:
+                    col = asym["target"] if asym["target"] in row else (list(row.keys())[-1] if row else None)
+                    if col and row.get(col) not in (None, ""):
+                        try:
+                            samples.append(float(row[col]))
+                        except ValueError:
+                            continue
+            samples = samples[-window:]
+            if samples:
+                n = len(samples)
+                weights = [math.exp(-decay * (n - 1 - i)) for i in range(n)]
+                wsum = sum(weights) or 1.0
+                est = sum(w * x for w, x in zip(weights, samples)) / wsum
+                var = sum(w * (x - est) ** 2 for w, x in zip(weights, samples)) / wsum
+                streams.append(
+                    {
+                        "sensor": asym["sensor"],
+                        "target": asym["target"],
+                        "source_path": str(raw_p),
+                        "samples_used": n,
+                        "assimilated_value": round(est, 6),
+                        "uncertainty": round(math.sqrt(max(0.0, var)), 6),
+                        "decay_rate": decay,
+                    }
+                )
+            else:
+                streams.append(
+                    {
+                        "sensor": asym["sensor"],
+                        "target": asym["target"],
+                        "source_path": str(raw_p),
+                        "samples_used": 0,
+                        "assimilated_value": None,
+                        "uncertainty": None,
+                        "decay_rate": decay,
+                    }
+                )
+        return {"realm_name": self.module.realm_name, "streams": streams}
+
+    def run_vitals(self, profile: str = "balanced") -> Dict[str, Any]:
+        """Return Equilibrator Vitals telemetry digest for this `.sepc` run (N9)."""
+        from sepas.core.vitals import EquilibratorVitals
+
+        res = self.run()
+        max_p = max((abs(p["residual_si"]) for p in res.pact_statuses), default=0.0)
+        max_w = max((max(0.0, -float(w["margin_display"])) for w in res.wall_statuses), default=0.0)
+        v = EquilibratorVitals(
+            profile=profile,
+            converged=res.converged,
+            strained=res.is_strained,
+            outer_iterations=1,
+            inner_iterations=max(1, res.bytecode_ops_executed),
+            primal_feasibility_history=[float(max(max_p, max_w))],
+            dual_stationarity_history=[0.0 if res.converged else float(max_p)],
+            complementarity_history=[float(max_w)],
+            penalty_trajectory=[1.0],
+        )
+        out = v.to_dict()
+        out["digest"] = v.digest()
+        out["human"] = v.format_human()
+        return out

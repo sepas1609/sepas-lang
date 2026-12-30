@@ -1,0 +1,38 @@
+-- Flagship Realm 06: Closed-Loop Bioelectronic Prosthetic Grip Equilibrium
+REALM   Bioelectronic_Prosthetic_Hand
+  DOMAIN      neuro-prosthetics
+  PROFILE     SEPIS
+  FRAME       Hand_Grip_Frame
+  DRAW FROM   std/neuro
+
+  ◎ EMG_Intent          in millivolts           sensed live 1.8 ± 0.05
+  ◎ Actuator_Torque     in newtons              tunable 0 to 40
+  ◎ Grip_Force          in newtons              derived
+  ◎ Slip_Margin         in newtons              derived
+  ◎ Object_Weight       in newtons              measured 6.0 ± 0.2
+  ◎ Friction_Gain       in unitless             fixed 0.85
+  ◎ Min_Hold_Factor     in unitless             fixed 1.35
+
+  SWAY
+    EMG_Intent          ↗   Actuator_Torque     lagged 35 ms ⤺
+
+  PACT
+    Grip_Force          ≡   Actuator_Torque * Friction_Gain
+    Slip_Margin         ≡   Grip_Force - Object_Weight * Min_Hold_Factor
+
+  PASS
+    Slip_Margin below 1.0 newtons   across transition width 0.2 newtons   ⫶   Micro_Slip_Guard
+      Actuator_Torque   boosts   Grip_Force
+
+  WALL
+    ⊘ Grip_Force above 28.0 newtons             because fragile_object_crush_limit
+    ⊘ Slip_Margin below 0.5 newtons             because object_drop_wall
+
+  STASIS
+    ✦ Slip_Margin       held near 2.5 newtons   primary
+    ✦ Actuator_Torque   minimized               secondary
+
+  PROBE Heavy_Mug_Lift
+    WHAT IF Object_Weight is 12.0 newtons
+    EXPECT Grip_Force below 28.0 newtons
+    EXPECT no wall violated

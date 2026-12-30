@@ -1,0 +1,315 @@
+"""SEPAS Self-Contained Symbolic Algebra & Exact Differentiation Kernel."""
+
+from __future__ import annotations
+
+import ast
+import math
+from typing import Dict, List, Set, Tuple
+
+
+class SepasSymExpr:
+    """Pure SEPAS symbolic expression node supporting exact differentiation & LaTeX."""
+
+    def __init__(
+        self,
+        kind: str,
+        val: object = None,
+        args: Tuple["SepasSymExpr", ...] = (),
+    ) -> None:
+        self.kind = kind  # 'num', 'sym', 'add', 'sub', 'mul', 'div', 'pow', 'neg', 'call'
+        self.val = val
+        self.args = args
+
+    @staticmethod
+    def num(v: float) -> "SepasSymExpr":
+        return SepasSymExpr("num", float(v))
+
+    @staticmethod
+    def sym(name: str) -> "SepasSymExpr":
+        return SepasSymExpr("sym", name)
+
+    def variables(self) -> List[str]:
+        """Return deterministically sorted unique symbol names appearing in this expression."""
+        names: Set[str] = set()
+
+        def _collect(node: "SepasSymExpr") -> None:
+            if node.kind == "sym" and node.val is not None:
+                names.add(str(node.val))
+            for child in node.args:
+                _collect(child)
+
+        _collect(self)
+        return sorted(names)
+
+    def simplify(self) -> "SepasSymExpr":
+        if self.kind in ("num", "sym"):
+            return self
+        sa = tuple(a.simplify() for a in self.args)
+        if self.kind == "neg":
+            a = sa[0]
+            if a.kind == "num":
+                return SepasSymExpr.num(-float(a.val))
+            if a.kind == "neg":
+                return a.args[0]
+            return SepasSymExpr("neg", None, (a,))
+        if self.kind == "add":
+            l, r = sa
+            if l.kind == "num" and r.kind == "num":
+                return SepasSymExpr.num(float(l.val) + float(r.val))
+            if l.kind == "num" and abs(float(l.val)) == 0.0:
+                return r
+            if r.kind == "num" and abs(float(r.val)) == 0.0:
+                return l
+            return SepasSymExpr("add", None, (l, r))
+        if self.kind == "sub":
+            l, r = sa
+            if l.kind == "num" and r.kind == "num":
+                return SepasSymExpr.num(float(l.val) - float(r.val))
+            if r.kind == "num" and abs(float(r.val)) == 0.0:
+                return l
+            if l.kind == "num" and abs(float(l.val)) == 0.0:
+                return SepasSymExpr("neg", None, (r,)).simplify()
+            return SepasSymExpr("sub", None, (l, r))
+        if self.kind == "mul":
+            l, r = sa
+            if l.kind == "num" and r.kind == "num":
+                return SepasSymExpr.num(float(l.val) * float(r.val))
+            if (l.kind == "num" and abs(float(l.val)) == 0.0) or (r.kind == "num" and abs(float(r.val)) == 0.0):
+                return SepasSymExpr.num(0.0)
+            if l.kind == "num" and float(l.val) == 1.0:
+                return r
+            if r.kind == "num" and float(r.val) == 1.0:
+                return l
+            if l.kind == "num" and float(l.val) == -1.0:
+                return SepasSymExpr("neg", None, (r,)).simplify()
+            if r.kind == "num" and float(r.val) == -1.0:
+                return SepasSymExpr("neg", None, (l,)).simplify()
+            return SepasSymExpr("mul", None, (l, r))
+        if self.kind == "div":
+            l, r = sa
+            if l.kind == "num" and r.kind == "num" and abs(float(r.val)) > 1e-18:
+                return SepasSymExpr.num(float(l.val) / float(r.val))
+            if l.kind == "num" and abs(float(l.val)) == 0.0:
+                return SepasSymExpr.num(0.0)
+            if r.kind == "num" and float(r.val) == 1.0:
+                return l
+            return SepasSymExpr("div", None, (l, r))
+        if self.kind == "pow":
+            l, r = sa
+            if l.kind == "num" and r.kind == "num":
+                return SepasSymExpr.num(float(l.val) ** float(r.val))
+            if r.kind == "num" and abs(float(r.val)) == 0.0:
+                return SepasSymExpr.num(1.0)
+            if r.kind == "num" and float(r.val) == 1.0:
+                return l
+            return SepasSymExpr("pow", None, (l, r))
+        if self.kind == "call":
+            if all(a.kind == "num" for a in sa):
+                try:
+                    return SepasSymExpr.num(SepasSymExpr("call", self.val, sa).eval_float({}))
+                except Exception:
+                    pass
+            return SepasSymExpr("call", self.val, sa)
+        return self
+
+    def diff(self, var: str) -> "SepasSymExpr":
+        if self.kind == "num":
+            return SepasSymExpr.num(0.0)
+        if self.kind == "sym":
+            return SepasSymExpr.num(1.0 if self.val == var else 0.0)
+        if self.kind == "neg":
+            return SepasSymExpr("neg", None, (self.args[0].diff(var),)).simplify()
+        if self.kind == "add":
+            return SepasSymExpr("add", None, (self.args[0].diff(var), self.args[1].diff(var))).simplify()
+        if self.kind == "sub":
+            return SepasSymExpr("sub", None, (self.args[0].diff(var), self.args[1].diff(var))).simplify()
+        if self.kind == "mul":
+            u, v = self.args
+            t1 = SepasSymExpr("mul", None, (u.diff(var), v))
+            t2 = SepasSymExpr("mul", None, (u, v.diff(var)))
+            return SepasSymExpr("add", None, (t1, t2)).simplify()
+        if self.kind == "div":
+            u, v = self.args
+            num = SepasSymExpr("sub", None, (
+                SepasSymExpr("mul", None, (u.diff(var), v)),
+                SepasSymExpr("mul", None, (u, v.diff(var))),
+            ))
+            den = SepasSymExpr("pow", None, (v, SepasSymExpr.num(2.0)))
+            return SepasSymExpr("div", None, (num, den)).simplify()
+        if self.kind == "pow":
+            u, v = self.args
+            if v.kind == "num":
+                n = float(v.val)
+                return SepasSymExpr("mul", None, (
+                    SepasSymExpr("mul", None, (SepasSymExpr.num(n), SepasSymExpr("pow", None, (u, SepasSymExpr.num(n - 1.0))))),
+                    u.diff(var),
+                )).simplify()
+            # General u^v -> u^v * (v' ln(u) + v * u'/u)
+            ln_u = SepasSymExpr("call", "log", (u,))
+            term = SepasSymExpr("add", None, (
+                SepasSymExpr("mul", None, (v.diff(var), ln_u)),
+                SepasSymExpr("mul", None, (v, SepasSymExpr("div", None, (u.diff(var), u)))),
+            ))
+            return SepasSymExpr("mul", None, (self, term)).simplify()
+        if self.kind == "call" and self.args:
+            fn = str(self.val)
+            u = self.args[0]
+            du = u.diff(var)
+            if fn == "exp":
+                return SepasSymExpr("mul", None, (self, du)).simplify()
+            if fn in ("log", "ln"):
+                return SepasSymExpr("div", None, (du, u)).simplify()
+            if fn == "sqrt":
+                return SepasSymExpr("div", None, (du, SepasSymExpr("mul", None, (SepasSymExpr.num(2.0), self)))).simplify()
+            if fn == "sin":
+                return SepasSymExpr("mul", None, (SepasSymExpr("call", "cos", (u,)), du)).simplify()
+            if fn == "cos":
+                return SepasSymExpr("mul", None, (SepasSymExpr("neg", None, (SepasSymExpr("call", "sin", (u,)),)), du)).simplify()
+            if fn == "tanh":
+                sech2 = SepasSymExpr("sub", None, (SepasSymExpr.num(1.0), SepasSymExpr("pow", None, (self, SepasSymExpr.num(2.0)))))
+                return SepasSymExpr("mul", None, (sech2, du)).simplify()
+        return SepasSymExpr.num(0.0)
+
+    def eval_float(self, env: Dict[str, float]) -> float:
+        if self.kind == "num":
+            return float(self.val)
+        if self.kind == "sym":
+            return float(env.get(str(self.val), 0.0))
+        if self.kind == "neg":
+            return -self.args[0].eval_float(env)
+        if self.kind == "add":
+            return self.args[0].eval_float(env) + self.args[1].eval_float(env)
+        if self.kind == "sub":
+            return self.args[0].eval_float(env) - self.args[1].eval_float(env)
+        if self.kind == "mul":
+            return self.args[0].eval_float(env) * self.args[1].eval_float(env)
+        if self.kind == "div":
+            d = self.args[1].eval_float(env)
+            return self.args[0].eval_float(env) / (d if abs(d) > 1e-18 else 1e-18)
+        if self.kind == "pow":
+            return self.args[0].eval_float(env) ** self.args[1].eval_float(env)
+        if self.kind == "call":
+            fn = str(self.val)
+            vals = [a.eval_float(env) for a in self.args]
+            if fn == "exp":
+                return math.exp(max(-500.0, min(500.0, vals[0])))
+            if fn in ("log", "ln"):
+                return math.log(max(1e-18, vals[0]))
+            if fn == "sqrt":
+                return math.sqrt(max(0.0, vals[0]))
+            if fn == "sin":
+                return math.sin(vals[0])
+            if fn == "cos":
+                return math.cos(vals[0])
+            if fn == "tan":
+                return math.tan(vals[0])
+            if fn == "tanh":
+                return math.tanh(vals[0])
+            if fn == "abs":
+                return abs(vals[0])
+            if fn == "min":
+                return min(vals)
+            if fn == "max":
+                return max(vals)
+        return 0.0
+
+    def to_latex(self) -> str:
+        if self.kind == "num":
+            v = float(self.val)
+            return str(int(v)) if v.is_integer() else f"{v:g}"
+        if self.kind == "sym":
+            return str(self.val).replace("_", r"\_")
+        if self.kind == "neg":
+            return f"-{self.args[0].to_latex()}"
+        if self.kind == "add":
+            return f"{self.args[0].to_latex()} + {self.args[1].to_latex()}"
+        if self.kind == "sub":
+            return f"{self.args[0].to_latex()} - {self.args[1].to_latex()}"
+        if self.kind == "mul":
+            return f"{self.args[0].to_latex()} \\cdot {self.args[1].to_latex()}"
+        if self.kind == "div":
+            return f"\\frac{{{self.args[0].to_latex()}}}{{{self.args[1].to_latex()}}}"
+        if self.kind == "pow":
+            return f"({self.args[0].to_latex()})^{{{self.args[1].to_latex()}}}"
+        if self.kind == "call":
+            inner = ", ".join(a.to_latex() for a in self.args)
+            return f"\\operatorname{{{self.val}}}({inner})"
+        return "0"
+
+    def __float__(self) -> float:
+        return self.eval_float({})
+
+    def __int__(self) -> int:
+        return int(round(self.eval_float({})))
+
+    def __str__(self) -> str:
+        if self.kind == "num":
+            v = float(self.val)
+            return str(int(v)) if v.is_integer() else f"{v:g}"
+        if self.kind == "sym":
+            return str(self.val)
+        if self.kind == "neg":
+            return f"(-{self.args[0]})"
+        if self.kind == "add":
+            return f"({self.args[0]} + {self.args[1]})"
+        if self.kind == "sub":
+            return f"({self.args[0]} - {self.args[1]})"
+        if self.kind == "mul":
+            return f"({self.args[0]} * {self.args[1]})"
+        if self.kind == "div":
+            return f"({self.args[0]} / {self.args[1]})"
+        if self.kind == "pow":
+            return f"({self.args[0]} ** {self.args[1]})"
+        if self.kind == "call":
+            return f"{self.val}({', '.join(str(a) for a in self.args)})"
+        return "0"
+
+
+class SepasSymMatrix:
+    """Lightweight pure-SEPAS symbolic matrix for Pact and Wall Jacobians."""
+
+    def __init__(self, rows: List[List[SepasSymExpr]]) -> None:
+        self._rows = rows
+        self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+    def __getitem__(self, idx: Tuple[int, int]) -> SepasSymExpr:
+        r, c = idx
+        return self._rows[r][c]
+
+
+def parse_sepas_expr(expr_str: str) -> SepasSymExpr:
+    """Parse a mathematical expression string into a `SepasSymExpr` tree."""
+    tree = ast.parse(expr_str.replace("^", "**"), mode="eval")
+
+    def _conv(node: ast.AST) -> SepasSymExpr:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return SepasSymExpr.num(float(node.value))
+        if isinstance(node, ast.Name):
+            if node.id == "pi":
+                return SepasSymExpr.num(math.pi)
+            if node.id == "e":
+                return SepasSymExpr.num(math.e)
+            return SepasSymExpr.sym(node.id)
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.USub):
+                return SepasSymExpr("neg", None, (_conv(node.operand),)).simplify()
+            if isinstance(node.op, ast.UAdd):
+                return _conv(node.operand)
+        if isinstance(node, ast.BinOp):
+            l = _conv(node.left)
+            r = _conv(node.right)
+            if isinstance(node.op, ast.Add):
+                return SepasSymExpr("add", None, (l, r)).simplify()
+            if isinstance(node.op, ast.Sub):
+                return SepasSymExpr("sub", None, (l, r)).simplify()
+            if isinstance(node.op, ast.Mult):
+                return SepasSymExpr("mul", None, (l, r)).simplify()
+            if isinstance(node.op, ast.Div):
+                return SepasSymExpr("div", None, (l, r)).simplify()
+            if isinstance(node.op, ast.Pow):
+                return SepasSymExpr("pow", None, (l, r)).simplify()
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            return SepasSymExpr("call", node.func.id, tuple(_conv(a) for a in node.args)).simplify()
+        return SepasSymExpr.num(0.0)
+
+    return _conv(tree.body).simplify()

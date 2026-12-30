@@ -1,0 +1,8 @@
+REALM L03_SwayNeg
+  ◎ Cool in watts fixed 5
+  ◎ Load in watts fixed 20
+  ◎ Net in watts derived
+  SWAY
+    Cool ↘ Net by 1.0
+  PACT
+    Net ≡ Load - Cool

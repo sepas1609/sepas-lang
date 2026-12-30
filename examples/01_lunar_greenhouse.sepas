@@ -1,0 +1,58 @@
+-- Flagship Realm 01: Lunar Greenhouse Dome (Astro Life Support + AI Sway + Lunar Night PASS)
+REALM   Lunar_Greenhouse_Dome
+  DOMAIN      astro-life-support
+  PROFILE     SEPAX
+  FRAME       Dome_Interior
+  AUTHOR      SEPAS Astro-Bio Engineering Team
+  ASSUMPTION  Closed dome volume 120 m3 with photobioreactor algae canopy
+  DRAW FROM   std/astro
+
+  ◎ Solar_Flux            in watts per m2        sensed live 320.0 ± 10.0
+  ◎ LED_Aux_Light         in watts per m2        tunable 0 to 400
+  ◎ Total_Light           in watts per m2        derived
+  ◎ Algae_Biomass         in grams per liter     tunable 0.5 to 3.5
+  ◎ Vent_Valve            in percent             tunable 0 to 100
+  ◎ Crew_Exhale_CO2       in ppm                 sensed live 650.0 ± 15.0
+  ◎ Net_CO2               in ppm                 derived
+  ◎ Cabin_Oxygen          in percent             derived
+  ◎ Power_Draw            in watts               derived
+  ◎ Canopy_Area           in m2                  fixed 1.0
+  ◎ Valve_Power_Coeff     in watts               fixed 120.0
+  ◎ Base_Oxygen           in percent             fixed 18.8
+  ◎ O2_Per_Biomass        in percent * liters per gram    fixed 1.15
+  ◎ CO2_Scrub_Per_Valve   in ppm                 fixed 300.0
+  ◎ CO2_Scrub_Per_Algae   in ppm * liters per gram        fixed 80.0
+
+  SWAY
+    Total_Light      ↗   Algae_Biomass      learned from data/dome_trials.csv within 0.5 to 3.5
+    Algae_Biomass    ↘   Net_CO2            lagged 12 minutes ⤺
+    Algae_Biomass    ↗   Cabin_Oxygen
+    Vent_Valve       ↘   Net_CO2
+
+  PACT
+    Total_Light      ≡   Solar_Flux + LED_Aux_Light
+    Power_Draw       ≡   LED_Aux_Light * Canopy_Area + Vent_Valve * Valve_Power_Coeff
+    Cabin_Oxygen     ≡   Base_Oxygen + Algae_Biomass * O2_Per_Biomass
+    Net_CO2          ≡   Crew_Exhale_CO2 - Vent_Valve * CO2_Scrub_Per_Valve - Algae_Biomass * CO2_Scrub_Per_Algae
+
+  PASS
+    Solar_Flux below 50 watts per m2   across transition width 10 watts per m2   ⫶   Lunar_Night
+      LED_Aux_Light   sustains   Cabin_Oxygen
+    Net_CO2 above 1200 ppm             across transition width 50 ppm            ⫶   CO2_Surge
+      Vent_Valve      opens      until calm
+
+  WALL
+    ⊘ Cabin_Oxygen below 19.5 percent    because hypoxia_limit
+    ⊘ Cabin_Oxygen above 23.5 percent    because fire_hazard
+    ⊘ Power_Draw above 600 watts         because solar_bus_cap
+    ⊘ Net_CO2 below 200 ppm              because plant_co2_starvation
+
+  STASIS
+    ✦ Cabin_Oxygen      held near 21.0 percent    primary
+    ✦ Net_CO2           held below 700 ppm        primary
+    ✦ Power_Draw        minimized                 secondary
+
+  PROBE Lunar_Night_Survival
+    WHAT IF Solar_Flux is 0 watts per m2
+    EXPECT Cabin_Oxygen above 19.5 percent
+    EXPECT no wall violated

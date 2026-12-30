@@ -1,0 +1,54 @@
+"""SEPAS Native Workbench — 7-Step Guided Realm Builder (`gui/builder.sepk`)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+from sepas.compiler import compile_sepas
+
+BUILDER_STEPS: List[Dict[str, str]] = [
+    {"step": "1", "title": "Choose Domain", "glyph": "REALM", "hint": "Name the physical system and scientific domain."},
+    {"step": "2", "title": "Declare Seps", "glyph": "◎", "hint": "Add sensed, tunable, fixed, and derived quantities with SI units."},
+    {"step": "3", "title": "Wire Sways", "glyph": "↗ / ↘", "hint": "Express directional continuous influences."},
+    {"step": "4", "title": "State Pacts", "glyph": "≡ / ⇄", "hint": "Declare simultaneous conservation or balance laws."},
+    {"step": "5", "title": "Set Walls", "glyph": "⊘", "hint": "Enforce hard physical safety invariants."},
+    {"step": "6", "title": "Choose Stasis", "glyph": "✦", "hint": "Specify the equilibrium objective or target."},
+    {"step": "7", "title": "Crystalize Seal", "glyph": ".sepc", "hint": "Verify generated `.sepas` and compile into a Harmonic Seal."},
+]
+
+
+def build_realm_source(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Emit guaranteed-valid `.sepas` source from structured wizard input and verify compile."""
+    name = str(spec.get("name", "Custom_Realm")).replace(" ", "_")
+    domain = str(spec.get("domain", "general-science")).replace(" ", "-")
+    seps = spec.get("seps") or [
+        {"name": "Input_Flux", "unit": "watts", "mode": "tunable 10 to 200"},
+        {"name": "Net_Output", "unit": "watts", "mode": "derived"},
+    ]
+    lines = [f"REALM   {name}", f"  DOMAIN   {domain}", ""]
+    for s in seps:
+        lines.append(f"  ◎ {s['name']:18s} in {s.get('unit', 'watts'):12s} {s.get('mode', 'observed')}")
+    pacts = spec.get("pacts") or [{"lhs": "Net_Output", "rhs": "Input_Flux"}]
+    if pacts:
+        lines.append("\n  PACT")
+        for p in pacts:
+            lines.append(f"    {p['lhs']}  ≡  {p['rhs']}")
+    walls = spec.get("walls") or [{"expr": "Net_Output above 180 watts", "reason": "safety_ceiling"}]
+    if walls:
+        lines.append("\n  WALL")
+        for w in walls:
+            lines.append(f"    ⊘ {w['expr']}  because {w.get('reason', 'safety_limit')}")
+    stases = spec.get("stases") or [{"expr": "Net_Output held near 120 watts primary"}]
+    if stases:
+        lines.append("\n  STASIS")
+        for st in stases:
+            lines.append(f"    ✦ {st['expr']}")
+    source = "\n".join(lines) + "\n"
+    mod, analysis = compile_sepas(source, filename=f"{name}.sepas")
+    diags = [{"code": d.code, "title": d.title, "message": d.message} for d in analysis.diagnostics.items]
+    return {
+        "ok": bool(analysis.ok and mod is not None),
+        "source": source,
+        "diagnostics": diags,
+        "steps": BUILDER_STEPS,
+    }

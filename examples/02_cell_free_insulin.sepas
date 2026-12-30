@@ -1,0 +1,40 @@
+-- Flagship Realm 02: Cell-Free Synthetic Insulin Bioreactor (SEPIS Profile)
+REALM   Cell_Free_Insulin_Bioreactor
+  DOMAIN      synthetic-biology
+  PROFILE     SEPIS
+  AUTHOR      SEPAS Wet-Lab Bioprocess Team
+  DRAW FROM   std/bio
+
+  ◎ Ambient_Temp      in celsius              measured 22.0 ± 0.3
+  ◎ Heater_Duty       in percent              tunable 0 to 100
+  ◎ Reactor_Temp      in celsius              derived
+  ◎ Insulin_Yield     in mg per hour          tunable 5 to 60
+  ◎ Temp_Gain         in celsius              fixed 18.0
+  ◎ Buffer_pH         in pH                   tunable 6.8 to 7.8
+
+  SWAY
+    Reactor_Temp     ↗   Insulin_Yield   learned from data/insulin_yield_trials.csv within 5 to 55
+    Heater_Duty      ↗   Reactor_Temp    lagged 4 minutes ⤺
+
+  PACT
+    Reactor_Temp     ≡   Ambient_Temp + Heater_Duty * Temp_Gain
+
+  PASS
+    Reactor_Temp above 38.0 celsius   across transition width 0.5 celsius   ⫶   Heat_Shock_Risk
+      Heater_Duty    dampens   Reactor_Temp
+
+  WALL
+    ⊘ Reactor_Temp above 39.0 celsius   because protein_misfolding_wall
+    ⊘ Reactor_Temp below 24.0 celsius   because enzyme_stall_wall
+    ⊘ Buffer_pH below 7.0 pH            because acid_precipitation
+    ⊘ Buffer_pH above 7.6 pH            because alkaline_degradation
+
+  STASIS
+    ✦ Insulin_Yield  maximized                 primary
+    ✦ Buffer_pH      held near 7.4 pH          primary
+    ✦ Heater_Duty    minimized                 secondary
+
+  PROBE Cold_Lab_Perturbation
+    WHAT IF Ambient_Temp is 18.0 celsius
+    EXPECT Reactor_Temp above 24.0 celsius
+    EXPECT no wall violated

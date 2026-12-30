@@ -1,0 +1,555 @@
+"""SEPAS Native Bytecode ISA & `.sepc` Binary Format (v1.0).
+
+Defines the standalone stack-machine instruction set, binary `.sepc` container
+with magic bytes + SHA-256 integrity verification, and a human-readable
+disassembler. Zero host-language transpilation or Python `eval()`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+import zlib
+from dataclasses import dataclass, field
+from enum import IntEnum
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SEPC_MAGIC = b"SEPC"
+SEPC_VERSION_MAJOR = 1
+SEPC_VERSION_MINOR = 0
+
+
+class OpCode(IntEnum):
+    PUSH_CONST = 0x01  # operand: const_pool index
+    LOAD_SEP = 0x02    # operand: sep_slot index
+    ADD = 0x10
+    SUB = 0x11
+    MUL = 0x12
+    DIV = 0x13
+    POW = 0x14
+    NEG = 0x15
+    CALL_FN = 0x20     # operand: builtin_fn_id (0=exp, 1=log, 2=sqrt, 3=sin, 4=cos, 5=tan, 6=tanh, 7=abs)
+    HALT = 0xFF
+
+
+BUILTIN_FN_IDS: Dict[str, int] = {
+    "exp": 0,
+    "log": 1,
+    "ln": 1,
+    "sqrt": 2,
+    "sin": 3,
+    "cos": 4,
+    "tan": 5,
+    "tanh": 6,
+    "abs": 7,
+}
+BUILTIN_FN_NAMES: Dict[int, str] = {
+    0: "exp",
+    1: "log",
+    2: "sqrt",
+    3: "sin",
+    4: "cos",
+    5: "tan",
+    6: "tanh",
+    7: "abs",
+}
+
+
+@dataclass
+class Instruction:
+    op: OpCode
+    arg: int = 0
+
+    def to_list(self) -> List[int]:
+        return [int(self.op), int(self.arg)]
+
+    @classmethod
+    def from_list(cls, pair: List[int]) -> "Instruction":
+        return cls(op=OpCode(pair[0]), arg=int(pair[1]))
+
+
+@dataclass
+class BytecodeChunk:
+    name: str
+    instructions: List[Instruction] = field(default_factory=list)
+    constants: List[float] = field(default_factory=list)
+    deps: List[int] = field(default_factory=list)  # Sep slot indices referenced
+
+    def add_const(self, val: float) -> int:
+        fval = float(val)
+        for idx, existing in enumerate(self.constants):
+            if existing == fval:
+                return idx
+        self.constants.append(fval)
+        return len(self.constants) - 1
+
+    def emit(self, op: OpCode, arg: int = 0) -> None:
+        self.instructions.append(Instruction(op=op, arg=arg))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "instructions": [ins.to_list() for ins in self.instructions],
+            "constants": self.constants,
+            "deps": self.deps,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "BytecodeChunk":
+        return cls(
+            name=d["name"],
+            instructions=[Instruction.from_list(p) for p in d["instructions"]],
+            constants=[float(c) for c in d["constants"]],
+            deps=[int(x) for x in d.get("deps", [])],
+        )
+
+
+@dataclass
+class CompiledSep:
+    slot: int
+    name: str
+    realm: str
+    unit_name: str
+    unit_dim: List[int]
+    unit_scale: float
+    unit_offset: float
+    mode: str
+    frame: Optional[str] = None
+    si_low: Optional[float] = None
+    si_high: Optional[float] = None
+    si_nominal: Optional[float] = None
+    si_uncertainty: float = 0.0
+    line: int = 0
+
+    def to_si(self, val: float, is_delta: bool = False) -> float:
+        if is_delta or abs(self.unit_offset) == 0.0:
+            return val * self.unit_scale
+        return val * self.unit_scale + self.unit_offset
+
+    def from_si(self, val_si: float, is_delta: bool = False) -> float:
+        if is_delta or abs(self.unit_offset) == 0.0:
+            return val_si / self.unit_scale
+        return (val_si - self.unit_offset) / self.unit_scale
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "name": self.name,
+            "realm": self.realm,
+            "unit_name": self.unit_name,
+            "unit_dim": self.unit_dim,
+            "unit_scale": self.unit_scale,
+            "unit_offset": self.unit_offset,
+            "mode": self.mode,
+            "frame": self.frame,
+            "si_low": self.si_low,
+            "si_high": self.si_high,
+            "si_nominal": self.si_nominal,
+            "si_uncertainty": self.si_uncertainty,
+            "line": self.line,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CompiledSep":
+        return cls(**d)
+
+
+@dataclass
+class CompiledPact:
+    kind: str  # 'identity' or 'bidirectional'
+    explicit_slot: Optional[int]
+    rhs_chunk: Optional[BytecodeChunk]
+    residual_chunk: BytecodeChunk
+    lhs_label: str
+    rhs_label: str
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "explicit_slot": self.explicit_slot,
+            "rhs_chunk": self.rhs_chunk.to_dict() if self.rhs_chunk else None,
+            "residual_chunk": self.residual_chunk.to_dict(),
+            "lhs_label": self.lhs_label,
+            "rhs_label": self.rhs_label,
+            "line": self.line,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CompiledPact":
+        return cls(
+            kind=d["kind"],
+            explicit_slot=d["explicit_slot"],
+            rhs_chunk=BytecodeChunk.from_dict(d["rhs_chunk"]) if d.get("rhs_chunk") else None,
+            residual_chunk=BytecodeChunk.from_dict(d["residual_chunk"]),
+            lhs_label=d["lhs_label"],
+            rhs_label=d["rhs_label"],
+            line=d.get("line", 0),
+        )
+
+
+@dataclass
+class CompiledWall:
+    wall_id: str
+    reason: str
+    op: str
+    constraint_chunk: BytecodeChunk  # g(x) <= 0
+    display_unit: str
+    display_scale: float
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "wall_id": self.wall_id,
+            "reason": self.reason,
+            "op": self.op,
+            "constraint_chunk": self.constraint_chunk.to_dict(),
+            "display_unit": self.display_unit,
+            "display_scale": self.display_scale,
+            "line": self.line,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CompiledWall":
+        return cls(
+            wall_id=d["wall_id"],
+            reason=d["reason"],
+            op=d["op"],
+            constraint_chunk=BytecodeChunk.from_dict(d["constraint_chunk"]),
+            display_unit=d["display_unit"],
+            display_scale=d["display_scale"],
+            line=d.get("line", 0),
+        )
+
+
+@dataclass
+class CompiledStasis:
+    target_slot: int
+    goal_kind: str
+    target_si: Optional[float]
+    priority: str
+    weight: float = 1.0
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "target_slot": self.target_slot,
+            "goal_kind": self.goal_kind,
+            "target_si": self.target_si,
+            "priority": self.priority,
+            "weight": self.weight,
+            "line": self.line,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CompiledStasis":
+        return cls(**d)
+
+
+@dataclass
+class CompiledPass:
+    regime_name: str
+    lhs_chunk: BytecodeChunk
+    op: str
+    threshold_si: float
+    transition_width_si: float
+    actions: List[Dict[str, str]] = field(default_factory=list)
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "regime_name": self.regime_name,
+            "lhs_chunk": self.lhs_chunk.to_dict(),
+            "op": self.op,
+            "threshold_si": self.threshold_si,
+            "transition_width_si": self.transition_width_si,
+            "actions": self.actions,
+            "line": self.line,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CompiledPass":
+        return cls(
+            regime_name=d["regime_name"],
+            lhs_chunk=BytecodeChunk.from_dict(d["lhs_chunk"]),
+            op=d["op"],
+            threshold_si=d["threshold_si"],
+            transition_width_si=d["transition_width_si"],
+            actions=d.get("actions", []),
+            line=d.get("line", 0),
+        )
+
+
+@dataclass
+class CompiledSway:
+    source_chunk: BytecodeChunk
+    direction: int
+    target_slot: int
+    lag_seconds: float = 0.0
+    learned_from: Optional[str] = None
+    learned_bounds: Optional[List[float]] = None
+    line: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "source_chunk": self.source_chunk.to_dict(),
+            "direction": self.direction,
+            "target_slot": self.target_slot,
+            "lag_seconds": self.lag_seconds,
+            "learned_from": self.learned_from,
+            "learned_bounds": self.learned_bounds,
+            "line": self.line,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CompiledSway":
+        return cls(
+            source_chunk=BytecodeChunk.from_dict(d["source_chunk"]),
+            direction=d["direction"],
+            target_slot=d["target_slot"],
+            lag_seconds=d.get("lag_seconds", 0.0),
+            learned_from=d.get("learned_from"),
+            learned_bounds=d.get("learned_bounds"),
+            line=d.get("line", 0),
+        )
+
+
+@dataclass
+class CompiledProbe:
+    name: str
+    what_ifs_slot_si: Dict[int, float] = field(default_factory=dict)
+    expects: List[Dict[str, Any]] = field(default_factory=list)
+    expect_no_wall_violated: bool = False
+    expect_strain: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "what_ifs_slot_si": {str(k): v for k, v in self.what_ifs_slot_si.items()},
+            "expects": [
+                {
+                    "lhs_chunk": e["lhs_chunk"].to_dict(),
+                    "op": e["op"],
+                    "rhs_chunk": e["rhs_chunk"].to_dict(),
+                    "label": e["label"],
+                }
+                for e in self.expects
+            ],
+            "expect_no_wall_violated": self.expect_no_wall_violated,
+            "expect_strain": self.expect_strain,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CompiledProbe":
+        return cls(
+            name=d["name"],
+            what_ifs_slot_si={int(k): float(v) for k, v in d.get("what_ifs_slot_si", {}).items()},
+            expects=[
+                {
+                    "lhs_chunk": BytecodeChunk.from_dict(e["lhs_chunk"]),
+                    "op": e["op"],
+                    "rhs_chunk": BytecodeChunk.from_dict(e["rhs_chunk"]),
+                    "label": e["label"],
+                }
+                for e in d.get("expects", [])
+            ],
+            expect_no_wall_violated=bool(d.get("expect_no_wall_violated", False)),
+            expect_strain=bool(d.get("expect_strain", False)),
+        )
+
+
+@dataclass
+class CompiledModule:
+    """Self-contained compiled SEPAS bytecode artifact (.sepc)."""
+
+    realm_name: str
+    source_file: str
+    source_sha256: str
+    metadata: Dict[str, str] = field(default_factory=dict)
+    seps: List[CompiledSep] = field(default_factory=list)
+    pacts: List[CompiledPact] = field(default_factory=list)
+    walls: List[CompiledWall] = field(default_factory=list)
+    stases: List[CompiledStasis] = field(default_factory=list)
+    passes: List[CompiledPass] = field(default_factory=list)
+    sways: List[CompiledSway] = field(default_factory=list)
+    probes: List[CompiledProbe] = field(default_factory=list)
+    # Additive v2.0 metadata (omitted from to_dict() when empty for v1.0 SHA-256 stability)
+    fields: List[Dict[str, Any]] = field(default_factory=list)
+    rhythms: List[Dict[str, Any]] = field(default_factory=list)
+    explores: List[Dict[str, Any]] = field(default_factory=list)
+    scenarios: List[Dict[str, Any]] = field(default_factory=list)
+    assimilations: List[Dict[str, Any]] = field(default_factory=list)
+    sensitivities: List[Dict[str, Any]] = field(default_factory=list)
+    settle_config: Optional[Dict[str, Any]] = None
+    pareto_points: Optional[int] = None
+    correlations: List[Dict[str, Any]] = field(default_factory=list)
+    bridges: List[Dict[str, Any]] = field(default_factory=list)
+
+    def slot_of(self, sep_name: str) -> int:
+        for s in self.seps:
+            if s.name == sep_name:
+                return s.slot
+        raise KeyError(f"Unknown Sep '{sep_name}' in compiled module '{self.realm_name}'.")
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "format": "SEPC_V1",
+            "realm_name": self.realm_name,
+            "source_file": self.source_file,
+            "source_sha256": self.source_sha256,
+            "metadata": dict(sorted(self.metadata.items())),
+            "seps": [s.to_dict() for s in self.seps],
+            "pacts": [p.to_dict() for p in self.pacts],
+            "walls": [w.to_dict() for w in self.walls],
+            "stases": [st.to_dict() for st in self.stases],
+            "passes": [ps.to_dict() for ps in self.passes],
+            "sways": [sw.to_dict() for sw in self.sways],
+            "probes": [pr.to_dict() for pr in self.probes],
+        }
+        has_v2_marker = bool(
+            self.explores
+            or self.scenarios
+            or self.assimilations
+            or self.sensitivities
+            or self.settle_config is not None
+            or self.pareto_points is not None
+            or self.correlations
+            or any(f.get("length_y") is not None for f in self.fields)
+            or any(r.get("lag_value") is not None for r in self.rhythms)
+        )
+        if has_v2_marker:
+            if self.fields:
+                out["fields"] = self.fields
+            if self.rhythms:
+                out["rhythms"] = self.rhythms
+            if self.bridges:
+                out["bridges"] = self.bridges
+        if self.explores:
+            out["explores"] = self.explores
+        if self.scenarios:
+            out["scenarios"] = self.scenarios
+        if self.assimilations:
+            out["assimilations"] = self.assimilations
+        if self.sensitivities:
+            out["sensitivities"] = self.sensitivities
+        if self.settle_config is not None:
+            out["settle_config"] = self.settle_config
+        if self.pareto_points is not None:
+            out["pareto_points"] = self.pareto_points
+        if self.correlations:
+            out["correlations"] = self.correlations
+        return out
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CompiledModule":
+        return cls(
+            realm_name=d["realm_name"],
+            source_file=d.get("source_file", "<sepc>"),
+            source_sha256=d["source_sha256"],
+            metadata=d.get("metadata", {}),
+            seps=[CompiledSep.from_dict(s) for s in d.get("seps", [])],
+            pacts=[CompiledPact.from_dict(p) for p in d.get("pacts", [])],
+            walls=[CompiledWall.from_dict(w) for w in d.get("walls", [])],
+            stases=[CompiledStasis.from_dict(st) for st in d.get("stases", [])],
+            passes=[CompiledPass.from_dict(ps) for ps in d.get("passes", [])],
+            sways=[CompiledSway.from_dict(sw) for sw in d.get("sways", [])],
+            probes=[CompiledProbe.from_dict(pr) for pr in d.get("probes", [])],
+            fields=d.get("fields", []),
+            rhythms=d.get("rhythms", []),
+            explores=d.get("explores", []),
+            scenarios=d.get("scenarios", []),
+            assimilations=d.get("assimilations", []),
+            sensitivities=d.get("sensitivities", []),
+            settle_config=d.get("settle_config"),
+            pareto_points=d.get("pareto_points"),
+            correlations=d.get("correlations", []),
+            bridges=d.get("bridges", []),
+        )
+
+    def to_bytes(self) -> bytes:
+        """Serialize into binary `.sepc` container: MAGIC(4) + VER(2) + SHA256(32) + LEN(4) + ZLIB_BODY."""
+        raw_json = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        compressed = zlib.compress(raw_json, level=6)
+        digest = hashlib.sha256(compressed).digest()
+        header = struct.pack(">4sBB32sI", SEPC_MAGIC, SEPC_VERSION_MAJOR, SEPC_VERSION_MINOR, digest, len(compressed))
+        return header + compressed
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "CompiledModule":
+        header_size = struct.calcsize(">4sBB32sI")
+        if len(data) < header_size:
+            raise ValueError("Invalid .sepc file: truncated binary header.")
+        magic, maj, min_, digest, length = struct.unpack(">4sBB32sI", data[:header_size])
+        if magic != SEPC_MAGIC:
+            raise ValueError(f"Invalid .sepc magic header: expected {SEPC_MAGIC!r}, got {magic!r}.")
+        if maj != SEPC_VERSION_MAJOR:
+            raise ValueError(f"Unsupported .sepc bytecode version {maj}.{min_}.")
+        body = data[header_size : header_size + length]
+        if len(body) != length or hashlib.sha256(body).digest() != digest:
+            raise ValueError("Corrupted .sepc bytecode file: SHA-256 checksum mismatch.")
+        raw_json = zlib.decompress(body).decode("utf-8")
+        return cls.from_dict(json.loads(raw_json))
+
+    def save(self, path: Path) -> None:
+        path.write_bytes(self.to_bytes())
+
+    @classmethod
+    def load(cls, path: Path) -> "CompiledModule":
+        return cls.from_bytes(path.read_bytes())
+
+
+def disassemble_chunk(chunk: BytecodeChunk, sep_names: List[str]) -> List[str]:
+    lines = [f"  chunk {chunk.name}:"]
+    for idx, ins in enumerate(chunk.instructions):
+        if ins.op == OpCode.PUSH_CONST:
+            val = chunk.constants[ins.arg]
+            lines.append(f"    {idx:03d}  PUSH_CONST  #{ins.arg}  ({val:g})")
+        elif ins.op == OpCode.LOAD_SEP:
+            sname = sep_names[ins.arg] if 0 <= ins.arg < len(sep_names) else f"slot_{ins.arg}"
+            lines.append(f"    {idx:03d}  LOAD_SEP    @{ins.arg}  ({sname})")
+        elif ins.op == OpCode.CALL_FN:
+            fname = BUILTIN_FN_NAMES.get(ins.arg, f"fn_{ins.arg}")
+            lines.append(f"    {idx:03d}  CALL_FN     {fname}")
+        else:
+            lines.append(f"    {idx:03d}  {ins.op.name}")
+    return lines
+
+
+def disassemble(module: CompiledModule) -> str:
+    """Return a clean human-readable SEPAS Native Bytecode disassembly listing."""
+    sep_names = [s.name for s in module.seps]
+    out: List[str] = [
+        f"; SEPAS Native Bytecode Disassembly (.sepc v{SEPC_VERSION_MAJOR}.{SEPC_VERSION_MINOR})",
+        f"; Realm:  {module.realm_name}",
+        f"; Source: {module.source_file}",
+        f"; SHA256: {module.source_sha256[:16]}...",
+        "",
+        ".seps",
+    ]
+    for s in module.seps:
+        out.append(f"  @{s.slot:02d}  {s.name:24s}  mode={s.mode:11s}  unit={s.unit_name}")
+
+    if module.pacts:
+        out.append("\n.pacts")
+        for p in module.pacts:
+            out.extend(disassemble_chunk(p.residual_chunk, sep_names))
+
+    if module.walls:
+        out.append("\n.walls")
+        for w in module.walls:
+            out.extend(disassemble_chunk(w.constraint_chunk, sep_names))
+
+    if module.sways:
+        out.append("\n.sways")
+        for sw in module.sways:
+            out.extend(disassemble_chunk(sw.source_chunk, sep_names))
+
+    if module.stases:
+        out.append("\n.stases")
+        for st in module.stases:
+            sname = sep_names[st.target_slot]
+            out.append(f"  STASIS @{st.target_slot:02d} ({sname}) goal={st.goal_kind} target_si={st.target_si} priority={st.priority}")
+
+    return "\n".join(out) + "\n"

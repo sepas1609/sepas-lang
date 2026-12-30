@@ -1,0 +1,212 @@
+"""Verification Fortress W1: Golden Determinism Vault, Receipts, Bijection & HashSeed Invariance."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from sepas.compiler import compile_sepas
+from sepas.formatter import format_source
+from sepas.ir import compile_to_pgir
+from sepas.lexer import GLYPH_ASCII, GLYPH_UNICODE, TokenKind
+from sepas.parser import parse_source
+from sepas.settler import Settler
+from sepas.testing.fixtures import FLAGSHIP_REALM_NAMES, get_repo_root, load_flagship_realm
+from sepas.testing.ledger import GOLDEN_SEAL_VAULT
+from sepas.verifier import create_experiment_receipt, verify_experiment_receipt
+
+REPO_ROOT = get_repo_root()
+EXAMPLES_DIR = REPO_ROOT / "examples"
+
+
+def _flip_hex_digit(hex_str: str) -> str:
+    first = "1" if hex_str[0] != "1" else "0"
+    return first + hex_str[1:]
+
+
+class TestFortressDeterminism(unittest.TestCase):
+    def test_golden_sepc_sha256_vault_8_flagships(self) -> None:
+        self.assertEqual(len(FLAGSHIP_REALM_NAMES), 8)
+        for fname in FLAGSHIP_REALM_NAMES:
+            rel_key = f"examples/{fname}"
+            self.assertIn(rel_key, GOLDEN_SEAL_VAULT)
+            expected = GOLDEN_SEAL_VAULT[rel_key]
+            _, src = load_flagship_realm(fname)
+
+            mod1, analysis1 = compile_sepas(src, filename=rel_key)
+            mod2, analysis2 = compile_sepas(src, filename=rel_key)
+            self.assertTrue(analysis1.ok, f"Compile 1 failed on {fname}")
+            self.assertTrue(analysis2.ok, f"Compile 2 failed on {fname}")
+            assert mod1 is not None and mod2 is not None
+
+            b1 = mod1.to_bytes()
+            b2 = mod2.to_bytes()
+            self.assertEqual(b1, b2, f"Non-deterministic .sepc bytes for {fname}")
+            self.assertEqual(len(b1), expected["bytes"], f"Byte size mismatch for {fname}")
+            self.assertEqual(
+                hashlib.sha256(b1).hexdigest(),
+                expected["sha256"],
+                f"Golden SHA-256 mismatch for {fname}",
+            )
+
+    def test_receipt_vault_and_tamper_detection(self) -> None:
+        data_src_dir = EXAMPLES_DIR / "data"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            if data_src_dir.is_dir():
+                shutil.copytree(data_src_dir, tmp_root / "data")
+
+            for fname in FLAGSHIP_REALM_NAMES:
+                rel_key = f"examples/{fname}"
+                _, src = load_flagship_realm(fname)
+                tmp_src = tmp_root / fname
+                tmp_src.write_text(src, encoding="utf-8")
+
+                pgir, analysis = compile_to_pgir(src, filename=str(tmp_src))
+                self.assertTrue(analysis.ok, f"PGIR compile failed for {fname}")
+                res = Settler(pgir).settle()
+                self.assertEqual(res.is_strained, GOLDEN_SEAL_VAULT[rel_key]["strained"], fname)
+
+                receipt = create_experiment_receipt(tmp_src, pgir, res, tol=1e-6, seed=0)
+                rec_path = tmp_root / f"{fname}.receipt.json"
+                rec_path.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
+
+                ok, errs = verify_experiment_receipt(rec_path)
+                self.assertTrue(ok, f"Receipt verification failed for {fname}: {errs}")
+                self.assertEqual(errs, [])
+
+                # Tamper 1: mutate source_sha256 -> MUST fail with SHA-256 mismatch
+                tampered_hash = dict(receipt)
+                tampered_hash["source_sha256"] = _flip_hex_digit(receipt["source_sha256"])
+                rec_path.write_text(json.dumps(tampered_hash, indent=2, sort_keys=True), encoding="utf-8")
+                ok_t1, errs_t1 = verify_experiment_receipt(rec_path)
+                self.assertFalse(ok_t1, f"Tampered source_sha256 passed unexpectedly for {fname}")
+                self.assertTrue(any("SHA-256" in e for e in errs_t1), errs_t1)
+
+                # Tamper 2: restore source_sha256, mutate settled values_si -> MUST fail with Output mismatch
+                tampered_out = json.loads(json.dumps(receipt))
+                first_key = sorted(tampered_out["outputs"]["values_si"].keys())[0]
+                tampered_out["outputs"]["values_si"][first_key] += 1.0
+                rec_path.write_text(json.dumps(tampered_out, indent=2, sort_keys=True), encoding="utf-8")
+                ok_t2, errs_t2 = verify_experiment_receipt(rec_path)
+                self.assertFalse(ok_t2, f"Tampered output passed unexpectedly for {fname}")
+                self.assertTrue(any("Output mismatch" in e for e in errs_t2), errs_t2)
+
+    def test_formatter_unicode_ascii_bijection(self) -> None:
+        # All 19 glyphs (16 v1.0 + 3 v2.0 Spectrum glyphs) must be strictly bijective
+        bijective_kinds = list(GLYPH_UNICODE.keys())
+        self.assertEqual(len(bijective_kinds), 19)
+
+        for kind in bijective_kinds:
+            u_sym = GLYPH_UNICODE[kind]
+            a_sym = GLYPH_ASCII[kind]
+            self.assertEqual(format_source(u_sym, mode="ascii").strip(), a_sym, f"u->a failed for {kind}")
+            self.assertEqual(format_source(a_sym, mode="unicode").strip(), u_sym, f"a->u failed for {kind}")
+            self.assertEqual(
+                format_source(format_source(u_sym, mode="ascii"), mode="unicode").strip(),
+                u_sym,
+                f"u->a->u failed for {kind}",
+            )
+            self.assertEqual(
+                format_source(format_source(a_sym, mode="unicode"), mode="ascii").strip(),
+                a_sym,
+                f"a->u->a failed for {kind}",
+            )
+
+        # Verify FIELD unicode -> ascii -> unicode conversion works cleanly
+        self.assertEqual(format_source("◫", mode="ascii").strip(), "##")
+        self.assertEqual(format_source("##", mode="unicode").strip(), "◫")
+
+        # Round-trip all 8 flagship realms including 07 (which uses FIELD)
+        rt_names = list(FLAGSHIP_REALM_NAMES)
+        for fname in rt_names:
+            _, src = load_flagship_realm(fname)
+            asc = format_source(src, mode="ascii")
+            back_uni = format_source(asc, mode="unicode")
+
+            p_orig, d_orig = parse_source(src, fname)
+            p_back, d_back = parse_source(back_uni, fname)
+            self.assertFalse(d_orig.has_errors, fname)
+            self.assertFalse(d_back.has_errors, fname)
+
+            r_o, r_b = p_orig.realms[0], p_back.realms[0]
+            self.assertEqual([s.name for s in r_o.seps], [s.name for s in r_b.seps], fname)
+            self.assertEqual(len(r_o.sways), len(r_b.sways), fname)
+            self.assertEqual(len(r_o.pacts), len(r_b.pacts), fname)
+            self.assertEqual(len(r_o.walls), len(r_b.walls), fname)
+            self.assertEqual(len(r_o.stases), len(r_b.stases), fname)
+
+            pgir_o, _ = compile_to_pgir(src, filename=str(EXAMPLES_DIR / fname))
+            pgir_b, _ = compile_to_pgir(back_uni, filename=str(EXAMPLES_DIR / fname))
+            res_o = Settler(pgir_o).settle()
+            res_b = Settler(pgir_b).settle()
+            self.assertEqual(res_o.is_strained, res_b.is_strained, fname)
+            for k, v in res_o.values_si.items():
+                self.assertAlmostEqual(res_b.values_si[k], v, places=9, msg=f"{fname}:{k}")
+
+    def test_pythonhashseed_insensitivity(self) -> None:
+        script = """
+import hashlib, importlib.machinery, importlib.util, json
+from pathlib import Path
+
+bp = Path("bin/sepas-boot").resolve()
+spec = importlib.util.spec_from_file_location(
+    "sepas_boot",
+    str(bp),
+    loader=importlib.machinery.SourceFileLoader("sepas_boot", str(bp)),
+)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+from sepas.compiler import compile_sepas
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+
+out = {}
+for fname in ("01_lunar_greenhouse.sepas", "04_orbital_swarm_thermal.sepas"):
+    rel = f"examples/{fname}"
+    src = Path(rel).read_text(encoding="utf-8")
+    cmod, _ = compile_sepas(src, filename=rel)
+    pgir, _ = compile_to_pgir(src, filename=rel)
+    res = Settler(pgir).settle()
+    out[fname] = {
+        "sepc_sha256": hashlib.sha256(cmod.to_bytes()).hexdigest(),
+        "settler": res.to_dict(),
+    }
+print(json.dumps(out, sort_keys=True))
+"""
+        payloads = []
+        for hseed in ("0", "1"):
+            env = dict(os.environ)
+            env["PYTHONHASHSEED"] = hseed
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payloads.append(proc.stdout.strip())
+
+        self.assertEqual(payloads[0], payloads[1])
+        parsed = json.loads(payloads[0])
+        self.assertEqual(
+            parsed["01_lunar_greenhouse.sepas"]["sepc_sha256"],
+            GOLDEN_SEAL_VAULT["examples/01_lunar_greenhouse.sepas"]["sha256"],
+        )
+        self.assertEqual(
+            parsed["04_orbital_swarm_thermal.sepas"]["sepc_sha256"],
+            GOLDEN_SEAL_VAULT["examples/04_orbital_swarm_thermal.sepas"]["sha256"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

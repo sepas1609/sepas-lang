@@ -1,0 +1,37 @@
+-- Flagship Realm 03: Martian Sabatier ISRU Propellant Plant (Stoichiometry + Mass Conservation)
+REALM   Martian_Sabatier_ISRU
+  DOMAIN      astro-isru
+  PROFILE     SEPAX
+  AUTHOR      SEPAS Planetary ISRU Group
+  DRAW FROM   std/astro
+
+  ◎ H2_Feed_Rate        in moles per second   tunable 0.2 to 4.0
+  ◎ CO2_Feed_Rate       in moles per second   derived
+  ◎ CH4_Output_Rate     in moles per second   derived
+  ◎ H2O_Output_Rate     in moles per second   derived
+  ◎ Reactor_Power       in watts              derived
+  ◎ Specific_Power      in joules per mole    fixed 180.0
+  ◎ Reactor_Temp        in kelvin             tunable 500 to 700
+
+  CONSERVE
+    REACTION   CO2 + 4 H2   ⇄   CH4 + 2 H2O   rate CH4_Output_Rate
+
+  PACT
+    CO2_Feed_Rate     ≡   H2_Feed_Rate / 4.0
+    CH4_Output_Rate   ≡   CO2_Feed_Rate
+    H2O_Output_Rate   ≡   2.0 * CO2_Feed_Rate
+    Reactor_Power     ≡   H2_Feed_Rate * Specific_Power
+
+  WALL
+    ⊘ Reactor_Power above 600 watts       because kilopower_bus_cap
+    ⊘ Reactor_Temp above 680 kelvin       because catalyst_sintering_limit
+    ⊘ Reactor_Temp below 520 kelvin       because reaction_extinction_limit
+
+  STASIS
+    ✦ CH4_Output_Rate   maximized              primary
+    ✦ Reactor_Temp      held near 600 kelvin   secondary
+
+  PROBE Full_Throttle_Check
+    WHAT IF Reactor_Temp is 620 kelvin
+    EXPECT CH4_Output_Rate above 0.5 moles per second
+    EXPECT no wall violated

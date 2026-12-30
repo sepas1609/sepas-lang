@@ -1,0 +1,5 @@
+"""SEPAS: Self-Equilibrating Phenomenon Articulation System (v2.0 "Spectrum")."""
+
+__version__ = "2.0.0"
+__codename__ = "Spectrum"
+__all__ = ["__version__", "__codename__"]

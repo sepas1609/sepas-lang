@@ -1,0 +1,128 @@
+"""Equilibrator Vitals Telemetry, Binding-Needle Verdict & Digest Round-Trip Tests."""
+
+from __future__ import annotations
+
+import json
+import unittest
+
+from sepas.core import (
+    EquilibratorVitals,
+    TOLERANCE_PROFILES,
+    parse_sepas_expr,
+    solve_augmented_lagrangian,
+)
+
+
+class TestCoreVitals(unittest.TestCase):
+    def test_vitals_structure_on_converged_and_strained_settles(self) -> None:
+        # Converged constrained settle
+        res, info = solve_augmented_lagrangian(
+            lambda x: (x[0] - 5.0) ** 2 + (x[1] - 5.0) ** 2,
+            [0.0, 0.0],
+            [(0.0, 10.0), (0.0, 10.0)],
+            ineq_constraints=[lambda x: 6.0 - x[0] - x[1]],
+            profile="balanced",
+            seed=3,
+        )
+        self.assertTrue(res.success)
+        vitals = info["vitals"]
+        self.assertIsInstance(vitals, EquilibratorVitals)
+        self.assertTrue(vitals.converged)
+        self.assertFalse(vitals.strained)
+        self.assertGreaterEqual(vitals.outer_iterations, 1)
+        self.assertGreaterEqual(vitals.inner_iterations, 1)
+        self.assertEqual(len(vitals.primal_feasibility_history), vitals.outer_iterations)
+        self.assertEqual(len(vitals.dual_stationarity_history), vitals.outer_iterations)
+        self.assertEqual(len(vitals.complementarity_history), vitals.outer_iterations)
+        self.assertEqual(len(vitals.penalty_trajectory), vitals.outer_iterations)
+        self.assertIn("evals", vitals.line_search_stats)
+        self.assertIn(vitals.binding_needle, ("primal_feasibility", "dual_stationarity", "complementarity"))
+
+        # Strained settle
+        s_res, s_info = solve_augmented_lagrangian(
+            lambda x: x[0] ** 2,
+            [5.0],
+            [(0.0, 20.0)],
+            ineq_constraints=[lambda x: x[0] - 12.0, lambda x: 3.0 - x[0]],
+            profile="strict",
+            constraint_labels=["lower_wall", "upper_wall"],
+        )
+        self.assertFalse(s_res.success)
+        sv = s_info["vitals"]
+        self.assertTrue(sv.strained)
+        self.assertGreaterEqual(len(sv.conflict_set), 1)
+        self.assertEqual(sv.binding_needle, "primal_feasibility")
+
+    def test_binding_needle_tracks_slowest_criterion(self) -> None:
+        # Unconstrained quadratic -> dual_stationarity
+        _, u_info = solve_augmented_lagrangian(
+            lambda x: (x[0] - 2.0) ** 2,
+            [-3.0],
+            [(-10.0, 10.0)],
+            profile="balanced",
+        )
+        self.assertEqual(u_info["binding_needle"], "dual_stationarity")
+
+        # Tight equality constraint -> primal_feasibility or dual_stationarity reported
+        _, eq_info = solve_augmented_lagrangian(
+            lambda x: (x[0] - 1.0) ** 2 + (x[1] - 1.0) ** 2,
+            [0.0, 0.0],
+            [(-5.0, 5.0), (-5.0, 5.0)],
+            eq_constraints=[lambda x: x[0] * x[0] + x[1] - 2.0],
+            profile="strict",
+        )
+        self.assertIn(eq_info["binding_needle"], ("primal_feasibility", "dual_stationarity", "complementarity"))
+
+    def test_human_formatting_pure_sepas_terminology(self) -> None:
+        _, info = solve_augmented_lagrangian(
+            lambda x: (x[0] - 1e-6) ** 2 + (x[1] - 1e6) ** 2,
+            [1e-6, 1e6],
+            [(0.0, 1e-4), (0.0, 1e7)],
+            unit_scales=[1e-6, 1e6],
+            profile="balanced",
+        )
+        vitals: EquilibratorVitals = info["vitals"]
+        vitals.basin_report = {"note": "unique-within-tolerance", "runner_up_gap": 0.0}
+        vitals.mc_error_estimates = {"output": 0.0012}
+        text = vitals.format_human()
+        self.assertIn("Equilibrator Vitals", text)
+        self.assertIn("Binding Needle", text)
+        self.assertIn("Primal Feasibility", text)
+        self.assertIn("Dual Stationarity", text)
+        self.assertIn("Complementarity", text)
+        self.assertIn("Conditioning", text)
+        self.assertIn("Vitals Digest", text)
+        for forbidden in ("scipy", "numpy", "sympy", "SLSQP"):
+            self.assertNotIn(forbidden.lower(), text.lower())
+
+    def test_digest_roundtrip_and_mutation_sensitivity(self) -> None:
+        _, info = solve_augmented_lagrangian(
+            lambda x: (x[0] - 2.0) ** 2,
+            [0.0],
+            [(0.0, 5.0)],
+            profile="fast",
+        )
+        v: EquilibratorVitals = info["vitals"]
+        d1 = v.digest()
+        self.assertEqual(len(d1), 64)
+        self.assertTrue(all(ch in "0123456789abcdef" for ch in d1))
+        # JSON round-trip of canonical dict produces identical digest
+        round_tripped = json.loads(json.dumps(v.to_dict(), sort_keys=True))
+        v2 = EquilibratorVitals(**round_tripped)
+        self.assertEqual(v2.digest(), d1)
+
+        # Single-field mutation changes digest
+        v2.seed = 999
+        self.assertNotEqual(v2.digest(), d1)
+
+    def test_tolerance_profiles_and_symbolic_variables(self) -> None:
+        self.assertEqual(set(TOLERANCE_PROFILES.keys()), {"strict", "balanced", "fast"})
+        self.assertLess(TOLERANCE_PROFILES["strict"]["feas_tol"], TOLERANCE_PROFILES["balanced"]["feas_tol"])
+        self.assertLess(TOLERANCE_PROFILES["balanced"]["feas_tol"], TOLERANCE_PROFILES["fast"]["feas_tol"])
+
+        expr = parse_sepas_expr("z_alpha * sin(x_beta) + y_gamma^2")
+        self.assertEqual(expr.variables(), ["x_beta", "y_gamma", "z_alpha"])
+
+
+if __name__ == "__main__":
+    unittest.main()

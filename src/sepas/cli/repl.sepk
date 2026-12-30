@@ -1,0 +1,114 @@
+"""SEPAS Interactive Equilibrium Laboratory (REPL)."""
+
+from __future__ import annotations
+
+import sys
+from typing import List, TextIO
+
+from sepas.ir import compile_to_pgir
+from sepas.settler import Settler
+from sepas.verifier import generate_strain_report
+
+
+class SepasRepl:
+    """Interactive live equilibrium laboratory: add Seps/Pacts/Walls/Stases and re-settle live."""
+
+    def __init__(self, realm_name: str = "Interactive_Lab") -> None:
+        self.realm_name = realm_name
+        self.seps: List[str] = []
+        self.sways: List[str] = []
+        self.pacts: List[str] = []
+        self.walls: List[str] = []
+        self.stases: List[str] = []
+
+    def build_source(self) -> str:
+        lines = [f"REALM {self.realm_name}"]
+        for s in self.seps:
+            lines.append(f"  {s}")
+        if self.sways:
+            lines.append("  SWAY")
+            lines.extend(f"    {x}" for x in self.sways)
+        if self.pacts:
+            lines.append("  PACT")
+            lines.extend(f"    {x}" for x in self.pacts)
+        if self.walls:
+            lines.append("  WALL")
+            lines.extend(f"    {x}" for x in self.walls)
+        if self.stases:
+            lines.append("  STASIS")
+            lines.extend(f"    {x}" for x in self.stases)
+        return "\n".join(lines) + "\n"
+
+    def execute_line(self, line: str) -> str:
+        cmd = line.strip()
+        if not cmd:
+            return ""
+        if cmd in {":help", "help"}:
+            return (
+                "SEPAS REPL Commands:\n"
+                "  ◎ <sep decl>       Add a Sep (or @ / SEP)\n"
+                "  pact <expr ≡ expr> Add a Pact\n"
+                "  sway <a ↗ b>       Add a Sway\n"
+                "  wall <⊘ cond>      Add a Wall\n"
+                "  stasis <✦ goal>    Add a Stasis goal\n"
+                "  :settle            Resolve equilibrium now\n"
+                "  :show              Print current REALM source\n"
+                "  :clear             Reset the laboratory\n"
+                "  :quit              Exit REPL"
+            )
+        if cmd == ":show":
+            return self.build_source().rstrip()
+        if cmd == ":clear":
+            self.seps.clear()
+            self.sways.clear()
+            self.pacts.clear()
+            self.walls.clear()
+            self.stases.clear()
+            return "Laboratory cleared."
+        if cmd == ":settle":
+            return self._settle_summary()
+
+        if cmd.startswith(("◎", "@", "SEP ")):
+            self.seps.append(cmd)
+        elif cmd.lower().startswith("pact "):
+            self.pacts.append(cmd[5:].strip())
+        elif cmd.lower().startswith("sway "):
+            self.sways.append(cmd[5:].strip())
+        elif cmd.lower().startswith("wall "):
+            body = cmd[5:].strip()
+            if not body.startswith(("⊘", "!!")):
+                body = f"⊘ {body}"
+            self.walls.append(body)
+        elif cmd.lower().startswith("stasis "):
+            body = cmd[7:].strip()
+            if not body.startswith(("✦", "**")):
+                body = f"✦ {body}"
+            self.stases.append(body)
+        else:
+            return "Unrecognized REPL line. Type ':help' for commands."
+
+        return self._settle_summary()
+
+    def _settle_summary(self) -> str:
+        src = self.build_source()
+        pgir, analysis = compile_to_pgir(src, "<repl>")
+        if not analysis.ok:
+            return analysis.diagnostics.format_all(src)
+        res = Settler(pgir).settle()
+        if res.is_strained:
+            return generate_strain_report(pgir, res).format_terminal()
+        lines = [f"[STASIS] {pgir.name}:"]
+        for k in pgir.sep_order():
+            lines.append(f"  ◎ {k:20s} = {res.values_display[k]:.4g} {res.units[k]}")
+        return "\n".join(lines)
+
+    def run(self, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> None:
+        stdout.write("SEPAS v1.0 Interactive Equilibrium Laboratory (type ':help' or ':quit')\n")
+        stdout.flush()
+        for raw in stdin:
+            if raw.strip() in {":quit", ":exit", "quit", "exit"}:
+                break
+            out = self.execute_line(raw)
+            if out:
+                stdout.write(out + "\n")
+                stdout.flush()

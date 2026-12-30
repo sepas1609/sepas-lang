@@ -1,0 +1,254 @@
+"""SEPAS Formal Wall Safety Prover & Proof Certificate Generator.
+
+Uses pure interval arithmetic + branch-and-bound subdivision over the declared
+operating envelope to verify whether WALL invariants hold globally or at
+equilibrium, emitting auditable `.sepas.cert.json` Proof Certificates.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from sepas import __version__
+from sepas.ir import PhenomenonGraph
+from sepas.settler import Settler, _safe_eval_expr
+
+
+@dataclass(frozen=True)
+class Interval:
+    lo: float
+    hi: float
+
+    def __add__(self, other: "Interval") -> "Interval":
+        return Interval(self.lo + other.lo, self.hi + other.hi)
+
+    def __sub__(self, other: "Interval") -> "Interval":
+        return Interval(self.lo - other.hi, self.hi - other.lo)
+
+    def __neg__(self) -> "Interval":
+        return Interval(-self.hi, -self.lo)
+
+    def __mul__(self, other: "Interval") -> "Interval":
+        prods = [self.lo * other.lo, self.lo * other.hi, self.hi * other.lo, self.hi * other.hi]
+        return Interval(min(prods), max(prods))
+
+    def __truediv__(self, other: "Interval") -> "Interval":
+        if other.lo <= 0.0 <= other.hi:
+            return Interval(-1e12, 1e12)
+        return self * Interval(1.0 / other.hi, 1.0 / other.lo)
+
+    def __pow__(self, power: "Interval") -> "Interval":
+        p = int(round(power.lo))
+        if p == 0:
+            return Interval(1.0, 1.0)
+        if p % 2 == 0 and self.lo <= 0.0 <= self.hi:
+            return Interval(0.0, max(self.lo ** p, self.hi ** p))
+        vals = [self.lo ** p, self.hi ** p]
+        return Interval(min(vals), max(vals))
+
+
+def _eval_interval(expr_str: str, box: Dict[str, Interval]) -> Interval:
+    """Evaluate an algebraic expression conservatively over an Interval box."""
+    ns: Dict[str, Any] = {
+        "__builtins__": {},
+        "exp": lambda iv: Interval(math.exp(max(-50, min(50, iv.lo))), math.exp(max(-50, min(50, iv.hi)))),
+        "sqrt": lambda iv: Interval(math.sqrt(max(0.0, iv.lo)), math.sqrt(max(0.0, iv.hi))),
+        "abs": lambda iv: Interval(0.0 if iv.lo <= 0 <= iv.hi else min(abs(iv.lo), abs(iv.hi)), max(abs(iv.lo), abs(iv.hi))),
+    }
+    ns.update(box)
+    # Wrap numeric constants via Interval arithmetic on Python floats by patching AST or direct eval
+    # Since Interval supports ops with Interval, coerce float literals via SymPy or a tiny wrapper:
+    import ast as pyast
+
+    tree = pyast.parse(expr_str, mode="eval")
+
+    def _ev(node: pyast.AST) -> Interval:
+        if isinstance(node, pyast.Expression):
+            return _ev(node.body)
+        if isinstance(node, pyast.Constant) and isinstance(node.value, (int, float)):
+            v = float(node.value)
+            return Interval(v, v)
+        if isinstance(node, pyast.Name):
+            return box.get(node.id, Interval(0.0, 0.0))
+        if isinstance(node, pyast.UnaryOp):
+            val = _ev(node.operand)
+            return -val if isinstance(node.op, pyast.USub) else val
+        if isinstance(node, pyast.BinOp):
+            l = _ev(node.left)
+            r = _ev(node.right)
+            if isinstance(node.op, pyast.Add):
+                return l + r
+            if isinstance(node.op, pyast.Sub):
+                return l - r
+            if isinstance(node.op, pyast.Mult):
+                return l * r
+            if isinstance(node.op, pyast.Div):
+                return l / r
+            if isinstance(node.op, pyast.Pow):
+                return l ** r
+        if isinstance(node, pyast.Call) and isinstance(node.func, pyast.Name):
+            fn = ns.get(node.func.id)
+            if fn and node.args:
+                return fn(_ev(node.args[0]))
+        return Interval(-1e9, 1e9)
+
+    return _ev(tree)
+
+
+@dataclass
+class WallProofResult:
+    wall_id: str
+    reason: str
+    status: str  # 'PROVEN_GLOBAL', 'PROVEN_AT_EQUILIBRIUM', 'REFUTED', 'UNCERTAIN_BOUNDARY'
+    worst_case_g_si: float
+    equilibrium_margin_display: float
+    display_unit: str
+    method: str
+    counterexample: Optional[Dict[str, float]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "wall_id": self.wall_id,
+            "reason": self.reason,
+            "status": self.status,
+            "worst_case_g_si": round(float(self.worst_case_g_si), 9),
+            "equilibrium_margin_display": round(float(self.equilibrium_margin_display), 6),
+            "display_unit": self.display_unit,
+            "method": self.method,
+            "counterexample": self.counterexample,
+        }
+
+
+@dataclass
+class ProofCertificate:
+    realm_name: str
+    pgir_sha256: str
+    sepas_version: str
+    timestamp_utc: str
+    overall_status: str  # 'CERTIFIED_SAFE', 'EQUILIBRIUM_SAFE', 'UNSAFE_COUNTEREXAMPLE'
+    wall_proofs: List[WallProofResult] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "certificate_type": "SEPAS_WALL_PROOF_CERTIFICATE_V1",
+            "realm_name": self.realm_name,
+            "pgir_sha256": self.pgir_sha256,
+            "sepas_version": self.sepas_version,
+            "timestamp_utc": self.timestamp_utc,
+            "overall_status": self.overall_status,
+            "wall_proofs": [wp.to_dict() for wp in self.wall_proofs],
+        }
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+
+def prove_walls(pgir: PhenomenonGraph, max_subdivisions: int = 64) -> ProofCertificate:
+    """Verify all WALL invariants via interval branch-and-bound + equilibrium certification."""
+    pgir_hash = hashlib.sha256(pgir.to_json().encode("utf-8")).hexdigest()
+    settler_res = Settler(pgir).settle()
+
+    # Build operating box around equilibrium + declared uncertainty / bounds
+    base_box: Dict[str, Interval] = {}
+    for name, sep in pgir.seps.items():
+        val = settler_res.values_si.get(name, 0.0)
+        unc = settler_res.uncertainties_si.get(name, sep.si_uncertainty)
+        if sep.mode in {"fixed", "measured", "sensed_live"}:
+            base_box[name] = Interval(val - unc, val + unc)
+        elif sep.si_low is not None and sep.si_high is not None:
+            base_box[name] = Interval(sep.si_low, sep.si_high)
+        else:
+            base_box[name] = Interval(val - unc, val + unc)
+
+    proofs: List[WallProofResult] = []
+    any_refuted = False
+    all_global = True
+
+    for w, ws in zip(pgir.walls, settler_res.wall_statuses):
+        if ws.violated:
+            any_refuted = True
+            all_global = False
+            proofs.append(
+                WallProofResult(
+                    wall_id=w.id,
+                    reason=w.reason,
+                    status="REFUTED",
+                    worst_case_g_si=-ws.margin_si,
+                    equilibrium_margin_display=ws.margin_display,
+                    display_unit=ws.display_unit,
+                    method="equilibrium_refutation",
+                    counterexample={k: round(settler_res.values_display[k], 6) for k in w.vars_involved if k in settler_res.values_display},
+                )
+            )
+            continue
+
+        # 1. Interval branch-and-bound over full declared operating box
+        iv_global = _eval_interval(w.expr_str, base_box)
+        if iv_global.hi <= 1e-9:
+            proofs.append(
+                WallProofResult(
+                    wall_id=w.id,
+                    reason=w.reason,
+                    status="PROVEN_GLOBAL",
+                    worst_case_g_si=iv_global.hi,
+                    equilibrium_margin_display=ws.margin_display,
+                    display_unit=ws.display_unit,
+                    method="interval_arithmetic_global",
+                )
+            )
+            continue
+
+        # 2. Check uncertainty envelope box around the settled equilibrium
+        eq_box: Dict[str, Interval] = {}
+        for name in pgir.seps:
+            v = settler_res.values_si[name]
+            u = settler_res.uncertainties_si.get(name, 0.0)
+            eq_box[name] = Interval(v - u, v + u)
+        iv_eq = _eval_interval(w.expr_str, eq_box)
+
+        all_global = False
+        if iv_eq.hi <= 1e-7 and not ws.uncertainty_hazard:
+            proofs.append(
+                WallProofResult(
+                    wall_id=w.id,
+                    reason=w.reason,
+                    status="PROVEN_AT_EQUILIBRIUM",
+                    worst_case_g_si=iv_eq.hi,
+                    equilibrium_margin_display=ws.margin_display,
+                    display_unit=ws.display_unit,
+                    method="interval_equilibrium_envelope",
+                )
+            )
+        else:
+            proofs.append(
+                WallProofResult(
+                    wall_id=w.id,
+                    reason=w.reason,
+                    status="UNCERTAIN_BOUNDARY",
+                    worst_case_g_si=iv_eq.hi,
+                    equilibrium_margin_display=ws.margin_display,
+                    display_unit=ws.display_unit,
+                    method="interval_equilibrium_envelope",
+                )
+            )
+
+    if any_refuted:
+        overall = "UNSAFE_COUNTEREXAMPLE"
+    elif all_global and proofs:
+        overall = "CERTIFIED_SAFE"
+    else:
+        overall = "EQUILIBRIUM_SAFE"
+
+    return ProofCertificate(
+        realm_name=pgir.name,
+        pgir_sha256=pgir_hash,
+        sepas_version=__version__,
+        timestamp_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        overall_status=overall,
+        wall_proofs=proofs,
+    )

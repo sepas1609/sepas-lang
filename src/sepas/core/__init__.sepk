@@ -1,0 +1,77 @@
+"""SEPAS Self-Contained Core Mathematical & Equilibrium Kernel (Zero External Dependencies)."""
+
+from __future__ import annotations
+
+from sepas.core.algebra import (
+    AdjacencyGraph,
+    SparseCSR,
+    build_sparsity_graph,
+    cholesky_factor,
+    clamp,
+    dot,
+    guarded_linear_solve,
+    norm2,
+    norm_inf,
+    project_box,
+    quantile_linear,
+    sparse_cg_solve,
+    sparse_matvec,
+)
+from sepas.core.basins import multistart_settle
+from sepas.core.fields import (
+    assemble_sparse_field_system,
+    build_field_mesh,
+    solve_dense_field_reference,
+    solve_sparse_field,
+    sparse_field_grad,
+)
+from sepas.core.relax import (
+    RelaxResult,
+    sepas_minimize_bounded,
+    sepas_minimize_constrained,
+    solve_augmented_lagrangian,
+)
+from sepas.core.symbolic import SepasSymExpr, SepasSymMatrix, parse_sepas_expr
+from sepas.core.trajectory import integrate_trajectory
+from sepas.core.veils import inv_normal_cdf, propagate_uncertainty
+from sepas.core.vitals import TOLERANCE_PROFILES, EquilibratorVitals, parallel_settle
+from sepas.core.warmstart import WarmStartCache, compute_pulse_diff
+
+__all__ = [
+    # Frozen v1.0 public API
+    "RelaxResult",
+    "SepasSymExpr",
+    "SepasSymMatrix",
+    "parse_sepas_expr",
+    "quantile_linear",
+    "sepas_minimize_bounded",
+    "sepas_minimize_constrained",
+    # Additive v2.0 Equilibrator Core API (N1-N10)
+    "AdjacencyGraph",
+    "EquilibratorVitals",
+    "SparseCSR",
+    "TOLERANCE_PROFILES",
+    "WarmStartCache",
+    "assemble_sparse_field_system",
+    "build_field_mesh",
+    "build_sparsity_graph",
+    "cholesky_factor",
+    "clamp",
+    "compute_pulse_diff",
+    "dot",
+    "guarded_linear_solve",
+    "integrate_trajectory",
+    "inv_normal_cdf",
+    "multistart_settle",
+    "norm2",
+    "norm_inf",
+    "parallel_settle",
+    "project_box",
+    "propagate_uncertainty",
+    "solve_augmented_lagrangian",
+    "solve_dense_field_reference",
+    "solve_sparse_field",
+    "sparse_cg_solve",
+    "sparse_field_grad",
+    "sparse_matvec",
+]

@@ -1,0 +1,20 @@
+-- Example 16: Pareto Cascade Multi-Objective Frontier (A9)
+REALM   Pareto_Cascade_Capture
+  DOMAIN   process-optimization
+  PROFILE  SEPAS
+
+  ◎ Energy_Input      in watts            tunable 100 to 600 starting at 300
+  ◎ Capture_Yield     in watts            derived
+  ◎ Loss_Power        in watts            derived
+
+  PACT
+    Capture_Yield  ≡  Energy_Input * 0.72
+    Loss_Power     ≡  Energy_Input * 0.28
+
+  WALL
+    ⊘ Loss_Power above 180 watts  because reject_heat_ceiling
+
+  STASIS
+    ✦ Loss_Power     minimized  primary   weight 0.6
+    ✦ Capture_Yield  maximized  secondary weight 0.4
+    PARETO frontier on 12 points

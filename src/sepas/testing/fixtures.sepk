@@ -1,0 +1,382 @@
+"""SEPAS Shared Verification Fixtures & Co-Presence Permuter."""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+from typing import List, Tuple
+
+FLAGSHIP_REALM_NAMES: Tuple[str, ...] = (
+    "01_lunar_greenhouse.sepas",
+    "02_cell_free_insulin.sepas",
+    "03_martian_sabatier_isru.sepas",
+    "04_orbital_swarm_thermal.sepas",
+    "05_direct_air_capture.sepas",
+    "06_bioelectronic_prosthetic.sepas",
+    "07_microfluidic_blood_filter.sepas",
+    "08_strain_conflict_demo.sepas",
+)
+
+
+def get_repo_root() -> Path:
+    """Resolve the `sepas-lang/` repository root relative to this module."""
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "bin" / "sepas-boot").is_file() and (parent / "src" / "sepas").is_dir():
+            return parent
+    return Path.cwd()
+
+
+def load_flagship_realm(name: str) -> Tuple[Path, str]:
+    """Load one of the 8 canonical flagship `.sepas` files from `examples/`."""
+    root = get_repo_root()
+    p = root / "examples" / name
+    return p, p.read_text(encoding="utf-8")
+
+
+def minimal_valid_realm(name: str = "Minimal_Realm", unicode_mode: bool = True) -> str:
+    """Return a clean, minimal valid realm in canonical Unicode or ASCII style."""
+    if unicode_mode:
+        return (
+            f"REALM {name}\n"
+            "  DOMAIN general-science\n"
+            "  PROFILE SEPAS\n"
+            "\n"
+            "  ◎ Supply in watts fixed 100.0\n"
+            "  ◎ Drive  in watts tunable 10.0 to 90.0\n"
+            "  ◎ Total  in watts derived\n"
+            "\n"
+            "  PACT\n"
+            "    Total ≡ Supply + Drive\n"
+            "\n"
+            "  WALL\n"
+            "    ⊘ Total above 180.0 watts because bus_limit\n"
+            "\n"
+            "  STASIS\n"
+            "    ✦ Total held near 150.0 watts primary\n"
+        )
+    return (
+        f"REALM {name}\n"
+        "  DOMAIN general-science\n"
+        "  PROFILE SEPAS\n"
+        "\n"
+        "  @ Supply in watts fixed 100.0\n"
+        "  @ Drive  in watts tunable 10.0 to 90.0\n"
+        "  @ Total  in watts derived\n"
+        "\n"
+        "  PACT\n"
+        "    Total === Supply + Drive\n"
+        "\n"
+        "  WALL\n"
+        "    !! Total above 180.0 watts because bus_limit\n"
+        "\n"
+        "  STASIS\n"
+        "    ** Total held near 150.0 watts primary\n"
+    )
+
+
+def overconstrained_realm() -> str:
+    """Return an infeasible realm whose WALLs conflict (expected: is_strained=True)."""
+    return (
+        "REALM Overconstrained_Fixture\n"
+        "  DOMAIN thermal-control\n"
+        "  PROFILE SEPAX\n"
+        "\n"
+        "  ◎ Base_Load in watts fixed 200.0\n"
+        "  ◎ Cooler    in watts tunable 0.0 to 60.0\n"
+        "  ◎ Net_Heat  in watts derived\n"
+        "\n"
+        "  PACT\n"
+        "    Net_Heat ≡ Base_Load - Cooler\n"
+        "\n"
+        "  WALL\n"
+        "    ⊘ Net_Heat above 100.0 watts because overtemp_limit\n"
+        "    ⊘ Cooler above 60.0 watts because breaker_limit\n"
+        "\n"
+        "  STASIS\n"
+        "    ✦ Net_Heat minimized primary\n"
+    )
+
+
+def unit_mismatch_realm() -> str:
+    """Return a realm combining incompatible physical dimensions (expected: SEP205/SEP207)."""
+    return (
+        "REALM Unit_Mismatch_Fixture\n"
+        "  DOMAIN physics\n"
+        "  PROFILE SEPAS\n"
+        "\n"
+        "  ◎ Power_In in watts fixed 50.0\n"
+        "  ◎ Temp_In  in kelvin fixed 300.0\n"
+        "  ◎ Broken   in watts derived\n"
+        "\n"
+        "  PACT\n"
+        "    Broken ≡ Power_In + Temp_In\n"
+    )
+
+
+def frame_mismatch_realm() -> str:
+    """Return a realm combining Seps in distinct coordinate frames without a transform (expected: SEP204)."""
+    return (
+        "REALM Frame_Mismatch_Fixture\n"
+        "  DOMAIN astro-guidance\n"
+        "  PROFILE SEPAX\n"
+        "\n"
+        "  ◎ Vel_Body    in meters per second in frame Body    fixed 12.0\n"
+        "  ◎ Vel_Orbital in meters per second in frame Orbital fixed 8.0\n"
+        "  ◎ Vel_Sum     in meters per second in frame Body    derived\n"
+        "\n"
+        "  PACT\n"
+        "    Vel_Sum ≡ Vel_Body + Vel_Orbital\n"
+    )
+
+
+def degenerate_bounds_realm() -> str:
+    """Return a valid realm with a zero-width tunable interval (`tunable 50 to 50`)."""
+    return (
+        "REALM Degenerate_Bounds_Fixture\n"
+        "  DOMAIN general-science\n"
+        "  PROFILE SEPAS\n"
+        "\n"
+        "  ◎ Locked_Valve in percent tunable 50.0 to 50.0\n"
+        "  ◎ Aux_Pump     in watts   tunable 10.0 to 80.0\n"
+        "  ◎ Output_Flow  in watts   derived\n"
+        "\n"
+        "  PACT\n"
+        "    Output_Flow ≡ Aux_Pump + Locked_Valve * 1.0 watts\n"
+        "\n"
+        "  WALL\n"
+        "    ⊘ Output_Flow above 120.0 watts because pipe_burst\n"
+        "\n"
+        "  STASIS\n"
+        "    ✦ Output_Flow held near 90.0 watts primary\n"
+    )
+
+
+def magnitude_extreme_realm() -> str:
+    """Return a multi-scale realm spanning nanometers (1e-9 m) to kilometers (1e3 m) and 1e9 ratios."""
+    return (
+        "REALM Magnitude_Extreme_Fixture\n"
+        "  DOMAIN photonics\n"
+        "  PROFILE SEPAX\n"
+        "\n"
+        "  ◎ Wavelength   in nanometers tunable 400.0 to 900.0\n"
+        "  ◎ Path_Length  in kilometers fixed 1000.0\n"
+        "  ◎ Scale_Ratio  in unitless   derived\n"
+        "\n"
+        "  PACT\n"
+        "    Scale_Ratio ≡ Path_Length / Wavelength\n"
+        "\n"
+        "  WALL\n"
+        "    ⊘ Wavelength below 450.0 nanometers because uv_absorption\n"
+        "\n"
+        "  STASIS\n"
+        "    ✦ Wavelength held near 600.0 nanometers primary\n"
+    )
+
+
+def near_wall_realm() -> str:
+    """Return a valid realm whose optimal equilibrium sits tightly against a hard WALL."""
+    return (
+        "REALM Near_Wall_Fixture\n"
+        "  DOMAIN power-systems\n"
+        "  PROFILE SEPAX\n"
+        "\n"
+        "  ◎ Drive_Power in watts tunable 0.0 to 100.0\n"
+        "\n"
+        "  WALL\n"
+        "    ⊘ Drive_Power above 75.0 watts because thermal_ceiling\n"
+        "\n"
+        "  STASIS\n"
+        "    ✦ Drive_Power held near 90.0 watts primary\n"
+    )
+
+
+def linear_monotone_realm(x_target: float = 10.0) -> str:
+    """Return a clean convex linear realm parameterized by target setpoint."""
+    return (
+        "REALM Linear_Monotone_Fixture\n"
+        "  DOMAIN general-science\n"
+        "  PROFILE SEPAS\n"
+        "\n"
+        "  ◎ Control_X in watts tunable 0.0 to 25.0\n"
+        "  ◎ Output_Y  in watts derived\n"
+        "\n"
+        "  PACT\n"
+        "    Output_Y ≡ Control_X * 2.0\n"
+        "\n"
+        "  WALL\n"
+        "    ⊘ Output_Y above 40.0 watts because safety_cap\n"
+        "\n"
+        "  STASIS\n"
+        f"    ✦ Output_Y held near {x_target:g} watts primary\n"
+    )
+
+
+_META_PREFIXES = ("DOMAIN", "PROFILE", "FRAME", "AUTHOR", "SOURCE", "ASSUMPTION", "EVIDENCE", "DRAW ")
+_SECTION_HEADERS = {
+    "FIELD",
+    "SWAY",
+    "PACT",
+    "CONSERVE",
+    "PASS",
+    "WALL",
+    "STASIS",
+    "RHYTHM",
+    "BRIDGE",
+    "OBSERVE",
+    "FEEDBACK",
+    "ENVELOPE",
+}
+
+
+def _leading_spaces(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def co_presence_permute(source: str, seed: int) -> str:
+    """Deterministically permute declarations and sections inside a single-REALM source.
+
+    Preserves leading comments, `REALM` header, metadata, and `DRAW FROM` statements,
+    then shuffles Sep declarations, top-level sections, and intra-section items while
+    keeping multi-line `PASS` regime sub-blocks and `PROBE` blocks atomic.
+    """
+    lines = source.splitlines()
+    rng = random.Random(int(seed))
+
+    prefix_comments: List[str] = []
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        st = lines[idx].strip()
+        if not st or st.startswith("--") or (st.startswith("#") and not st.startswith("##")):
+            prefix_comments.append(lines[idx])
+            idx += 1
+        else:
+            break
+
+    if idx >= n or not lines[idx].lstrip().upper().startswith("REALM "):
+        return source
+
+    realm_line = lines[idx]
+    idx += 1
+
+    # Collect body lines of this single REALM
+    body_lines: List[str] = []
+    while idx < n:
+        raw = lines[idx]
+        st = raw.strip()
+        if st and _leading_spaces(raw) == 0:
+            # Stop if another top-level block (multi-realm) starts; preserve suffix verbatim
+            break
+        body_lines.append(raw)
+        idx += 1
+    suffix_lines = lines[idx:]
+
+    # Determine base indentation inside REALM
+    realm_indent = 2
+    for raw in body_lines:
+        if raw.strip():
+            realm_indent = _leading_spaces(raw)
+            break
+
+    meta_and_draws: List[str] = []
+    sep_decls: List[str] = []
+    sections: List[Tuple[str, List[str]]] = []
+
+    b_idx = 0
+    bn = len(body_lines)
+    while b_idx < bn:
+        raw = body_lines[b_idx]
+        st = raw.strip()
+        if not st or st.startswith("--") or (st.startswith("#") and not st.startswith("##")):
+            b_idx += 1
+            continue
+
+        ind = _leading_spaces(raw)
+        up = st.upper()
+        first_word = up.split()[0]
+
+        if st.startswith(("◎", "@", "SEP ")):
+            sep_decls.append(raw)
+            b_idx += 1
+            continue
+
+        if any(up.startswith(mp) for mp in _META_PREFIXES):
+            meta_and_draws.append(raw)
+            b_idx += 1
+            continue
+
+        if first_word in _SECTION_HEADERS or first_word == "PROBE":
+            header_line = raw
+            sec_lines: List[str] = []
+            b_idx += 1
+            while b_idx < bn:
+                sub = body_lines[b_idx]
+                sub_st = sub.strip()
+                if not sub_st:
+                    b_idx += 1
+                    continue
+                if sub_st.startswith("--") or (sub_st.startswith("#") and not sub_st.startswith("##")):
+                    b_idx += 1
+                    continue
+                if _leading_spaces(sub) <= ind:
+                    break
+                sec_lines.append(sub)
+                b_idx += 1
+            sections.append((header_line, sec_lines))
+            continue
+
+        meta_and_draws.append(raw)
+        b_idx += 1
+
+    # Shuffle standalone Sep declarations
+    rng.shuffle(sep_decls)
+
+    # Shuffle items inside each section (preserving atomic PASS sub-blocks and PROBE blocks)
+    permuted_sections: List[List[str]] = []
+    for header_line, sec_lines in sections:
+        hdr_word = header_line.strip().upper().split()[0]
+        if hdr_word == "PROBE":
+            permuted_sections.append([header_line] + sec_lines)
+            continue
+
+        if not sec_lines:
+            permuted_sections.append([header_line])
+            continue
+
+        item_indent = min(_leading_spaces(l) for l in sec_lines)
+        blocks: List[List[str]] = []
+        cur_block: List[str] = []
+        for sline in sec_lines:
+            if _leading_spaces(sline) == item_indent:
+                if cur_block:
+                    blocks.append(cur_block)
+                cur_block = [sline]
+            else:
+                cur_block.append(sline)
+        if cur_block:
+            blocks.append(cur_block)
+
+        rng.shuffle(blocks)
+        flat = [header_line]
+        for blk in blocks:
+            flat.extend(blk)
+        permuted_sections.append(flat)
+
+    rng.shuffle(permuted_sections)
+
+    out_lines: List[str] = []
+    out_lines.extend(prefix_comments)
+    out_lines.append(realm_line)
+    out_lines.extend(meta_and_draws)
+    if sep_decls:
+        out_lines.append("")
+        out_lines.extend(sep_decls)
+    for sec in permuted_sections:
+        out_lines.append("")
+        out_lines.extend(sec)
+    if suffix_lines:
+        out_lines.append("")
+        out_lines.extend(suffix_lines)
+
+    return "\n".join(out_lines).rstrip() + "\n"

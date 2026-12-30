@@ -1,0 +1,6 @@
+REALM L20_Units
+  ◎ Energy_kWh in kwh fixed 2.0
+  ◎ Time_Hr in hours fixed 1.0
+  ◎ Power_W in watts derived
+  PACT
+    Power_W ≡ Energy_kWh / Time_Hr

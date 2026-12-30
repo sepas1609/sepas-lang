@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Integrated Life-Support Habitat (v2.0)
+REALM   Std_Habitat
+  DOMAIN   habitat-life-support
+  PROFILE  SEPAX
+
+  PUBLIC ◎ Crew_Count         in unitless            tunable 1 to 8
+  PUBLIC ◎ O2_Gen_Rate_W      in watts               tunable 200 to 4000
+  PUBLIC ◎ O2_Margin_W        in watts               derived
+  PUBLIC ◎ Crew_Draw_W        in watts               fixed 350.0
+
+  PACT
+    O2_Margin_W  ≡  O2_Gen_Rate_W - Crew_Count * Crew_Draw_W
+
+  WALL
+    ⊘ O2_Margin_W below 0 watts  because life_support_deficit

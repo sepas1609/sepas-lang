@@ -1,0 +1,5 @@
+REALM L09_Observe
+  ◎ In_W in watts fixed 100
+  ◎ Loss_W in watts fixed 15
+  OBSERVE
+    ◉ Net_W in watts ≡ In_W - Loss_W

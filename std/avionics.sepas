@@ -1,0 +1,15 @@
+-- SEPAS Standard Library: Avionics Thermal & Derating (v2.0)
+REALM   Std_Avionics
+  DOMAIN   avionics-systems
+  PROFILE  SEPAX
+
+  PUBLIC ◎ Bus_Load_W         in watts               tunable 50 to 600
+  PUBLIC ◎ Ambient_Bay_C      in celsius             measured 30.0 ± 2.0
+  PUBLIC ◎ Junction_Temp_C    in celsius             derived
+  PUBLIC ◎ Thermal_Resist     in kelvin per watt     fixed 0.08
+
+  PACT
+    Junction_Temp_C  ≡  Ambient_Bay_C + Bus_Load_W * Thermal_Resist
+
+  WALL
+    ⊘ Junction_Temp_C above 85 celsius  because silicon_derating_limit

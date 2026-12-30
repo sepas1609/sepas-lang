@@ -1,0 +1,7 @@
+-- SEPAS Standard Library: Materials Transport & Adsorption
+REALM Std_Materials
+  DOMAIN   materials-science
+  AUTHOR   SEPAS Standard Library v1.0
+
+  ◎ Reference_Pressure   in pascals                  fixed 101325.0
+  ◎ Standard_Temp        in kelvin                   fixed 298.15

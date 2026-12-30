@@ -1,0 +1,345 @@
+"""Verification Fortress W5: Property Laws (Co-Presence, Unit Algebra, Bijection, Receipts, Monotonicity, Idempotence)."""
+
+from __future__ import annotations
+
+import json
+import random
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Dict, List
+
+from sepas.core.relax import solve_augmented_lagrangian
+from sepas.core.vitals import TOLERANCE_PROFILES
+from sepas.formatter import format_source
+from sepas.ir import compile_to_pgir
+from sepas.parser import parse_source
+from sepas.settler import Settler
+from sepas.testing.fixtures import co_presence_permute, get_repo_root, load_flagship_realm
+from sepas.testing.forge import forge_valid_realm
+from sepas.units import DIM_ZERO, UNIT_DIMENSIONLESS, parse_unit
+from sepas.verifier import create_experiment_receipt, verify_experiment_receipt
+
+REPO_ROOT = get_repo_root()
+EXAMPLES_DIR = REPO_ROOT / "examples"
+
+
+class TestFortressProperties(unittest.TestCase):
+    def test_co_presence_declaration_order_invariance(self) -> None:
+        single_realm_flagships = (
+            "01_lunar_greenhouse.sepas",
+            "03_martian_sabatier_isru.sepas",
+            "05_direct_air_capture.sepas",
+            "06_bioelectronic_prosthetic.sepas",
+        )
+        targets: List[tuple[str, str, str]] = []
+        for fname in single_realm_flagships:
+            fpath, src = load_flagship_realm(fname)
+            targets.append((fname, str(fpath), src))
+        for fseed in (7, 13):
+            forged = forge_valid_realm(seed=fseed)
+            targets.append((f"forged_{fseed}.sepas", f"forged_{fseed}.sepas", forged.source))
+
+        for label, fname_arg, base_src in targets:
+            base_pgir, base_analysis = compile_to_pgir(base_src, filename=fname_arg)
+            self.assertTrue(base_analysis.ok, f"Base compile failed for {label}")
+            base_res = Settler(base_pgir).settle()
+            base_walls: Dict[str, bool] = {w.reason: w.violated for w in base_res.wall_statuses}
+
+            for seed in range(10):
+                perm_src = co_presence_permute(base_src, seed=seed)
+                p_pgir, p_analysis = compile_to_pgir(perm_src, filename=fname_arg)
+                self.assertTrue(
+                    p_analysis.ok,
+                    f"Permutation failed analysis ({label}, seed={seed}): {p_analysis.diagnostics.format_all(perm_src)}",
+                )
+                p_res = Settler(p_pgir).settle()
+                self.assertEqual(p_res.is_strained, base_res.is_strained, f"{label} seed={seed}")
+                p_walls = {w.reason: w.violated for w in p_res.wall_statuses}
+                self.assertEqual(p_walls, base_walls, f"Wall verdict changed ({label}, seed={seed})")
+                for k, v in base_res.values_display.items():
+                    self.assertAlmostEqual(
+                        p_res.values_display[k],
+                        v,
+                        delta=1e-3,
+                        msg=f"Value drift on {label}:{k} (seed={seed})",
+                    )
+
+    def test_unit_algebra_closure(self) -> None:
+        rng = random.Random(2026)
+        unit_pool = (
+            "watts",
+            "kilowatts",
+            "meters",
+            "millimeters",
+            "kilometers",
+            "seconds",
+            "minutes",
+            "hours",
+            "kg",
+            "grams",
+            "pascals",
+            "kpa",
+            "joules",
+            "moles",
+            "percent",
+            "ppm",
+        )
+        # 50 seeded compound unit expressions
+        for i in range(50):
+            u1 = parse_unit(rng.choice(unit_pool))
+            u2 = parse_unit(rng.choice(unit_pool))
+            op = rng.choice(("*", "/", "pow"))
+            if op == "*":
+                u = u1 * u2
+            elif op == "/":
+                u = u1 / u2
+            else:
+                exp = rng.choice((-2, -1, 1, 2, 3))
+                u = u1 ** exp
+
+            ident_div = u / u
+            self.assertEqual(ident_div.dim, DIM_ZERO, f"iter={i}: u/u not dimensionless")
+            self.assertAlmostEqual(ident_div.scale, 1.0, places=12, msg=f"iter={i}: u/u scale != 1")
+
+            ident_inv = u * (UNIT_DIMENSIONLESS / u)
+            self.assertEqual(ident_inv.dim, DIM_ZERO, f"iter={i}: u*(1/u) not dimensionless")
+            self.assertAlmostEqual(ident_inv.scale, 1.0, places=12, msg=f"iter={i}: u*(1/u) scale != 1")
+
+        # Non-affine conversion round-trips
+        compatible_pairs = (
+            ("kilowatts", "watts", 3.75),
+            ("kilometers", "millimeters", 1.25),
+            ("hours", "seconds", 2.5),
+            ("kpa", "pascals", 101.325),
+            ("percent", "ppm", 12.5),
+        )
+        for u_name, v_name, val in compatible_pairs:
+            u = parse_unit(u_name)
+            v = parse_unit(v_name)
+            back = v.convert_to(u.convert_to(val, v), u)
+            self.assertAlmostEqual(back, val, places=9, msg=f"Round-trip failed for {u_name}<->{v_name}")
+
+        # Affine temperature absolute & delta round-trips
+        u_c = parse_unit("celsius")
+        u_f = parse_unit("fahrenheit")
+        u_k = parse_unit("kelvin")
+        for temp_c in (-40.0, 0.0, 25.0, 100.0):
+            t_f = u_c.convert_to(temp_c, u_f)
+            t_k = u_f.convert_to(t_f, u_k)
+            t_c_back = u_k.convert_to(t_k, u_c)
+            self.assertAlmostEqual(t_c_back, temp_c, places=9)
+
+            dt_f = u_c.convert_to(10.0, u_f, is_delta=True)
+            self.assertAlmostEqual(dt_f, 18.0, places=9)
+            self.assertAlmostEqual(u_f.convert_to(dt_f, u_c, is_delta=True), 10.0, places=9)
+
+    def test_bijection_ast_equivalence(self) -> None:
+        multi_section_uni = """\
+REALM Bijection_Multi_Section
+  DOMAIN astro-life-support
+  PROFILE SEPAX
+  FRAME Body_Frame
+  EVIDENCE Lab verification run
+
+  ◎ Supply       in watts fixed 120.0
+  ◎ Drive        in watts tunable 10.0 to 100.0
+  ◎ Sensor_T     in celsius measured 24.0 ± 0.5
+  ◎ Output_W     in watts derived
+  ◎ Watch_State  in watts observed
+
+  SWAY
+    Supply   ↗ Output_W
+    Drive    ↘ Sensor_T lagged 30 seconds ⤺
+
+  PACT
+    Output_W     ≡ Supply + Drive
+    Watch_State  ⇄ Output_W
+
+  PASS
+    Drive below 40 watts across transition width 5 watts ⫶ Low_Drive
+      Drive sustains Output_W
+
+  WALL
+    ⊘ Output_W above 200 watts because thermal_limit
+
+  STASIS
+    ✦ Output_W held near 160 watts primary
+
+  RHYTHM
+    ∿ Supply period 60 minutes amplitude 20 watts baseline 120 watts
+
+  OBSERVE
+    ◉ Margin_W in watts ≡ 200.0 - Output_W
+
+  FEEDBACK
+    ⟳ Drive regulates Output_W toward 160.0 watts
+
+  ENVELOPE
+    ⬡ Safe_Out holds Output_W within 125.0 to 195.0 watts
+"""
+        asc = format_source(multi_section_uni, mode="ascii")
+        uni_rt = format_source(asc, mode="unicode")
+
+        p_u, d_u = parse_source(multi_section_uni, "bijection.sepas")
+        p_a, d_a = parse_source(asc, "bijection.sepas")
+        p_r, d_r = parse_source(uni_rt, "bijection.sepas")
+        self.assertFalse(d_u.has_errors, d_u.format_all(multi_section_uni))
+        self.assertFalse(d_a.has_errors, d_a.format_all(asc))
+        self.assertFalse(d_r.has_errors, d_r.format_all(uni_rt))
+
+        ru, ra, rr = p_u.realms[0], p_a.realms[0], p_r.realms[0]
+        for cand in (ra, rr):
+            self.assertEqual([(s.name, s.mode, s.unit_text) for s in cand.seps], [(s.name, s.mode, s.unit_text) for s in ru.seps])
+            self.assertEqual([(sw.direction, sw.target) for sw in cand.sways], [(sw.direction, sw.target) for sw in ru.sways])
+            self.assertEqual([p.kind for p in cand.pacts], [p.kind for p in ru.pacts])
+            self.assertEqual([(w.condition.op, w.reason) for w in cand.walls], [(w.condition.op, w.reason) for w in ru.walls])
+            self.assertEqual([(st.target, st.goal_kind, st.priority) for st in cand.stases], [(st.target, st.goal_kind, st.priority) for st in ru.stases])
+
+        pgir_u, _ = compile_to_pgir(multi_section_uni, filename="bijection.sepas")
+        pgir_a, _ = compile_to_pgir(asc, filename="bijection.sepas")
+        pgir_r, _ = compile_to_pgir(uni_rt, filename="bijection.sepas")
+        self.assertEqual(pgir_u.to_json(), pgir_a.to_json())
+        self.assertEqual(pgir_u.to_json(), pgir_r.to_json())
+
+    def test_receipt_completeness_and_hash_stability(self) -> None:
+        required_keys = {
+            "receipt_type",
+            "realm_name",
+            "sepas_version",
+            "source_file",
+            "source_sha256",
+            "canonical_source_sha256",
+            "pgir_sha256",
+            "library_hashes",
+            "dataset_hashes",
+            "tolerance",
+            "seed",
+            "outputs",
+            "output_sha256",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            for fname in (
+                "01_lunar_greenhouse.sepas",
+                "03_martian_sabatier_isru.sepas",
+                "04_orbital_swarm_thermal.sepas",
+                "06_bioelectronic_prosthetic.sepas",
+            ):
+                src_path, src = load_flagship_realm(fname)
+                pgir1, _ = compile_to_pgir(src, filename=str(src_path))
+                res1 = Settler(pgir1).settle()
+                rec1 = create_experiment_receipt(src_path, pgir1, res1, tol=1e-6, seed=0)
+
+                pgir2, _ = compile_to_pgir(src, filename=str(src_path))
+                res2 = Settler(pgir2).settle()
+                rec2 = create_experiment_receipt(src_path, pgir2, res2, tol=1e-6, seed=0)
+
+                self.assertTrue(required_keys <= set(rec1.keys()), f"Missing keys in {fname}")
+                self.assertEqual(rec1["pgir_sha256"], rec2["pgir_sha256"], fname)
+                self.assertEqual(rec1["output_sha256"], rec2["output_sha256"], fname)
+
+                rec_path = tmp / f"{fname}.receipt.json"
+                rec_path.write_text(json.dumps(rec1, indent=2, sort_keys=True), encoding="utf-8")
+                ok, errs = verify_experiment_receipt(rec_path)
+                self.assertTrue(ok, f"Receipt verification failed for {fname}: {errs}")
+
+    def test_tolerance_monotonicity_via_sepas_core(self) -> None:
+        rng = random.Random(77)
+        for inst in range(8):
+            tx = rng.uniform(5.0, 9.0)
+            ty = rng.uniform(5.0, 9.0)
+            cap = rng.uniform(7.0, 10.0)
+
+            def obj(x, a=tx, b=ty):
+                return (x[0] - a) ** 2 + 1.5 * (x[1] - b) ** 2
+
+            ineqs = [
+                lambda x, c=cap: c - (x[0] + x[1]),
+                lambda x: x[0] - 0.5,
+                lambda x: x[1] - 0.5,
+            ]
+            bounds = [(0.0, 15.0), (0.0, 15.0)]
+            viols: Dict[str, float] = {}
+
+            for prof in ("strict", "balanced", "fast"):
+                res, info = solve_augmented_lagrangian(
+                    obj,
+                    [1.0, 1.0],
+                    bounds,
+                    ineq_constraints=ineqs,
+                    profile=prof,
+                    seed=inst,
+                )
+                self.assertTrue(res.success, f"inst={inst}, profile={prof}, info={info}")
+                feas_tol = float(TOLERANCE_PROFILES[prof]["feas_tol"])
+                primal_v = float(info["primal_feasibility"])
+                self.assertLessEqual(primal_v, feas_tol + 1e-12, f"inst={inst}, profile={prof}")
+                viols[prof] = primal_v
+
+            # Strict profile must never violate walls worse than fast beyond solver noise
+            self.assertLessEqual(viols["strict"], viols["fast"] + 1e-6, f"inst={inst}: {viols}")
+
+    def test_settle_idempotence(self) -> None:
+        targets: List[tuple[str, str, str]] = []
+        for fname in (
+            "01_lunar_greenhouse.sepas",
+            "03_martian_sabatier_isru.sepas",
+            "04_orbital_swarm_thermal.sepas",
+            "06_bioelectronic_prosthetic.sepas",
+            "07_microfluidic_blood_filter.sepas",
+        ):
+            fpath, src = load_flagship_realm(fname)
+            targets.append((fname, str(fpath), src))
+
+        for seed in range(5):
+            forged = forge_valid_realm(seed=seed)
+            targets.append((f"forged_{seed}.sepas", f"forged_{seed}.sepas", forged.source))
+
+        for label, fname_arg, src in targets:
+            pgir, analysis = compile_to_pgir(src, filename=fname_arg)
+            self.assertTrue(analysis.ok, label)
+            settler = Settler(pgir)
+            res1 = settler.settle()
+            res2 = settler.settle()
+            self.assertEqual(res1.is_strained, res2.is_strained, label)
+            self.assertEqual(
+                [(w.wall_id, w.violated) for w in res1.wall_statuses],
+                [(w.wall_id, w.violated) for w in res2.wall_statuses],
+                label,
+            )
+            for k, v1 in res1.values_si.items():
+                self.assertLess(abs(res2.values_si[k] - v1), 1e-6, f"{label}:{k}")
+
+        # Fixed-point warm-start idempotence on Core AL solver
+        _, info1 = solve_augmented_lagrangian(
+            lambda x: (x[0] - 8.0) ** 2 + (x[1] - 8.0) ** 2,
+            [1.0, 1.0],
+            [(0.0, 15.0), (0.0, 15.0)],
+            ineq_constraints=[lambda x: 10.0 - x[0] - x[1]],
+            profile="strict",
+        )
+        res1, info1 = solve_augmented_lagrangian(
+            lambda x: (x[0] - 8.0) ** 2 + (x[1] - 8.0) ** 2,
+            [1.0, 1.0],
+            [(0.0, 15.0), (0.0, 15.0)],
+            ineq_constraints=[lambda x: 10.0 - x[0] - x[1]],
+            profile="strict",
+        )
+        warm = {"x": list(res1.x), "lam_eq": info1["lam_eq"], "lam_ineq": info1["lam_ineq"]}
+        res_fp, info_fp = solve_augmented_lagrangian(
+            lambda x: (x[0] - 8.0) ** 2 + (x[1] - 8.0) ** 2,
+            res1.x,
+            [(0.0, 15.0), (0.0, 15.0)],
+            ineq_constraints=[lambda x: 10.0 - x[0] - x[1]],
+            profile="strict",
+            warm_start=warm,
+        )
+        self.assertTrue(res_fp.success)
+        self.assertEqual(info_fp["vitals"].warm_start_status, "hit")
+        for a, b in zip(res1.x, res_fp.x):
+            self.assertLess(abs(a - b), 1e-6)
+
+
+if __name__ == "__main__":
+    unittest.main()

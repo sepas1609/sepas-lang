@@ -1,0 +1,10 @@
+REALM Near_Singular_Pacts
+  ◎ X in meters tunable -10 to 10
+  ◎ Y in meters tunable -10 to 10
+
+  PACT
+    X + Y ≡ 2 meters
+    X + 1.000001 * Y ≡ 2.000001 meters
+
+  STASIS
+    ✦ X held near 1 meters primary

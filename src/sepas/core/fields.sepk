@@ -1,0 +1,299 @@
+"""SEPAS Sparsity-Aware Field Discretization & Graph-Colored Assembly (N3)."""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+from sepas.core.algebra import (
+    AdjacencyGraph,
+    SparseCSR,
+    build_sparsity_graph,
+    guarded_linear_solve,
+    sparse_cg_solve,
+)
+
+
+def _cell_name(idx: int) -> str:
+    return f"c_{idx:06d}"
+
+
+def build_field_mesh(
+    nx: int,
+    ny: int = 1,
+    length_x: float = 1.0,
+    length_y: float = 1.0,
+) -> Dict[str, Any]:
+    """Construct a 1D/2D finite-volume cell mesh and its deterministic sparsity graph."""
+    if nx <= 0 or ny <= 0:
+        raise ValueError("Field mesh dimensions nx and ny must be positive.")
+
+    ncells = nx * ny
+    dx = float(length_x) / nx
+    dy = float(length_y) / ny
+    nodes = [_cell_name(i) for i in range(ncells)]
+    edges: List[Tuple[str, str]] = []
+    neighbors_idx: List[List[int]] = [[] for _ in range(ncells)]
+
+    for j in range(ny):
+        for i in range(nx):
+            idx = j * nx + i
+            if i + 1 < nx:
+                nb = j * nx + (i + 1)
+                edges.append((_cell_name(idx), _cell_name(nb)))
+                neighbors_idx[idx].append(nb)
+                neighbors_idx[nb].append(idx)
+            if j + 1 < ny:
+                nb = (j + 1) * nx + i
+                edges.append((_cell_name(idx), _cell_name(nb)))
+                neighbors_idx[idx].append(nb)
+                neighbors_idx[nb].append(idx)
+
+    for nbs in neighbors_idx:
+        nbs.sort()
+
+    graph = build_sparsity_graph(edges, nodes=nodes)
+    return {
+        "nx": nx,
+        "ny": ny,
+        "ncells": ncells,
+        "dx": dx,
+        "dy": dy,
+        "nodes": nodes,
+        "edges": edges,
+        "neighbors": neighbors_idx,
+        "graph": graph,
+    }
+
+
+def _eval_boundary(
+    boundary: Optional[Union[float, Dict[str, float], Callable[[int, int, str], float]]],
+    i: int,
+    j: int,
+    side: str,
+) -> float:
+    if boundary is None:
+        return 0.0
+    if isinstance(boundary, (int, float)):
+        return float(boundary)
+    if isinstance(boundary, dict):
+        return float(boundary.get(side, boundary.get("default", 0.0)))
+    return float(boundary(i, j, side))
+
+
+def assemble_sparse_field_system(
+    nx: int,
+    ny: int = 1,
+    diffusivity: float = 1.0,
+    reaction: float = 0.0,
+    source_fn: Optional[Callable[[float, float], float]] = None,
+    boundary: Optional[Union[float, Dict[str, float], Callable[[int, int, str], float]]] = None,
+    length_x: float = 1.0,
+    length_y: float = 1.0,
+) -> Dict[str, Any]:
+    """Assemble a symmetric positive-definite finite-volume sparse linear system `A u = rhs`."""
+    mesh = build_field_mesh(nx, ny, length_x=length_x, length_y=length_y)
+    dx = mesh["dx"]
+    dy = mesh["dy"]
+    ncells = mesh["ncells"]
+
+    kx = float(diffusivity) / (dx * dx)
+    ky = (float(diffusivity) / (dy * dy)) if ny > 1 else 0.0
+
+    triplets: List[Tuple[int, int, float]] = []
+    rhs = [0.0] * ncells
+
+    for j in range(ny):
+        yc = (j + 0.5) * dy
+        for i in range(nx):
+            xc = (i + 0.5) * dx
+            idx = j * nx + i
+            diag = float(reaction)
+            b_val = float(source_fn(xc, yc)) if source_fn is not None else 0.0
+
+            # Left / Right X-faces
+            if i > 0:
+                diag += kx
+                triplets.append((idx, idx - 1, -kx))
+            else:
+                diag += 2.0 * kx
+                b_val += 2.0 * kx * _eval_boundary(boundary, i, j, "left")
+
+            if i + 1 < nx:
+                diag += kx
+                triplets.append((idx, idx + 1, -kx))
+            else:
+                diag += 2.0 * kx
+                b_val += 2.0 * kx * _eval_boundary(boundary, i, j, "right")
+
+            # Bottom / Top Y-faces (active when ny > 1)
+            if ny > 1:
+                if j > 0:
+                    diag += ky
+                    triplets.append((idx, idx - nx, -ky))
+                else:
+                    diag += 2.0 * ky
+                    b_val += 2.0 * ky * _eval_boundary(boundary, i, j, "bottom")
+
+                if j + 1 < ny:
+                    diag += ky
+                    triplets.append((idx, idx + nx, -ky))
+                else:
+                    diag += 2.0 * ky
+                    b_val += 2.0 * ky * _eval_boundary(boundary, i, j, "top")
+
+            triplets.append((idx, idx, diag))
+            rhs[idx] = b_val
+
+    csr = SparseCSR.from_triplets(ncells, ncells, triplets)
+    return {
+        "matrix": csr,
+        "rhs": rhs,
+        "graph": mesh["graph"],
+        "nx": nx,
+        "ny": ny,
+        "dx": dx,
+        "dy": dy,
+    }
+
+
+def sparse_field_grad(
+    field_vec: Sequence[float],
+    graph: AdjacencyGraph,
+    cell_residual_fn: Callable[[int, Sequence[float]], float],
+    eps: float = 1e-6,
+) -> List[float]:
+    """Compute exact colored finite-difference gradient of `sum_k cell_residual_fn(k, x)`.
+
+    Uses greedy distance-2 graph coloring on `graph` so non-interfering cells are
+    perturbed simultaneously, achieving `O(max_degree^2 * N)` scaling instead of `O(N^2)`.
+    """
+    n = len(field_vec)
+    if n == 0:
+        return []
+
+    x = [float(v) for v in field_vec]
+    nodes = graph.nodes
+    if len(nodes) != n:
+        nodes = [_cell_name(i) for i in range(n)]
+
+    # Build integer neighbor sets and distance-2 conflict sets deterministically
+    nbs_int: List[List[int]] = []
+    for idx in range(n):
+        nm = nodes[idx]
+        idx_nbs = sorted(graph.node_index[nb] for nb in graph.neighbors.get(nm, ()) if nb in graph.node_index)
+        nbs_int.append(idx_nbs)
+
+    colors = [-1] * n
+    color_groups: Dict[int, List[int]] = {}
+    for u in range(n):
+        forbidden: set = set()
+        for v in nbs_int[u]:
+            if colors[v] >= 0:
+                forbidden.add(colors[v])
+            for w in nbs_int[v]:
+                if w != u and colors[w] >= 0:
+                    forbidden.add(colors[w])
+        c = 0
+        while c in forbidden:
+            c += 1
+        colors[u] = c
+        color_groups.setdefault(c, []).append(u)
+
+    grad = [0.0] * n
+    for c in sorted(color_groups.keys()):
+        group = color_groups[c]
+        xp = x.copy()
+        xm = x.copy()
+        for j in group:
+            xp[j] += eps
+            xm[j] -= eps
+
+        # Collect unique affected residual indices for this color group
+        affected: set = set()
+        for j in group:
+            affected.add(j)
+            for nb in nbs_int[j]:
+                affected.add(nb)
+
+        diff_r: Dict[int, float] = {}
+        for k in sorted(affected):
+            diff_r[k] = float(cell_residual_fn(k, xp)) - float(cell_residual_fn(k, xm))
+
+        for j in group:
+            acc = diff_r[j]
+            for nb in nbs_int[j]:
+                acc += diff_r[nb]
+            grad[j] = acc / (2.0 * eps)
+
+    return grad
+
+
+def solve_sparse_field(
+    nx: int,
+    ny: int = 1,
+    diffusivity: float = 1.0,
+    reaction: float = 0.0,
+    source_fn: Optional[Callable[[float, float], float]] = None,
+    boundary: Optional[Union[float, Dict[str, float], Callable[[int, int, str], float]]] = None,
+    tol: float = 1e-10,
+    length_x: float = 1.0,
+    length_y: float = 1.0,
+) -> Dict[str, Any]:
+    """Assemble and solve a 1D/2D field problem using sparse CSR + preconditioned CG."""
+    sys_dict = assemble_sparse_field_system(
+        nx=nx,
+        ny=ny,
+        diffusivity=diffusivity,
+        reaction=reaction,
+        source_fn=source_fn,
+        boundary=boundary,
+        length_x=length_x,
+        length_y=length_y,
+    )
+    cg_res = sparse_cg_solve(sys_dict["matrix"], sys_dict["rhs"], tol=tol)
+    return {
+        "u": cg_res["x"],
+        "success": cg_res["success"],
+        "nit": cg_res["nit"],
+        "residual_norm": cg_res["residual_norm"],
+        "nnz": sys_dict["matrix"].nnz(),
+        "nx": nx,
+        "ny": ny,
+        "dx": sys_dict["dx"],
+        "dy": sys_dict["dy"],
+    }
+
+
+def solve_dense_field_reference(
+    nx: int,
+    ny: int = 1,
+    diffusivity: float = 1.0,
+    reaction: float = 0.0,
+    source_fn: Optional[Callable[[float, float], float]] = None,
+    boundary: Optional[Union[float, Dict[str, float], Callable[[int, int, str], float]]] = None,
+    length_x: float = 1.0,
+    length_y: float = 1.0,
+) -> Dict[str, Any]:
+    """Reference dense linear solve of the exact same finite-volume field system."""
+    sys_dict = assemble_sparse_field_system(
+        nx=nx,
+        ny=ny,
+        diffusivity=diffusivity,
+        reaction=reaction,
+        source_fn=source_fn,
+        boundary=boundary,
+        length_x=length_x,
+        length_y=length_y,
+    )
+    dense_A = sys_dict["matrix"].to_dense()
+    solve_res = guarded_linear_solve(dense_A, sys_dict["rhs"])
+    return {
+        "u": solve_res["x"],
+        "success": solve_res["success"],
+        "residual_norm": solve_res["residual_norm"],
+        "cond_est": solve_res["cond_est"],
+        "nx": nx,
+        "ny": ny,
+        "dx": sys_dict["dx"],
+        "dy": sys_dict["dy"],
+    }

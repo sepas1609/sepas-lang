@@ -1,0 +1,45 @@
+"""SEPAS Native Workbench — Dual-Mode Resonance Tracer Panels (`gui/tracer.sepk`)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from sepas.compiler.debugger import ResonanceDebugger
+from sepas.gui.charts import svg_convergence_trace, svg_whatif_matrix
+
+
+def run_tracer_suite(
+    source: str,
+    filename: str = "<workbench>",
+    sep_a: Optional[str] = None,
+    vals_a: Optional[List[float]] = None,
+    sep_b: Optional[str] = None,
+    vals_b: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """Compute complete dual-mode Resonance Tracer payload for the Workbench UI."""
+    dbg = ResonanceDebugger.from_source(source, filename=filename)
+    diag = dbg.diagnose()
+    tor = dbg.tornado()
+    bloom = dbg.causal_bloom()
+    rose = dbg.gradient_rose()
+    worst = dbg.worst_case_search()
+    pulse = dbg.export_pulse_record()
+    conv_svg = svg_convergence_trace(diag["convergence_trace"].get("primal_feasibility_history", []))
+    matrix_out: Optional[Dict[str, Any]] = None
+    matrix_svg: str = ""
+    if sep_a and sep_b and vals_a and vals_b:
+        matrix_out = dbg.what_if_matrix(sep_a, vals_a, sep_b, vals_b)
+        matrix_svg = svg_whatif_matrix(matrix_out)
+    return {
+        "ok": True,
+        "mode": dbg.mode,
+        "diagnosis": diag,
+        "tornado": tor,
+        "causal_bloom": bloom,
+        "gradient_rose": rose,
+        "worst_case": worst,
+        "pulse_record": pulse,
+        "convergence_svg": conv_svg,
+        "whatif_matrix": matrix_out,
+        "whatif_matrix_svg": matrix_svg,
+    }

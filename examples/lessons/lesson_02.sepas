@@ -1,0 +1,7 @@
+REALM L02_SwayPos
+  ◎ Drive in watts fixed 10
+  ◎ Heat in watts derived
+  SWAY
+    Drive ↗ Heat by 1.0
+  PACT
+    Heat ≡ Drive

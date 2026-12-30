@@ -1,0 +1,111 @@
+"""Tests for Dual-Mode Resonance Tracer (`sepas-debug` v2.0, C1-C10 + R3)."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from sepas.compiler import CompiledModule, ResonanceDebugger, compile_sepas, diff_seals
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFLICT = REPO_ROOT / "examples" / "08_strain_conflict_demo.sepas"
+CONFLICT_V2 = REPO_ROOT / "examples" / "atlas" / "17_autoheal_conflict.sepas"
+LUNAR = REPO_ROOT / "examples" / "01_lunar_greenhouse.sepas"
+
+
+class TestDebuggerV2(unittest.TestCase):
+    def test_dual_mode_raw_and_compiled_parity(self) -> None:
+        src = CONFLICT_V2.read_text(encoding="utf-8")
+        raw_dbg = ResonanceDebugger.from_source(src, filename=str(CONFLICT_V2))
+        mod, analysis = compile_sepas(src, filename=str(CONFLICT_V2))
+        self.assertTrue(analysis.ok and mod is not None)
+        seal_dbg = ResonanceDebugger.from_seal(mod)
+
+        d_raw = raw_dbg.diagnose()
+        d_seal = seal_dbg.diagnose()
+        self.assertEqual(d_raw["mode"], "raw")
+        self.assertEqual(d_seal["mode"], "compiled")
+        self.assertTrue(d_raw["is_strained"])
+        self.assertTrue(d_seal["is_strained"])
+        self.assertEqual(d_raw["focus_mode"], d_seal["focus_mode"])
+        self.assertIn("source_line", d_raw["causal_chain"][0])
+        self.assertTrue(d_seal["causal_chain"][0]["attribution"].startswith("@slot:"))
+
+    def test_auto_heal_and_apply_repair(self) -> None:
+        src = CONFLICT.read_text(encoding="utf-8")
+        dbg = ResonanceDebugger.from_source(src, filename=str(CONFLICT))
+        plans = dbg.auto_heal(max_seps=3, max_plans=5)
+        self.assertGreaterEqual(len(plans), 1)
+        self.assertIn("sepas_snippet", plans[0])
+        patched = dbg.apply_repair_to_source(plans[0])
+        self.assertIsNotNone(patched)
+        assert patched is not None
+        self.assertIn("auto-healed", patched)
+
+    def test_seal_diff_and_charts_c2_to_c10(self) -> None:
+        m1, _ = compile_sepas(LUNAR.read_text(encoding="utf-8"), filename="01.sepas")
+        m2, _ = compile_sepas(CONFLICT.read_text(encoding="utf-8"), filename="08.sepas")
+        assert m1 is not None and m2 is not None
+        same = diff_seals(m1, m1)
+        self.assertTrue(same["identical_bytes"])
+        self.assertEqual(same["classification"], "identical")
+        changed = diff_seals(m1, m2)
+        self.assertFalse(changed["identical_bytes"])
+        self.assertEqual(changed["classification"], "altered")
+
+        dbg = ResonanceDebugger.from_seal(m2)
+        tor = dbg.tornado()
+        bloom = dbg.causal_bloom()
+        rose = dbg.gradient_rose()
+        worst = dbg.worst_case_search(seed=7, budget=32)
+        pulse = dbg.export_pulse_record()
+        self.assertIn("<svg", tor["svg"])
+        self.assertIn("<svg", bloom["svg"])
+        self.assertIn("<svg", rose["svg"])
+        self.assertIn("worst_margin", worst)
+        self.assertEqual(pulse["report_type"], "SEPAS_PULSE_RECORD_V2")
+
+    def test_whatif_matrix_and_interactive_both_modes(self) -> None:
+        src = CONFLICT_V2.read_text(encoding="utf-8")
+        raw_dbg = ResonanceDebugger.from_source(src, filename="conflict.sepas")
+        mat = raw_dbg.what_if_matrix("Heater_Power", [500.0, 700.0, 900.0], "Cooling_Capacity", [600.0, 800.0])
+        self.assertEqual(len(mat["matrix"]), 3)
+        self.assertEqual(len(mat["matrix"][0]), 2)
+
+        for dbg in (raw_dbg, ResonanceDebugger.from_seal(raw_dbg.module)):
+            out = io.StringIO()
+            rc = dbg.interactive_session(
+                stdin=io.StringIO("inspect\nblame\nheal\nstep\ntrace\nexport\nquit\n"),
+                stdout=out,
+            )
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("Pulse Record ready", text)
+            self.assertIn("Session closed.", text)
+
+    def test_cli_dual_mode_and_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sepc1 = Path(tmpdir) / "a.sepc"
+            sepc2 = Path(tmpdir) / "b.sepc"
+            subprocess.run([str(REPO_ROOT / "bin" / "sepasc"), str(CONFLICT), "-o", str(sepc1)], check=True, capture_output=True)
+            subprocess.run([str(REPO_ROOT / "bin" / "sepasc"), str(LUNAR), "-o", str(sepc2)], check=True, capture_output=True)
+
+            r_raw = subprocess.run([str(REPO_ROOT / "bin" / "sepas-debug"), str(CONFLICT), "--json"], capture_output=True, text=True)
+            self.assertEqual(r_raw.returncode, 0, r_raw.stderr)
+            self.assertEqual(json.loads(r_raw.stdout)["mode"], "raw")
+
+            r_seal = subprocess.run([str(REPO_ROOT / "bin" / "sepas-debug"), str(sepc1), "--json"], capture_output=True, text=True)
+            self.assertEqual(r_seal.returncode, 0, r_seal.stderr)
+            self.assertEqual(json.loads(r_seal.stdout)["mode"], "compiled")
+
+            r_diff = subprocess.run([str(REPO_ROOT / "bin" / "sepas-debug"), "--diff", str(sepc1), str(sepc2), "--json"], capture_output=True, text=True)
+            self.assertEqual(r_diff.returncode, 0, r_diff.stderr)
+            self.assertFalse(json.loads(r_diff.stdout)["identical_bytes"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,191 @@
+"""SEPAS Warm-Start Equilibrium Cache & Pulse-Diff Invalidation (N4)."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional
+
+
+_STRUCTURAL_KEYS = frozenset({
+    "pacts",
+    "walls",
+    "sways",
+    "seps",
+    "fields",
+    "bridges",
+    "modes",
+    "units",
+    "passes",
+    "reactions",
+})
+
+_WARM_SCALAR_KEYS = frozenset({
+    "stases",
+    "stasis_weights",
+    "bounds",
+    "overrides",
+    "scalars",
+    "nominals",
+})
+
+
+def compute_pulse_diff(old_sig: Dict[str, Any], new_sig: Dict[str, Any]) -> Dict[str, Any]:
+    """Classify differences between two seal signatures for warm-start validity.
+
+    Structural edits (Pacts, Walls, Sways, Seps, Fields, Bridges) invalidate
+    cached equilibria. Edits touching only Stasis weights, tunable bounds, or
+    scalar overrides preserve warm-start validity.
+    """
+    all_keys = sorted(set(old_sig.keys()) | set(new_sig.keys()))
+    changed_keys: List[str] = []
+    structural_changes: List[str] = []
+    scalar_changes: List[str] = []
+
+    for k in all_keys:
+        if old_sig.get(k) != new_sig.get(k):
+            changed_keys.append(k)
+            if k in _STRUCTURAL_KEYS or k not in _WARM_SCALAR_KEYS:
+                structural_changes.append(k)
+            else:
+                scalar_changes.append(k)
+
+    structural_change = len(structural_changes) > 0
+    return {
+        "valid_warmstart": not structural_change,
+        "structural_change": structural_change,
+        "changed_keys": changed_keys,
+        "structural_changes": structural_changes,
+        "scalar_changes": scalar_changes,
+    }
+
+
+def _extract_x(result: Any) -> Optional[List[float]]:
+    if result is None:
+        return None
+    if hasattr(result, "x"):
+        return [float(v) for v in result.x]
+    if isinstance(result, dict):
+        if "x" in result:
+            return [float(v) for v in result["x"]]
+        if "values_si" in result and isinstance(result["values_si"], dict):
+            vs = result["values_si"]
+            return [float(vs[k]) for k in sorted(vs.keys())]
+    if isinstance(result, (list, tuple)):
+        return [float(v) for v in result]
+    return None
+
+
+class WarmStartCache:
+    """Deterministic LRU cache for settled equilibria keyed by seal hash."""
+
+    def __init__(self, max_entries: int = 64) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self._entries: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._hits: int = 0
+        self._misses: int = 0
+        self._invalidations: int = 0
+        self._receipt_bypasses: int = 0
+
+    def lookup(
+        self,
+        seal_hash: str,
+        pulse_diff: Optional[Dict[str, Any]] = None,
+        receipt_mode: bool = False,
+        cached_seed: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Look up a warm-start seed, enforcing pulse-diff and receipt-mode rules."""
+        key = str(seal_hash)
+        if key not in self._entries:
+            self._misses += 1
+            return None
+
+        entry = self._entries[key]
+
+        if pulse_diff is not None and (
+            pulse_diff.get("structural_change", False) or not pulse_diff.get("valid_warmstart", True)
+        ):
+            self.invalidate(key)
+            self._misses += 1
+            return None
+
+        if receipt_mode:
+            if cached_seed is None or int(entry["seed"]) != int(cached_seed):
+                self._receipt_bypasses += 1
+                self._misses += 1
+                return None
+
+        self._entries.move_to_end(key)
+        self._hits += 1
+        return {
+            "x": list(entry["x"]) if entry["x"] is not None else None,
+            "lam_eq": list(entry["lam_eq"]) if entry.get("lam_eq") is not None else None,
+            "lam_ineq": list(entry["lam_ineq"]) if entry.get("lam_ineq") is not None else None,
+            "structure_sig": entry["structure_sig"],
+            "result": entry["result"],
+            "vitals": entry["vitals"],
+            "seed": entry["seed"],
+            "cache_status": "hit",
+        }
+
+    def store(
+        self,
+        seal_hash: str,
+        structure_sig: Any,
+        result: Any,
+        vitals: Any = None,
+        seed: int = 0,
+        lam_eq: Optional[List[float]] = None,
+        lam_ineq: Optional[List[float]] = None,
+    ) -> None:
+        """Store an equilibrium in LRU cache, evicting oldest entry if full."""
+        key = str(seal_hash)
+        if key in self._entries:
+            self._entries.move_to_end(key)
+        elif len(self._entries) >= self.max_entries:
+            self._entries.popitem(last=False)
+
+        res_obj = result
+        info_obj: Optional[Dict[str, Any]] = None
+        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
+            res_obj, info_obj = result
+        elif isinstance(result, dict):
+            info_obj = result
+
+        eq_vals = list(lam_eq) if lam_eq is not None else (
+            [float(v) for v in info_obj["lam_eq"]] if (info_obj and "lam_eq" in info_obj) else None
+        )
+        ineq_vals = list(lam_ineq) if lam_ineq is not None else (
+            [float(v) for v in info_obj["lam_ineq"]] if (info_obj and "lam_ineq" in info_obj) else None
+        )
+
+        self._entries[key] = {
+            "structure_sig": structure_sig,
+            "x": _extract_x(res_obj),
+            "lam_eq": eq_vals,
+            "lam_ineq": ineq_vals,
+            "result": res_obj,
+            "vitals": vitals,
+            "seed": int(seed),
+        }
+
+    def invalidate(self, seal_hash: str) -> bool:
+        """Remove a seal entry from the cache."""
+        key = str(seal_hash)
+        if key in self._entries:
+            del self._entries[key]
+            self._invalidations += 1
+            return True
+        return False
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def stats(self) -> Dict[str, int]:
+        return {
+            "hits": self._hits,
+            "misses": self._misses,
+            "invalidations": self._invalidations,
+            "receipt_bypasses": self._receipt_bypasses,
+            "entries": len(self._entries),
+            "max_entries": self.max_entries,
+        }

@@ -1,0 +1,136 @@
+"""Standalone CLI entry points for `sepasc` (SEPAS Native Compiler) and `sepas-vm` (Bytecode VM)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+from sepas import __version__
+from sepas.compiler.bytecode import CompiledModule, disassemble
+from sepas.compiler.codegen import compile_sepas
+from sepas.compiler.vm import SepasVM
+
+
+def main_compiler(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="sepasc",
+        description="sepasc — Standalone SEPAS Native Bytecode Compiler (.sepas -> .sepc)",
+    )
+    p.add_argument("--version", action="version", version=f"sepasc {__version__}")
+    p.add_argument("source", help="Input .sepas source file (or .sepc with --disasm)")
+    p.add_argument("-o", "--out", help="Output .sepc binary path (defaults to <stem>.sepc)")
+    p.add_argument("--disasm", action="store_true", help="Print native SEPAS bytecode disassembly")
+    p.add_argument("--run", action="store_true", help="Immediately execute the compiled .sepc on the SEPAS VM")
+    args = p.parse_args(argv)
+
+    src_path = Path(args.source)
+    if not src_path.is_file():
+        print(f"ERROR: File not found: {src_path}", file=sys.stderr)
+        return 2
+
+    if src_path.suffix == ".sepc":
+        mod = CompiledModule.load(src_path)
+        if args.disasm:
+            print(disassemble(mod))
+        if args.run:
+            return _print_vm_run(mod, as_json=False, run_probes=False)
+        return 0
+
+    src_text = src_path.read_text(encoding="utf-8")
+    mod, analysis = compile_sepas(src_text, filename=str(src_path))
+    if analysis.diagnostics.items:
+        print(analysis.diagnostics.format_all(src_text), file=sys.stderr)
+    if mod is None:
+        return 1
+
+    out_path = Path(args.out) if args.out else src_path.with_suffix(".sepc")
+    mod.save(out_path)
+    size_b = out_path.stat().st_size
+    print(
+        f"COMPILED: {src_path} -> {out_path} "
+        f"({size_b} bytes, {len(mod.seps)} Seps, {len(mod.pacts)} Pacts, {len(mod.walls)} Walls, SHA256={mod.source_sha256[:12]}...)"
+    )
+    if args.disasm:
+        print("")
+        print(disassemble(mod))
+    if args.run:
+        return _print_vm_run(mod, as_json=False, run_probes=False)
+    return 0
+
+
+def _print_vm_run(mod: CompiledModule, as_json: bool, run_probes: bool) -> int:
+    vm = SepasVM(mod)
+    res = vm.run()
+    if as_json:
+        payload = res.to_dict()
+        if run_probes:
+            payload["probes"] = vm.run_probes()
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        status = "STRAINED" if res.is_strained else "STASIS REACHED"
+        print(f"=== SEPAS NATIVE VM: {mod.realm_name} [{status}] (ops={res.bytecode_ops_executed}) ===")
+        for s in mod.seps:
+            v = res.values_display[s.name]
+            u = res.uncertainties_display[s.name]
+            u_str = f" ± {u:.4g}" if u > 1e-9 else ""
+            print(f"  ◎ {s.name:24s} {v:12.4g}{u_str:14s} {s.unit_name}")
+        if res.wall_statuses:
+            print("\nWALL Safety Margins:")
+            for w in res.wall_statuses:
+                tag = "VIOLATED" if w["violated"] else ("UNCERT-HAZARD" if w["uncertainty_hazard"] else "SAFE")
+                print(f"  ⊘ [{tag:13s}] {w['reason']:28s} margin = {w['margin_display']:.4g} {w['display_unit']}")
+        if run_probes:
+            print("\nPROBES:")
+            for pr in vm.run_probes():
+                print(f"  {'PASS' if pr['passed'] else 'FAIL'}  {pr['probe']}")
+    return 0 if not res.is_strained else 2
+
+
+def main_vm(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="sepas-vm",
+        description="sepas-vm — Native SEPAS Bytecode Virtual Machine (.sepc runner)",
+    )
+    p.add_argument("--version", action="version", version=f"sepas-vm {__version__}")
+    p.add_argument("bytecode", help="Compiled .sepc bytecode file")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.add_argument("--probes", action="store_true", help="Also execute embedded PROBE stress tests")
+    p.add_argument("--spectrum", action="store_true", help="Execute declared EXPLORE parameter sweep")
+    p.add_argument("--scenario", help="Apply a named SCENARIOS overlay before executing")
+    p.add_argument("--vitals", action="store_true", help="Include Equilibrator Vitals telemetry")
+    args = p.parse_args(argv)
+
+    bp = Path(args.bytecode)
+    if not bp.is_file():
+        print(f"ERROR: Bytecode file not found: {bp}", file=sys.stderr)
+        return 2
+    mod = CompiledModule.load(bp)
+    if args.spectrum:
+        out = SepasVM(mod).run_spectrum()
+        print(json.dumps(out, indent=2, sort_keys=True) if args.json else f"SPECTRUM: {out['point_count']} points evaluated for {mod.realm_name}")
+        return 0
+    if args.scenario:
+        vm = SepasVM(mod)
+        res = vm.run_scenario(args.scenario)
+        payload = res.to_dict()
+        if args.vitals:
+            payload["vitals"] = vm.run_vitals()
+        print(json.dumps(payload, indent=2, sort_keys=True) if args.json else f"SCENARIO {args.scenario}: {'STRAINED' if res.is_strained else 'STASIS REACHED'}")
+        return 0 if not res.is_strained else 2
+    if args.vitals and args.json:
+        vm = SepasVM(mod)
+        res = vm.run()
+        payload = res.to_dict()
+        payload["vitals"] = vm.run_vitals()
+        if args.probes:
+            payload["probes"] = vm.run_probes()
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0 if not res.is_strained else 2
+    return _print_vm_run(mod, as_json=args.json, run_probes=args.probes)
+
+
+if __name__ == "__main__":
+    sys.exit(main_compiler())
