@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import sys
 import threading
+import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sepas import __version__
 from sepas.compiler import ResonanceDebugger, SepasVM, compile_sepas, inspect_binary
@@ -31,6 +34,7 @@ from sepas.gui.template import render_workbench_html
 from sepas.gui.tracer import run_tracer_suite
 from sepas.gui.tutor import get_quiz_payload, get_tour_payload
 from sepas.ir import compile_to_pgir
+from sepas.units import UnitError, parse_unit
 from sepas.verifier import generate_strain_report, prove_walls
 
 DEFAULT_TEMPLATE = """\
@@ -86,6 +90,239 @@ def _find_examples_dir() -> Optional[Path]:
     return None
 
 
+_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+
+_ALT_UNIT_CANDIDATES: Dict[Tuple[int, ...], List[str]] = {
+    (0, 0, 0, 0, 1, 0, 0): ["celsius", "kelvin", "fahrenheit"],
+    (1, 0, 0, 0, 0, 0, 0): ["m", "cm", "mm", "km", "inch", "foot"],
+    (0, 1, 0, 0, 0, 0, 0): ["kg", "g", "mg", "tonne"],
+    (0, 0, 1, 0, 0, 0, 0): ["s", "ms", "min", "hour", "day"],
+    (2, 0, 0, 0, 0, 0, 0): ["m2", "cm2", "mm2"],
+    (3, 0, 0, 0, 0, 0, 0): ["m3", "liter", "ml"],
+    (0, 0, 0, 1, 0, 0, 0): ["A", "mA"],
+    (2, 1, -3, -1, 0, 0, 0): ["V", "mV"],
+    (1, 1, -2, 0, 0, 0, 0): ["N"],
+    (2, 1, -2, 0, 0, 0, 0): ["J", "kJ", "MJ"],
+    (2, 1, -3, 0, 0, 0, 0): ["W", "kW", "MW"],
+    (-1, 1, -2, 0, 0, 0, 0): ["Pa", "kPa", "MPa", "bar", "mbar", "atm", "mmHg"],
+    (0, 0, -1, 0, 0, 0, 0): ["Hz", "kHz"],
+    (0, 0, 0, 0, 0, 1, 0): ["mol", "mmol", "umol", "nmol"],
+}
+
+_DIMLESS_GROUPS: List[List[str]] = [
+    ["percent", "fraction", "ppm", "ppb"],
+    ["degree", "radian"],
+    ["usd", "eur", "gbp"],
+]
+
+
+def _finite_or_none(v: Any) -> Optional[float]:
+    if v is None:
+        return None
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _compute_alt_units(
+    unit_name: str,
+    unit_dim: Tuple[int, ...],
+    val_disp: float,
+    unc_disp: float,
+    low_disp: Optional[float],
+    high_disp: Optional[float],
+) -> List[Dict[str, Any]]:
+    """Compute exact compatible unit conversions via SEPAS dimensional algebra."""
+    try:
+        src_u = parse_unit(unit_name)
+    except UnitError:
+        return []
+    candidates: List[str] = list(_ALT_UNIT_CANDIDATES.get(tuple(unit_dim), []))
+    if not candidates:
+        u_low = unit_name.strip().lower()
+        for grp in _DIMLESS_GROUPS:
+            if u_low in grp or (u_low == "%" and "percent" in grp) or (u_low == "deg" and "degree" in grp) or (u_low == "rad" and "radian" in grp):
+                candidates = list(grp)
+                break
+    if not candidates:
+        return []
+    seen = set()
+    out: List[Dict[str, Any]] = []
+    # Keep original unit first for clean cycling
+    ordered = [unit_name] + [c for c in candidates if c.lower() != unit_name.strip().lower()]
+    for cand in ordered:
+        key = cand.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            tgt_u = parse_unit(cand)
+            if tgt_u.dim != src_u.dim:
+                continue
+            cv = src_u.convert_to(val_disp, tgt_u, is_delta=False)
+            cu = src_u.convert_to(unc_disp, tgt_u, is_delta=True) if unc_disp > 0 else 0.0
+            cl = src_u.convert_to(low_disp, tgt_u, is_delta=False) if low_disp is not None else None
+            ch = src_u.convert_to(high_disp, tgt_u, is_delta=False) if high_disp is not None else None
+            if not math.isfinite(cv):
+                continue
+            out.append({
+                "unit": cand,
+                "value": round(cv, 6),
+                "uncertainty": round(abs(cu), 6) if math.isfinite(cu) else 0.0,
+                "low": round(cl, 6) if (cl is not None and math.isfinite(cl)) else None,
+                "high": round(ch, 6) if (ch is not None and math.isfinite(ch)) else None,
+            })
+        except UnitError:
+            continue
+    return out
+
+
+def _build_pictograms(pgir: Any, res_dict: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build rich per-variable Resonance Lens instrument payloads from PGIR + VM result."""
+    vals_disp = res_dict.get("values_display", {})
+    vals_si = res_dict.get("values_si", {})
+    unc_disp = res_dict.get("uncertainties_display", {})
+    units_map = res_dict.get("units", {})
+    wall_statuses = res_dict.get("wall_statuses", [])
+    seps_dict = getattr(pgir, "seps", {})
+    if not isinstance(seps_dict, dict):
+        return []
+
+    deps_map: Dict[str, set] = {n: set() for n in seps_dict}
+    affects_map: Dict[str, set] = {n: set() for n in seps_dict}
+    walls_map: Dict[str, List[Dict[str, Any]]] = {n: [] for n in seps_dict}
+
+    for p in getattr(pgir, "pacts", []):
+        tgt = getattr(p, "explicit_target", None)
+        vars_in = [v for v in getattr(p, "vars_involved", []) if v in seps_dict]
+        if tgt and tgt in seps_dict:
+            for v in vars_in:
+                if v != tgt:
+                    deps_map[tgt].add(v)
+                    affects_map[v].add(tgt)
+        else:
+            for v1 in vars_in:
+                for v2 in vars_in:
+                    if v1 != v2:
+                        affects_map[v1].add(v2)
+
+    for sw in getattr(pgir, "sways", []):
+        tgt = getattr(sw, "target", "")
+        if tgt in seps_dict:
+            for v in getattr(sw, "source_vars", []):
+                if v in seps_dict and v != tgt:
+                    deps_map[tgt].add(v)
+                    affects_map[v].add(tgt)
+
+    wall_by_id = {w.get("wall_id"): w for w in wall_statuses if isinstance(w, dict)}
+    for w in getattr(pgir, "walls", []):
+        wid = getattr(w, "id", "")
+        ws = wall_by_id.get(wid, {})
+        for v in getattr(w, "vars_involved", []):
+            if v in seps_dict:
+                walls_map[v].append({
+                    "id": wid,
+                    "reason": getattr(w, "reason", ""),
+                    "violated": bool(ws.get("violated", False)),
+                    "uncertainty_hazard": bool(ws.get("uncertainty_hazard", False)),
+                    "margin_display": _finite_or_none(ws.get("margin_display")),
+                    "unit": str(ws.get("display_unit", "")),
+                })
+
+    ordered = sorted(seps_dict.values(), key=lambda s: (int(getattr(s, "line", 0)), str(getattr(s, "name", ""))))
+    pictograms: List[Dict[str, Any]] = []
+    for sep in ordered:
+        s_name = str(getattr(sep, "name", ""))
+        s_mode = str(getattr(sep, "mode", "derived")).lower()
+        s_unit = str(units_map.get(s_name, getattr(sep, "unit_name", "")))
+        s_val = _finite_or_none(vals_disp.get(s_name, 0.0)) or 0.0
+        s_val_si = _finite_or_none(vals_si.get(s_name, 0.0)) or 0.0
+        s_unc = _finite_or_none(unc_disp.get(s_name, 0.0)) or 0.0
+        s_conf = _finite_or_none(getattr(sep, "confidence_percent", 95.0)) or 95.0
+        si_low = _finite_or_none(getattr(sep, "si_low", None))
+        si_high = _finite_or_none(getattr(sep, "si_high", None))
+        si_nom = _finite_or_none(getattr(sep, "si_nominal", None))
+        s_low = _finite_or_none(sep.from_si(si_low)) if si_low is not None else None
+        s_high = _finite_or_none(sep.from_si(si_high)) if si_high is not None else None
+        s_nom = _finite_or_none(sep.from_si(si_nom)) if si_nom is not None else None
+
+        rel_walls = walls_map.get(s_name, [])
+        s_status = "calm"
+        if any(w["violated"] for w in rel_walls):
+            s_status = "strained"
+        elif any(w["uncertainty_hazard"] for w in rel_walls):
+            s_status = "near"
+        if s_low is not None and s_high is not None and s_high > s_low:
+            pos = (s_val - s_low) / (s_high - s_low)
+            if pos < -1e-6 or pos > 1.0 + 1e-6:
+                s_status = "strained"
+            elif s_status == "calm" and (pos < 0.08 or pos > 0.92):
+                s_status = "near"
+
+        alt_units = _compute_alt_units(
+            s_unit,
+            tuple(getattr(sep, "unit_dim", (0, 0, 0, 0, 0, 0, 0))),
+            s_val,
+            s_unc,
+            s_low,
+            s_high,
+        )
+        pictograms.append({
+            "name": s_name,
+            "mode": s_mode,
+            "line": int(getattr(sep, "line", 0)),
+            "value": round(s_val, 6),
+            "value_si": round(s_val_si, 9),
+            "unit": s_unit,
+            "uncertainty": round(abs(s_unc), 6),
+            "confidence": round(s_conf, 2),
+            "low": round(s_low, 6) if s_low is not None else None,
+            "high": round(s_high, 6) if s_high is not None else None,
+            "nominal": round(s_nom, 6) if s_nom is not None else None,
+            "status": s_status,
+            "deps": sorted(deps_map.get(s_name, set())),
+            "affects": sorted(affects_map.get(s_name, set())),
+            "walls": rel_walls,
+            "alt_units": alt_units,
+        })
+    return pictograms
+
+
+def _safe_filename(name: str, default: str, ext: str) -> str:
+    """Sanitize a filename for Content-Disposition headers and safe downloads."""
+    base = Path(name or default).stem
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
+    if not cleaned:
+        cleaned = default
+    return f"{cleaned[:64]}{ext}"
+
+
+def _is_safe_load_path(raw_path: str) -> Optional[Path]:
+    """Allow loading only .sepas files inside known safe directories."""
+    if not raw_path or "\x00" in raw_path:
+        return None
+    try:
+        cand = Path(raw_path).expanduser().resolve()
+    except Exception:
+        return None
+    if not cand.is_file() or cand.suffix.lower() != ".sepas":
+        return None
+    safe_roots: List[Path] = [Path.cwd().resolve()]
+    ex_dir = _find_examples_dir()
+    if ex_dir is not None:
+        safe_roots.append(ex_dir.resolve())
+        safe_roots.append(ex_dir.resolve().parent)
+    for root in safe_roots:
+        try:
+            cand.relative_to(root)
+            return cand
+        except ValueError:
+            continue
+    return None
+
+
 def _list_examples() -> List[Dict[str, str]]:
     ex_dir = _find_examples_dir()
     if ex_dir is None:
@@ -121,6 +358,22 @@ def create_gui_server(
             )
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+
+        def _origin_allowed(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            try:
+                parsed = urllib.parse.urlparse(origin)
+            except Exception:
+                return False
+            if parsed.scheme not in {"http", "https"}:
+                return False
+            host_hdr = (self.headers.get("Host") or "").split(":")[0].lower()
+            orig_host = (parsed.hostname or "").lower()
+            return orig_host in {"127.0.0.1", "localhost", host_hdr}
 
         def _send_json(self, obj: Dict[str, Any], status: int = 200) -> None:
             raw = json.dumps(obj).encode("utf-8")
@@ -132,9 +385,18 @@ def create_gui_server(
             self.wfile.write(raw)
 
         def _read_json(self) -> Dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
+            length_raw = self.headers.get("Content-Length", "0")
+            try:
+                length = int(length_raw)
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length header") from exc
+            if length < 0 or length > _MAX_REQUEST_BYTES:
+                raise ValueError("Request body exceeds 2 MB safety limit")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path in {"/", "/index.html"}:
@@ -163,39 +425,75 @@ def create_gui_server(
                 self._send_json({"ok": False, "error": f"Unknown route: {self.path}"}, status=404)
 
         def do_POST(self) -> None:  # noqa: N802
-            body = self._read_json()
+            if not self._origin_allowed():
+                self._send_json({"ok": False, "error": "Forbidden cross-origin request"}, status=403)
+                return
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
             src = str(body.get("source", ""))
             fname = str(body.get("filename", "untitled.sepas"))
 
             if self.path == "/api/load":
-                p = Path(str(body.get("path", "")))
-                if not p.is_file():
-                    self._send_json({"ok": False, "error": f"File not found: {p}"}, status=404)
+                p = _is_safe_load_path(str(body.get("path", "")))
+                if p is None:
+                    self._send_json({"ok": False, "error": "Access denied or file not found (only .sepas in safe workspace roots allowed)."}, status=403)
                     return
-                session.recent.append(str(p.resolve()))
-                self._send_json({"ok": True, "filename": str(p.resolve()), "source": p.read_text(encoding="utf-8")})
+                session.recent.append(str(p))
+                self._send_json({"ok": True, "filename": str(p), "source": p.read_text(encoding="utf-8")})
+                return
+            if self.path == "/api/download-sepas":
+                raw = src.encode("utf-8")
+                dl_name = _safe_filename(fname, "realm", ".sepas")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                self.send_header("Content-Length", str(len(raw)))
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(raw)
                 return
             if self.path == "/api/format":
                 mode = "ascii" if body.get("mode") == "ascii" else "unicode"
-                self._send_json({"ok": True, "formatted": format_source(src, mode=mode)})
+                try:
+                    formatted = format_source(src, mode=mode)
+                    self._send_json({"ok": True, "formatted": formatted, "mode": mode})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
                 return
             if self.path == "/api/compile":
                 mod, analysis = compile_sepas(src, filename=fname)
                 if not analysis.ok or mod is None:
-                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    self._send_json({
+                        "ok": False,
+                        "diagnostics": analysis.diagnostics.format_all(src),
+                        "diagnostic_items": [d.to_dict() for d in analysis.diagnostics.items],
+                    })
                     return
                 info = inspect_binary(mod)
-                self._send_json({"ok": True, "sepc_bytes": info["size_bytes"], "binary_info": info})
+                self._send_json({
+                    "ok": True,
+                    "sepc_bytes": info["size_bytes"],
+                    "binary_info": info,
+                    "diagnostic_items": [d.to_dict() for d in analysis.diagnostics.items],
+                })
                 return
             if self.path == "/api/download-sepc":
                 mod, analysis = compile_sepas(src, filename=fname)
                 if not analysis.ok or mod is None:
-                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)}, status=400)
+                    self._send_json({
+                        "ok": False,
+                        "diagnostics": analysis.diagnostics.format_all(src),
+                        "diagnostic_items": [d.to_dict() for d in analysis.diagnostics.items],
+                    }, status=400)
                     return
                 raw = mod.to_bytes()
+                dl_name = _safe_filename(mod.realm_name, "realm", ".sepc")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Disposition", f'attachment; filename="{mod.realm_name}.sepc"')
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
                 self.send_header("Content-Length", str(len(raw)))
                 self._security_headers()
                 self.end_headers()
@@ -204,12 +502,24 @@ def create_gui_server(
             if self.path == "/api/run":
                 mod, analysis = compile_sepas(src, filename=fname)
                 if not analysis.ok or mod is None:
-                    self._send_json({"ok": False, "diagnostics": analysis.diagnostics.format_all(src)})
+                    self._send_json({
+                        "ok": False,
+                        "diagnostics": analysis.diagnostics.format_all(src),
+                        "diagnostic_items": [d.to_dict() for d in analysis.diagnostics.items],
+                    })
                     return
                 res = SepasVM(mod).run()
+                res_dict = res.to_dict()
                 pgir, _ = compile_to_pgir(src, filename=fname)
                 svg = export_svg(pgir) if pgir.seps else svg_hbar_chart([])
-                self._send_json({"ok": True, "result": res.to_dict(), "svg": svg})
+                pictograms = _build_pictograms(pgir, res_dict)
+                self._send_json({
+                    "ok": True,
+                    "result": res_dict,
+                    "svg": svg,
+                    "pictograms": pictograms,
+                    "diagnostic_items": [d.to_dict() for d in analysis.diagnostics.items],
+                })
                 return
             if self.path == "/api/debug":
                 try:

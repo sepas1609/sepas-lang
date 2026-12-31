@@ -16,15 +16,28 @@ from sepas.compiler.bytecode import BytecodeChunk, CompiledModule, CompiledPact,
 from sepas.settler.ai_sway import AISwayPrediction, EmpiricalAISway, resolve_dataset_path
 
 
+_MAX_VM_STACK_DEPTH = 256
+
+
 def execute_chunk(chunk: BytecodeChunk, state: List[float]) -> float:
     """Execute a SEPAS stack-machine bytecode chunk natively against the SI state vector."""
     stack: List[float] = []
     consts = chunk.constants
+    n_consts = len(consts)
+    n_state = len(state)
     for ins in chunk.instructions:
         op = ins.op
         if op == OpCode.PUSH_CONST:
+            if len(stack) >= _MAX_VM_STACK_DEPTH:
+                raise RuntimeError("SEPAS VM stack depth limit exceeded.")
+            if not (0 <= ins.arg < n_consts):
+                raise RuntimeError(f"SEPAS VM constant index out of range: {ins.arg}")
             stack.append(consts[ins.arg])
         elif op == OpCode.LOAD_SEP:
+            if len(stack) >= _MAX_VM_STACK_DEPTH:
+                raise RuntimeError("SEPAS VM stack depth limit exceeded.")
+            if not (0 <= ins.arg < n_state):
+                raise RuntimeError(f"SEPAS VM Sep slot out of range: {ins.arg}")
             stack.append(float(state[ins.arg]))
         elif op == OpCode.ADD:
             b = stack.pop()

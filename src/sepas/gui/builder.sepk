@@ -17,10 +17,15 @@ BUILDER_STEPS: List[Dict[str, str]] = [
 ]
 
 
+def _sanitize_ident(raw: str, fallback: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in raw.strip())
+    return cleaned[:64] or fallback
+
+
 def build_realm_source(spec: Dict[str, Any]) -> Dict[str, Any]:
     """Emit guaranteed-valid `.sepas` source from structured wizard input and verify compile."""
-    name = str(spec.get("name", "Custom_Realm")).replace(" ", "_")
-    domain = str(spec.get("domain", "general-science")).replace(" ", "-")
+    name = _sanitize_ident(str(spec.get("name", "Custom_Realm")), "Custom_Realm").replace("-", "_")
+    domain = _sanitize_ident(str(spec.get("domain", "general-science")), "general-science").replace("_", "-")
     seps = spec.get("seps") or [
         {"name": "Input_Flux", "unit": "watts", "mode": "tunable 10 to 200"},
         {"name": "Net_Output", "unit": "watts", "mode": "derived"},

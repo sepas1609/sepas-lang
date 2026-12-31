@@ -1,7 +1,11 @@
 """SEPAS Native Workbench v2.0 HTML/CSS/Inline Script Template (`gui/template.sepk`).
 
-Zero external fonts, zero CDNs, pure SEPAS canon terminology, Crystal Light &
-Abyss Dark themes, keyboard-accessible Command Palette, and inline SVG charts.
+Zero external fonts, zero CDNs, pure SEPAS canon terminology, 6 accessible themes,
+first-time Startup Guide, Auto-Save Drafts, Live Error Line Highlighter, Floating
+Glyph Dock, Inline `/` Trigger Menu, Harmonic Observatory (role-native interactive
+SVG dials, Gaussian uncertainty lenses, causal resonance orbs, hexagonal anchor
+seals, live What-If ripple inspector, and interactive Unit Converter pills),
+Realm Diff, and self-contained offline HTML report export.
 """
 
 from __future__ import annotations
@@ -13,15 +17,1629 @@ from typing import Dict, List
 from sepas import __version__
 
 
+_WORKBENCH_TEMPLATE = r"""<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SEPAS Native Workbench v__VERSION__</title>
+<style>
+:root {
+  --bg: #f1f5f9;
+  --panel: #ffffff;
+  --surface: #f8fafc;
+  --ink: #0f172a;
+  --muted: #475569;
+  --border: #cbd5e1;
+  --accent: #0284c7;
+  --accent-2: #7c3aed;
+  --accent-soft: #e0f2fe;
+  --accent-ink: #ffffff;
+  --ok: #059669;
+  --ok-soft: #d1fae5;
+  --warn: #d97706;
+  --warn-soft: #fef3c7;
+  --bad: #dc2626;
+  --bad-soft: #fee2e2;
+  --dial-track: #e2e8f0;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+[data-theme="dark"] {
+  --bg: #080f1c;
+  --panel: #10192b;
+  --surface: #0c1424;
+  --ink: #e2e8f0;
+  --muted: #94a3b8;
+  --border: #23324d;
+  --accent: #22d3ee;
+  --accent-2: #a78bfa;
+  --accent-soft: #0e2a40;
+  --accent-ink: #06202a;
+  --ok: #34d399;
+  --ok-soft: #06342a;
+  --warn: #fbbf24;
+  --warn-soft: #382707;
+  --bad: #f87171;
+  --bad-soft: #3c1218;
+  --dial-track: #1e2d47;
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+[data-theme="forest"] {
+  --bg: #edf4ee;
+  --panel: #fafdfb;
+  --surface: #f2f8f3;
+  --ink: #132a1c;
+  --muted: #405b49;
+  --border: #b7ceb8;
+  --accent: #1b6b3a;
+  --accent-2: #0e7490;
+  --accent-soft: #d8f0df;
+  --accent-ink: #ffffff;
+  --ok: #15803d;
+  --ok-soft: #dcfce7;
+  --warn: #b45309;
+  --warn-soft: #fef3c7;
+  --bad: #b91c1c;
+  --bad-soft: #fee2e2;
+  --dial-track: #d4e6d6;
+}
+[data-theme="solar"] {
+  --bg: #fdf6e3;
+  --panel: #fffdf5;
+  --surface: #faf1d8;
+  --ink: #2c2416;
+  --muted: #6b5a3e;
+  --border: #e2d3b3;
+  --accent: #b45309;
+  --accent-2: #0e7490;
+  --accent-soft: #fef3c7;
+  --accent-ink: #ffffff;
+  --ok: #047857;
+  --ok-soft: #d1fae5;
+  --warn: #c2410c;
+  --warn-soft: #ffedd5;
+  --bad: #b91c1c;
+  --bad-soft: #fee2e2;
+  --dial-track: #eadec0;
+}
+[data-theme="cosmic"] {
+  --bg: #110c24;
+  --panel: #1b1436;
+  --surface: #15102c;
+  --ink: #f1eeff;
+  --muted: #a99fd4;
+  --border: #352b63;
+  --accent: #a78bfa;
+  --accent-2: #22d3ee;
+  --accent-soft: #2b2154;
+  --accent-ink: #110c24;
+  --ok: #34d399;
+  --ok-soft: #0b3329;
+  --warn: #fbbf24;
+  --warn-soft: #3a2909;
+  --bad: #fb7185;
+  --bad-soft: #3d1221;
+  --dial-track: #2e2457;
+  --shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
+}
+[data-theme="paper"] {
+  --bg: #f6f3ed;
+  --panel: #ffffff;
+  --surface: #faf8f4;
+  --ink: #1f2933;
+  --muted: #52606d;
+  --border: #d9e2ec;
+  --accent: #334e68;
+  --accent-2: #627d98;
+  --accent-soft: #e6ecf2;
+  --accent-ink: #ffffff;
+  --ok: #0e6f5c;
+  --ok-soft: #d7f1eb;
+  --warn: #b45309;
+  --warn-soft: #fef3c7;
+  --bad: #b42318;
+  --bad-soft: #fee4e2;
+  --dial-track: #dde4eb;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0; font-family: var(--sans); background: var(--bg); color: var(--ink);
+  display: flex; flex-direction: column; min-height: 100vh;
+}
+header {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+}
+header h1 { font-size: 1rem; margin: 0; letter-spacing: 0.02em; }
+.badge { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+.toolbar { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; align-items: center; }
+button, select, input {
+  font-family: var(--sans); font-size: 0.82rem; padding: 6px 10px; border-radius: 7px;
+  border: 1px solid var(--border); background: var(--panel); color: var(--ink);
+}
+button, select { cursor: pointer; }
+button:hover, button:focus-visible, select:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent-soft); }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+
+main {
+  display: grid; grid-template-columns: minmax(320px, 0.92fr) minmax(420px, 1.38fr);
+  gap: 12px; padding: 12px 16px; flex: 1;
+}
+@media (max-width: 1020px) { main { grid-template-columns: 1fr; } }
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow);
+}
+.card-head {
+  padding: 8px 12px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 0.82rem; font-weight: 600;
+}
+.file-actions { display: flex; gap: 4px; flex-wrap: wrap; margin-left: auto; }
+.file-actions button { padding: 4px 8px; font-size: 0.74rem; }
+
+/* Draft Auto-Save Banner */
+.draft-banner {
+  display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 7px 12px; background: var(--warn-soft); border-bottom: 1px solid var(--warn);
+  font-size: 0.78rem; color: var(--ink);
+}
+.draft-banner.open { display: flex; }
+.draft-banner button { padding: 3px 8px; font-size: 0.74rem; }
+
+/* Synchronized Editor with Live Error Line Highlighter */
+.editor-wrap {
+  position: relative; display: flex; flex: 1; min-height: 490px;
+  background: var(--panel); overflow: hidden;
+  font-family: var(--mono); font-size: 13px; line-height: 20px;
+}
+.editor-gutter {
+  width: 48px; flex-shrink: 0; background: var(--surface);
+  border-right: 1px solid var(--border); padding: 12px 0;
+  overflow: hidden; user-select: none; color: var(--muted);
+  font-size: 12px; line-height: 20px; text-align: right;
+}
+.gutter-line {
+  height: 20px; padding-right: 8px; display: flex; align-items: center; justify-content: flex-end; gap: 4px;
+}
+.gutter-line.err {
+  background: var(--bad-soft); color: var(--bad); font-weight: 700; cursor: pointer;
+}
+.gutter-line.warn {
+  background: var(--warn-soft); color: var(--warn); font-weight: 700; cursor: pointer;
+}
+.gutter-dot {
+  width: 6px; height: 6px; border-radius: 999px; display: inline-block; flex-shrink: 0;
+}
+.gutter-line.err .gutter-dot { background: var(--bad); }
+.gutter-line.warn .gutter-dot { background: var(--warn); }
+.editor-stage { position: relative; flex: 1; overflow: hidden; }
+.editor-backdrop {
+  position: absolute; inset: 0; padding: 12px; margin: 0;
+  pointer-events: none; overflow: hidden;
+  font-family: var(--mono); font-size: 13px; line-height: 20px;
+  white-space: pre; color: transparent; z-index: 1;
+}
+.hl-line { height: 20px; width: 100%; border-radius: 2px; }
+.hl-line.err {
+  background: rgba(220, 38, 38, 0.16);
+  box-shadow: inset 3px 0 0 var(--bad), inset 0 -2px 0 rgba(220, 38, 38, 0.55);
+}
+.hl-line.warn {
+  background: rgba(217, 119, 6, 0.14);
+  box-shadow: inset 3px 0 0 var(--warn), inset 0 -2px 0 rgba(217, 119, 6, 0.45);
+}
+textarea#editor {
+  position: relative; z-index: 2; width: 100%; height: 100%; min-height: 490px;
+  border: 0; margin: 0; padding: 12px; outline: none; resize: none;
+  background: transparent; color: var(--ink);
+  font-family: var(--mono); font-size: 13px; line-height: 20px;
+  white-space: pre; overflow: auto; tab-size: 2;
+}
+.diag-box {
+  padding: 8px 12px; font-size: 0.78rem; border-top: 1px solid var(--border);
+  background: var(--surface); max-height: 150px; overflow: auto;
+}
+.diag-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px; margin: 3px 4px 0 0; border-radius: 999px;
+  font-size: 0.73rem; border: 1px solid var(--bad); background: var(--bad-soft);
+  color: var(--bad); cursor: pointer; font-weight: 600;
+}
+.diag-chip.warn { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+
+.tabs { display: flex; gap: 4px; flex-wrap: wrap; padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.tab.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 700; }
+.pane { padding: 12px 14px; overflow: auto; max-height: 620px; font-size: 0.84rem; }
+.pane.hidden { display: none; }
+.guide-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 12px; margin-bottom: 10px;
+}
+
+/* Harmonic Observatory (Reinvented Resonance Lens) */
+.obs-hero {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 12px 14px; border-radius: 12px; margin: 6px 0 12px;
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface));
+  border: 1px solid var(--border);
+}
+.obs-ring-wrap { flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+.obs-hero-meta { flex: 1; min-width: 190px; }
+.obs-title { font-size: 0.96rem; font-weight: 800; letter-spacing: 0.01em; margin: 0 0 4px; }
+.obs-kpis { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.kpi-pill {
+  padding: 4px 10px; border-radius: 999px; background: var(--panel);
+  border: 1px solid var(--border); font-size: 0.74rem; font-weight: 600;
+}
+.kpi-pill.ok { border-color: var(--ok); color: var(--ok); }
+.kpi-pill.warn { border-color: var(--warn); color: var(--warn); }
+.kpi-pill.bad { border-color: var(--bad); color: var(--bad); }
+
+.obs-filters { display: flex; gap: 5px; flex-wrap: wrap; margin: 4px 0 10px; align-items: center; }
+.flt-btn {
+  padding: 3px 10px; border-radius: 999px; font-size: 0.73rem; font-weight: 600;
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+}
+.flt-btn.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+
+.obs-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px; margin: 6px 0 12px;
+}
+.obs-card {
+  position: relative; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 11px 12px; cursor: pointer; text-align: left;
+  display: flex; flex-direction: column; gap: 6px;
+  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.obs-card:hover { transform: translateY(-2px); border-color: var(--accent); box-shadow: var(--shadow); }
+.obs-card.active {
+  border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow);
+  background: var(--panel);
+}
+.obs-card.calm { border-top: 3px solid var(--ok); }
+.obs-card.near { border-top: 3px solid var(--warn); }
+.obs-card.strained { border-top: 3px solid var(--bad); }
+
+.obs-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+.obs-name { font-size: 0.82rem; font-weight: 800; word-break: break-word; line-height: 1.2; }
+.obs-mode {
+  font-size: 0.61rem; padding: 2px 6px; border-radius: 999px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.04em; flex-shrink: 0;
+  background: var(--accent-soft); color: var(--accent);
+}
+.obs-mode.tunable { background: var(--accent-soft); color: var(--accent); }
+.obs-mode.measured, .obs-mode.sensed_live { background: var(--ok-soft); color: var(--ok); }
+.obs-mode.fixed { background: var(--panel); color: var(--muted); border: 1px solid var(--border); }
+.obs-mode.derived, .obs-mode.observed { background: var(--warn-soft); color: var(--warn); }
+
+.obs-viz { display: flex; align-items: center; justify-content: center; min-height: 78px; }
+.obs-val-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.obs-val { font-family: var(--mono); font-size: 1.02rem; font-weight: 800; letter-spacing: -0.01em; }
+.unit-pill {
+  display: inline-flex; align-items: center; gap: 3px;
+  font-family: var(--mono); font-size: 0.7rem; font-weight: 600;
+  padding: 2px 7px; border-radius: 999px; border: 1px dashed var(--border);
+  background: var(--panel); color: var(--accent); cursor: pointer;
+}
+.unit-pill:hover { border-style: solid; border-color: var(--accent); background: var(--accent-soft); }
+.unit-pill.converted { border-style: solid; border-color: var(--accent-2); color: var(--accent-2); }
+.obs-sub { font-size: 0.69rem; color: var(--muted); display: flex; justify-content: space-between; gap: 4px; flex-wrap: wrap; }
+.obs-links { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
+.link-chip {
+  font-size: 0.63rem; padding: 1px 6px; border-radius: 999px;
+  background: var(--panel); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+}
+.link-chip:hover { border-color: var(--accent); color: var(--accent); }
+.dial-slider { width: 100%; accent-color: var(--accent); cursor: pointer; margin: 2px 0 0; }
+
+/* Live Causal Ripple Inspector */
+.inspector-box {
+  background: var(--surface); border: 1px solid var(--accent); border-radius: 12px;
+  padding: 12px 14px; margin: 8px 0 12px; font-size: 0.82rem;
+}
+.inspector-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.ripple-bar-bg { width: 84px; height: 8px; border-radius: 999px; background: var(--dial-track); overflow: hidden; display: inline-block; vertical-align: middle; }
+.ripple-bar-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.ripple-bar-fill.neg { background: var(--warn); }
+
+/* Wall Margin Compass */
+.wall-list { display: flex; flex-direction: column; gap: 7px; margin: 8px 0 12px; }
+.wall-row {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 8px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.wall-row.safe { border-left: 4px solid var(--ok); }
+.wall-row.hazard { border-left: 4px solid var(--warn); }
+.wall-row.bad { border-left: 4px solid var(--bad); }
+.wall-track { flex: 1; min-width: 110px; height: 9px; border-radius: 999px; background: var(--dial-track); overflow: hidden; }
+.wall-fill { height: 100%; border-radius: 999px; }
+
+.dropzone {
+  border: 2px dashed var(--border); border-radius: 8px; padding: 16px; text-align: center;
+  margin-bottom: 10px; color: var(--muted);
+}
+.dropzone.over { border-color: var(--accent); background: var(--accent-soft); }
+pre { background: var(--surface); padding: 10px; border-radius: 8px; overflow: auto; font-family: var(--mono); font-size: 0.78rem; white-space: pre-wrap; border: 1px solid var(--border); }
+table { width: 100%; border-collapse: collapse; font-size: 0.79rem; margin-bottom: 8px; }
+th, td { border-bottom: 1px solid var(--border); padding: 5px 7px; text-align: left; vertical-align: top; }
+.glyph-cell { font-size: 1.05rem; text-align: center; font-weight: 700; }
+.status-ok { color: var(--ok); font-weight: 700; }
+.status-bad { color: var(--bad); font-weight: 700; }
+.sepas-chart { max-width: 100%; height: auto; display: block; margin: 8px 0; }
+
+/* Floating Glyph Dock & Slash Menu */
+.glyph-fab {
+  position: fixed; right: 18px; bottom: 42px; z-index: 35;
+  background: var(--accent); color: var(--accent-ink); border: 0;
+  border-radius: 999px; padding: 9px 14px; font-weight: 700; font-size: 0.82rem;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.24); cursor: pointer;
+}
+.glyph-fab:hover { transform: translateY(-1px); }
+.glyph-dock {
+  position: fixed; right: 18px; bottom: 86px; z-index: 35;
+  width: min(360px, 90vw); max-height: 60vh; overflow: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  padding: 10px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.28);
+  display: none; flex-direction: column; gap: 8px;
+}
+.glyph-dock.open { display: flex; }
+.glyph-dock-head { display: flex; align-items: center; justify-content: space-between; font-size: 0.8rem; font-weight: 700; }
+.glyph-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.gbtn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; font-size: 0.8rem; justify-content: flex-start; }
+.gbtn span { font-size: 0.72rem; color: var(--muted); }
+.slash-menu {
+  position: fixed; z-index: 50; width: 250px; max-height: 220px; overflow: auto;
+  background: var(--panel); border: 1px solid var(--accent); border-radius: 10px;
+  padding: 6px; box-shadow: 0 10px 26px rgba(15, 23, 42, 0.25); display: none;
+  flex-direction: column; gap: 3px;
+}
+.slash-menu.open { display: flex; }
+.slash-item {
+  display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  padding: 5px 8px; border-radius: 6px; border: 0; background: transparent;
+  color: var(--ink); font-size: 0.79rem; text-align: left; cursor: pointer;
+}
+.slash-item:hover { background: var(--accent-soft); color: var(--accent); }
+
+.diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+.diff-grid textarea {
+  width: 100%; min-height: 150px; font-family: var(--mono); font-size: 0.76rem;
+  border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+  background: var(--surface); color: var(--ink); resize: vertical;
+}
+.diff-add { color: var(--ok); font-weight: 600; }
+.diff-del { color: var(--bad); font-weight: 600; }
+
+.modal-bg {
+  position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45);
+  display: none; align-items: flex-start; justify-content: center; padding-top: 8vh; z-index: 40;
+}
+.modal-bg.open { display: flex; }
+.modal {
+  width: min(560px, 92vw); background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; padding: 14px;
+}
+.modal input { width: 100%; margin-bottom: 8px; }
+footer {
+  padding: 6px 16px; font-size: 0.74rem; color: var(--muted);
+  border-top: 1px solid var(--border); background: var(--panel);
+  display: flex; gap: 14px; flex-wrap: wrap; align-items: center;
+}
+</style>
+</head>
+<body>
+<header role="banner">
+  <h1>SEPAS Native Workbench</h1>
+  <span class="badge">v__VERSION__ Spectrum</span>
+  <select id="example-select" aria-label="Load example Realm" onchange="loadExample(this.value)">
+    <option value="">Open Example Realm…</option>
+  </select>
+  <div class="toolbar">
+    <button type="button" id="btn-format" onclick="formatRealm('unicode')" title="Beautify source with Unicode glyphs">Format</button>
+    <button type="button" id="btn-format-ascii" onclick="formatRealm('ascii')" title="Convert glyphs to ASCII syntax">ASCII</button>
+    <button type="button" id="btn-compile" class="primary" onclick="compileRealm()" title="Compile to .sepc Harmonic Seal">Crystalize (.sepc)</button>
+    <button type="button" id="btn-run" class="primary" onclick="settleRealm()" title="Solve equilibrium and launch Harmonic Observatory">Settle Realm</button>
+    <button type="button" id="btn-probes" onclick="runProbes()" title="Execute WHAT IF / EXPECT probes">Probes</button>
+    <button type="button" id="btn-prove" onclick="proveRealm()" title="Check formal safety walls">Prove</button>
+    <button type="button" id="btn-palette" onclick="togglePalette()" title="Ctrl+K / Cmd+K">Commands</button>
+    <select id="theme-select" aria-label="Choose color theme" onchange="setTheme(this.value)">
+      <option value="light">Crystal Light</option>
+      <option value="dark">Abyss Dark</option>
+      <option value="forest">Forest Sage</option>
+      <option value="solar">Solar Amber</option>
+      <option value="cosmic">Cosmic Violet</option>
+      <option value="paper">Paper Classic</option>
+    </select>
+  </div>
+</header>
+
+<button type="button" id="glyph-fab" class="glyph-fab" onclick="toggleGlyphDock()" title="Show/Hide Floating Glyph Dock (Ctrl+G / Cmd+G)" aria-label="Toggle Floating Glyph Dock">◎ Glyphs</button>
+<aside id="glyph-dock" class="glyph-dock" aria-label="Floating SEPAS 19-Glyph Dock">
+  <div class="glyph-dock-head">
+    <span>SEPAS 19-Glyph Dock (Ctrl+G)</span>
+    <button type="button" onclick="toggleGlyphDock()" aria-label="Close Glyph Dock" style="padding:2px 7px;font-size:0.75rem;">✕</button>
+  </div>
+  <input id="glyph-filter" aria-label="Filter glyphs" title="Filter by glyph name (e.g. wall, sway, pact)" oninput="filterGlyphs(this.value)" style="padding:5px 8px;font-size:0.78rem;">
+  <div id="glyph-grid" class="glyph-grid">
+    __GLYPH_BUTTONS__
+  </div>
+</aside>
+
+<main>
+  <section class="card" aria-label="Realm Source Editor">
+    <div class="card-head">
+      <span id="filename-label">__INIT_FILENAME_HTML__</span>
+      <span id="status-pill" class="status-ok">Realm ready</span>
+      <div class="file-actions">
+        <button type="button" onclick="newRealm()" title="Create a new blank Realm">New</button>
+        <button type="button" onclick="saveSnapshot()" title="Save snapshot to Session Journal">Save</button>
+        <button type="button" onclick="downloadSepas()" title="Download .sepas source file to your laptop">Download .sepas</button>
+        <button type="button" onclick="downloadSepc()" title="Compile and download .sepc binary to your laptop">Download .sepc</button>
+      </div>
+    </div>
+    <div id="draft-banner" class="draft-banner" role="status">
+      <span id="draft-msg">Unsaved draft found.</span>
+      <button type="button" class="primary" onclick="restoreDraft()">Restore Draft</button>
+      <button type="button" onclick="discardDraft()">Discard</button>
+    </div>
+    <div class="editor-wrap">
+      <div id="editor-gutter" class="editor-gutter" aria-hidden="true"></div>
+      <div class="editor-stage">
+        <div id="editor-backdrop" class="editor-backdrop" aria-hidden="true"></div>
+        <textarea id="editor" spellcheck="false" wrap="off" aria-label="SEPAS Realm source code"></textarea>
+      </div>
+    </div>
+    <div id="diag-box" class="diag-box">Ready. Click <strong>Settle Realm</strong> to launch the <strong>Harmonic Observatory</strong>, or type <code>/</code> in the editor for inline glyphs.</div>
+  </section>
+
+  <section class="card" aria-label="Workbench Inspection Panels">
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tab-guide" class="tab active" onclick="showTab('guide')">Start Here (Guide)</button>
+      <button type="button" role="tab" id="tab-settle" class="tab" onclick="showTab('settle')">Settle &amp; Observatory</button>
+      <button type="button" role="tab" id="tab-seal" class="tab" onclick="showTab('seal')">Harmonic Seal (.sepc)</button>
+      <button type="button" role="tab" id="tab-tracer" class="tab" onclick="showTab('tracer')">Resonance Tracer</button>
+      <button type="button" role="tab" id="tab-builder" class="tab" onclick="showTab('builder')">Realm Builder</button>
+      <button type="button" role="tab" id="tab-diff" class="tab" onclick="showTab('diff')">Realm Diff</button>
+      <button type="button" role="tab" id="tab-journal" class="tab" onclick="showTab('journal')">Journal &amp; Receipts</button>
+      <button type="button" role="tab" id="tab-repl" class="tab" onclick="showTab('repl')">REPL</button>
+    </div>
+
+    <div id="pane-guide" class="pane" role="tabpanel">
+      <h2>Newcomer Guide &amp; Startup Guide — What Everything Does</h2>
+      <div class="guide-card">
+        <strong>Quick 3-Step Start:</strong>
+        <ol style="margin:6px 0 0 18px;padding:0;">
+          <li>Pick an example from <strong>Open Example Realm…</strong> or click <strong>New</strong> to write your own.</li>
+          <li>Click <strong>Crystalize (.sepc)</strong> to compile — any error highlights its exact line in crimson right inside the editor.</li>
+          <li>Click <strong>Settle Realm</strong> to launch the <strong>Harmonic Observatory</strong>: interactive radial dials, Gaussian uncertainty lenses, causal dependency orbs, clickable unit conversion pills, live What-If ripple sliders, and the Wall Margin Compass.</li>
+        </ol>
+      </div>
+
+      <h3>Unique Productivity Features</h3>
+      <table>
+        <thead><tr><th>Feature</th><th>How to Use It</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Auto-Save Drafts</strong></td><td>Every edit persists automatically in <code>localStorage</code> so closing the tab never loses your work.</td></tr>
+          <tr><td><strong>Live Error Highlighter</strong></td><td>Compile errors glow on the exact source line with clickable gutter dots that jump directly to the issue.</td></tr>
+          <tr><td><strong>Unit Converter Pills</strong></td><td>Click any variable's unit pill inside the Observatory (e.g. <code>celsius ⇄</code>) to cycle exact SI/imperial conversions.</td></tr>
+          <tr><td><strong>Floating Glyph Dock &amp; <code>/</code></strong></td><td>Press <code>Ctrl+G</code> (or click <code>◎ Glyphs</code>), or type <code>/</code> inside the editor to insert any glyph without leaving the keyboard.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>File Types &amp; Running From Terminal (Without GUI)</h3>
+      <div class="guide-card">
+        <p style="margin:0 0 6px;"><strong><code>.sepas</code></strong> — Human-readable source. &nbsp; <strong><code>.sepc</code></strong> — Compiled binary Harmonic Seal. &nbsp; <strong>Receipt</strong> — Verifiable JSON proof report.</p>
+        <pre>./bin/sepas run path/to/your_file.sepas
+./bin/sepas compile path/to/your_file.sepas -o out.sepc
+./bin/sepas run out.sepc
+./bin/sepas prove path/to/your_file.sepas</pre>
+      </div>
+
+      <h3>19 Bijective SEPAS Glyphs</h3>
+      <table><thead><tr><th>Glyph</th><th>ASCII</th><th>Role</th></tr></thead><tbody>__CHEAT_ROWS__</tbody></table>
+    </div>
+
+    <div id="pane-settle" class="pane hidden" role="tabpanel">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        <div id="settle-summary">Run <strong>Settle Realm</strong> to launch the <strong>Harmonic Observatory</strong> and Wall Margin Compass.</div>
+        <button type="button" id="btn-export-html" onclick="exportHtmlSnapshot()" title="Download a single self-contained offline HTML report">Export HTML Report</button>
+      </div>
+      <div id="obs-hero"></div>
+      <div id="obs-filters" class="obs-filters"></div>
+      <div id="settle-pictograms"></div>
+      <div id="picto-inspector" class="inspector-box" style="display:none;"></div>
+      <div id="settle-walls"></div>
+      <div id="settle-svg"></div>
+      <div id="settle-extra"></div>
+    </div>
+
+    <div id="pane-seal" class="pane hidden" role="tabpanel">
+      <div id="seal-drop" class="dropzone" tabindex="0">Drop a compiled <code>.sepc</code> Harmonic Seal here to inspect pulses and run Resonance Tracer without source.</div>
+      <div id="seal-output">Click <strong>Crystalize (.sepc)</strong> to build and inspect the Seal Matrix &amp; Pulse Frequency.</div>
+    </div>
+
+    <div id="pane-tracer" class="pane hidden" role="tabpanel">
+      <button type="button" class="primary" onclick="runTracer()">Run Dual-Mode Resonance Tracer</button>
+      <div id="tracer-output" style="margin-top:8px;">Traces strain backward through raw source or compiled <code>.sepc</code> seals (Tornado Trace, Causal Bloom, Gradient Rose, Auto-Heal).</div>
+    </div>
+
+    <div id="pane-builder" class="pane hidden" role="tabpanel">
+      <h3>7-Step Guided Realm Builder</h3>
+      <label>Realm Name: <input id="bld-name" value="Thermal_Lab"></label>
+      <label>Domain: <input id="bld-domain" value="thermo-control"></label>
+      <button type="button" class="primary" onclick="runBuilder()">Generate &amp; Verify Realm</button>
+      <div id="builder-output" style="margin-top:8px;"></div>
+    </div>
+
+    <div id="pane-diff" class="pane hidden" role="tabpanel">
+      <h3>Side-by-Side Realm Diff</h3>
+      <p style="margin:0 0 8px;color:var(--muted);">Compare a baseline Realm against your current editor code to spot added or removed declarations.</p>
+      <div class="diff-grid">
+        <div>
+          <label for="diff-base"><strong>Baseline (.sepas)</strong></label>
+          <textarea id="diff-base" spellcheck="false" aria-label="Baseline Realm source"></textarea>
+        </div>
+        <div>
+          <label for="diff-curr"><strong>Current (from editor)</strong></label>
+          <textarea id="diff-curr" spellcheck="false" aria-label="Current Realm source"></textarea>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+        <button type="button" onclick="loadCurrentIntoDiff('base')">Copy Editor → Baseline</button>
+        <button type="button" onclick="loadCurrentIntoDiff('curr')">Copy Editor → Current</button>
+        <button type="button" class="primary" onclick="runRealmDiff()">Compare Realms</button>
+      </div>
+      <div id="diff-output"></div>
+    </div>
+
+    <div id="pane-journal" class="pane hidden" role="tabpanel">
+      <button type="button" onclick="saveSnapshot()">Save Snapshot</button>
+      <button type="button" onclick="buildReport()">Build Lab Report</button>
+      <div id="journal-output" style="margin-top:8px;"></div>
+    </div>
+
+    <div id="pane-repl" class="pane hidden" role="tabpanel">
+      <div style="display:flex;gap:6px;">
+        <input id="repl-input" aria-label="REPL command (:settle, :check, :seps, :walls, :help)" title=":settle | :check | :seps | :walls | :help" style="flex:1;padding:6px 8px;">
+        <button type="button" class="primary" onclick="runRepl()">Send</button>
+      </div>
+      <pre id="repl-output" style="margin-top:8px;">Ready.</pre>
+    </div>
+  </section>
+</main>
+
+<div id="slash-menu" class="slash-menu" role="listbox" aria-label="Inline slash glyph picker"></div>
+
+<div id="cmd-palette" class="modal-bg" role="dialog" aria-modal="true" aria-label="Command Palette">
+  <div class="modal">
+    <input id="cmd-filter" aria-label="Filter commands" title="Jump to command…" oninput="filterCommands(this.value)">
+    <div id="cmd-list" style="display:flex;flex-direction:column;gap:4px;"></div>
+    <button type="button" style="margin-top:8px;" onclick="togglePalette()">Close (Esc)</button>
+  </div>
+</div>
+
+<footer>
+  <span>Zero-Dependency Local Workbench</span>
+  <span>svgHBarChart • Deterministic Inline SVG</span>
+  <span id="draft-status">Auto-save ready</span>
+  <span id="theme-label" style="margin-left:auto;">Theme: Crystal Light</span>
+</footer>
+
+<script>
+const INIT_SRC = __INIT_SRC_JS__;
+const INIT_FILE = __INIT_FILE_JS__;
+const EXAMPLES = __EXAMPLES_JS__;
+const DRAFT_KEY = "sepas_draft_v2";
+const THEME_NAMES = {
+  light: "Crystal Light",
+  dark: "Abyss Dark",
+  forest: "Forest Sage",
+  solar: "Solar Amber",
+  cosmic: "Cosmic Violet",
+  paper: "Paper Classic",
+};
+const COMMANDS = [
+  { label: "New Realm", run: () => newRealm() },
+  { label: "Crystalize (.sepc)", run: () => compileRealm() },
+  { label: "Settle Realm (Harmonic Observatory)", run: () => settleRealm() },
+  { label: "Download .sepas Source", run: () => downloadSepas() },
+  { label: "Download .sepc Binary", run: () => downloadSepc() },
+  { label: "Export Shareable HTML Report", run: () => exportHtmlSnapshot() },
+  { label: "Run Dual-Mode Resonance Tracer", run: () => { showTab("tracer"); runTracer(); } },
+  { label: "Run Probes", run: () => runProbes() },
+  { label: "Prove Walls", run: () => proveRealm() },
+  { label: "Format Unicode", run: () => formatRealm("unicode") },
+  { label: "Format ASCII", run: () => formatRealm("ascii") },
+  { label: "Toggle Floating Glyph Dock (Ctrl+G)", run: () => toggleGlyphDock() },
+  { label: "Save Session Snapshot", run: () => { showTab("journal"); saveSnapshot(); } },
+  { label: "Open Startup Guide", run: () => showTab("guide") },
+];
+
+const editor = document.getElementById("editor");
+const gutter = document.getElementById("editor-gutter");
+const backdrop = document.getElementById("editor-backdrop");
+editor.value = INIT_SRC;
+let currentFile = INIT_FILE;
+let currentDiags = [];
+let diagLineMap = {};
+let lastPictograms = [];
+let lastRunResult = null;
+let unitChoice = {};
+let obsFilter = "all";
+let activePictoIdx = -1;
+let _sliderTimer = null;
+let _draftTimer = null;
+let _pendingDraft = null;
+
+function escHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtNum(v) {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  const a = Math.abs(n);
+  if (a === 0) return "0";
+  if (a >= 1e6 || a < 1e-3) return n.toExponential(3);
+  return String(Number(n.toPrecision(5)));
+}
+
+function setStatus(text, ok) {
+  const pill = document.getElementById("status-pill");
+  pill.textContent = text;
+  pill.className = ok ? "status-ok" : "status-bad";
+}
+
+/* ---------- Examples & Themes ---------- */
+(function populateExamples() {
+  const sel = document.getElementById("example-select");
+  for (const ex of EXAMPLES) {
+    const opt = document.createElement("option");
+    opt.value = ex.path; opt.textContent = ex.name;
+    sel.appendChild(opt);
+  }
+})();
+
+function setTheme(name) {
+  const safe = THEME_NAMES[name] ? name : "light";
+  document.documentElement.setAttribute("data-theme", safe);
+  document.getElementById("theme-select").value = safe;
+  document.getElementById("theme-label").textContent = "Theme: " + THEME_NAMES[safe];
+  try { localStorage.setItem("sepas_theme", safe); } catch (_e) {}
+}
+(function initTheme() {
+  try {
+    const saved = localStorage.getItem("sepas_theme");
+    if (saved && THEME_NAMES[saved]) setTheme(saved);
+  } catch (_e) {}
+})();
+
+/* ---------- Auto-Save Drafts in localStorage ---------- */
+function saveDraftNow() {
+  try {
+    const payload = { source: editor.value, filename: currentFile, savedAt: new Date().toISOString() };
+    localStorage.setItem(DRAFT_KEY, JSON.stringify(payload));
+    const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    document.getElementById("draft-status").textContent = "Draft saved " + ts;
+  } catch (_e) {
+    document.getElementById("draft-status").textContent = "Draft storage unavailable";
+  }
+}
+
+function scheduleDraftSave() {
+  if (_draftTimer) clearTimeout(_draftTimer);
+  _draftTimer = setTimeout(saveDraftNow, 400);
+}
+
+(function checkExistingDraft() {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    if (!raw) return;
+    const d = JSON.parse(raw);
+    if (d && typeof d.source === "string" && d.source.trim() && d.source !== INIT_SRC) {
+      _pendingDraft = d;
+      const when = d.savedAt ? new Date(d.savedAt).toLocaleString() : "previous session";
+      document.getElementById("draft-msg").textContent = "Unsaved draft found (" + (d.filename || "untitled.sepas") + ", " + when + ").";
+      document.getElementById("draft-banner").classList.add("open");
+    }
+  } catch (_e) {}
+})();
+
+function restoreDraft() {
+  if (!_pendingDraft) return;
+  editor.value = _pendingDraft.source;
+  currentFile = _pendingDraft.filename || currentFile;
+  document.getElementById("filename-label").textContent = currentFile;
+  document.getElementById("draft-banner").classList.remove("open");
+  _pendingDraft = null;
+  clearDiagnostics();
+  renderEditorDecorations();
+  setStatus("Draft restored", true);
+}
+
+function discardDraft() {
+  try { localStorage.removeItem(DRAFT_KEY); } catch (_e) {}
+  _pendingDraft = null;
+  document.getElementById("draft-banner").classList.remove("open");
+  document.getElementById("draft-status").textContent = "Draft cleared";
+}
+
+/* ---------- Live Error Line Highlighter & Synchronized Gutter ---------- */
+function renderEditorDecorations() {
+  const lines = editor.value.split("\n");
+  const count = Math.max(lines.length, 24);
+  let gHtml = "";
+  let bHtml = "";
+  for (let i = 1; i <= count; i++) {
+    const info = diagLineMap[i];
+    if (info) {
+      const cls = info.severity === "warning" ? "warn" : "err";
+      const tip = escHtml("Line " + i + ": " + info.title + " — " + info.message);
+      gHtml += "<div class='gutter-line " + cls + "' title='" + tip + "' onclick='jumpToLine(" + i + ", " + (info.column || 1) + ")'><span class='gutter-dot'></span>" + i + "</div>";
+      bHtml += "<div class='hl-line " + cls + "'></div>";
+    } else {
+      gHtml += "<div class='gutter-line'>" + i + "</div>";
+      bHtml += "<div class='hl-line'></div>";
+    }
+  }
+  gutter.innerHTML = gHtml;
+  backdrop.innerHTML = bHtml;
+  syncEditorScroll();
+}
+
+function syncEditorScroll() {
+  gutter.scrollTop = editor.scrollTop;
+  backdrop.scrollTop = editor.scrollTop;
+  backdrop.scrollLeft = editor.scrollLeft;
+}
+
+function jumpToLine(lineNo, colNo) {
+  const lines = editor.value.split("\n");
+  const target = Math.max(1, Math.min(lines.length, Number(lineNo) || 1));
+  let offset = 0;
+  for (let i = 0; i < target - 1; i++) offset += lines[i].length + 1;
+  const col = Math.max(0, (Number(colNo) || 1) - 1);
+  const start = offset + Math.min(col, lines[target - 1].length);
+  const end = offset + lines[target - 1].length;
+  editor.focus();
+  editor.setSelectionRange(start, end);
+  const targetScroll = Math.max(0, (target - 4) * 20);
+  editor.scrollTop = targetScroll;
+  syncEditorScroll();
+}
+
+function applyDiagnostics(items, fallbackText, okSummary) {
+  currentDiags = Array.isArray(items) ? items : [];
+  diagLineMap = {};
+  for (const d of currentDiags) {
+    if (d && d.span && Number(d.span.line) > 0) {
+      const ln = Number(d.span.line);
+      if (!diagLineMap[ln] || d.severity === "error") {
+        diagLineMap[ln] = {
+          severity: d.severity || "error",
+          title: d.title || d.code || "Issue",
+          message: d.message || "",
+          suggestion: d.suggestion || "",
+          column: Number(d.span.column) || 1,
+        };
+      }
+    }
+  }
+  renderEditorDecorations();
+  const box = document.getElementById("diag-box");
+  if (!currentDiags.length && !fallbackText) {
+    box.innerHTML = escHtml(okSummary || "0 errors — clean.");
+    return;
+  }
+  let htmlOut = "";
+  if (currentDiags.length) {
+    htmlOut += "<div>" + currentDiags.map((d) => {
+      const ln = d.span && d.span.line ? Number(d.span.line) : 0;
+      const col = d.span && d.span.column ? Number(d.span.column) : 1;
+      const cls = d.severity === "warning" ? "diag-chip warn" : "diag-chip";
+      const lbl = (ln ? "Line " + ln + " · " : "") + (d.title || d.code || "Diagnostic");
+      const click = ln ? ("onclick='jumpToLine(" + ln + "," + col + ")'") : "";
+      return "<button type='button' class='" + cls + "' " + click + " title='" + escHtml(d.message || "") + "'>" + escHtml(lbl) + "</button>";
+    }).join("") + "</div>";
+    const first = currentDiags[0];
+    htmlOut += "<div style='margin-top:5px;color:var(--muted);'>" + escHtml(first.message || "") +
+      (first.suggestion ? " <strong style='color:var(--ok);'>Fix:</strong> " + escHtml(first.suggestion) : "") + "</div>";
+  } else {
+    htmlOut = "<pre style='margin:4px 0 0;'>" + escHtml(fallbackText) + "</pre>";
+  }
+  box.innerHTML = htmlOut;
+}
+
+function clearDiagnostics() {
+  currentDiags = [];
+  diagLineMap = {};
+  renderEditorDecorations();
+}
+
+editor.addEventListener("scroll", syncEditorScroll);
+editor.addEventListener("input", () => {
+  scheduleDraftSave();
+  renderEditorDecorations();
+  const pos = editor.selectionStart;
+  const before = editor.value.slice(0, pos);
+  const m = before.match(/(?:^|\s)\/([A-Za-z]*)$/);
+  if (m) {
+    slashStart = pos - m[1].length - 1;
+    openSlashMenu(m[1]);
+  } else {
+    closeSlashMenu();
+  }
+});
+renderEditorDecorations();
+
+/* ---------- Tabs, Palette, Floating Dock & Slash Menu ---------- */
+function showTab(name) {
+  for (const el of document.querySelectorAll(".pane")) el.classList.add("hidden");
+  for (const el of document.querySelectorAll(".tab")) el.classList.remove("active");
+  const pane = document.getElementById("pane-" + name);
+  const tab = document.getElementById("tab-" + name);
+  if (pane) pane.classList.remove("hidden");
+  if (tab) tab.classList.add("active");
+}
+
+function toggleGlyphDock() {
+  const d = document.getElementById("glyph-dock");
+  d.classList.toggle("open");
+  if (d.classList.contains("open")) {
+    const inp = document.getElementById("glyph-filter");
+    if (inp) inp.focus();
+  }
+}
+
+function filterGlyphs(q) {
+  const ql = (q || "").toLowerCase();
+  for (const btn of document.querySelectorAll("#glyph-grid .gbtn")) {
+    const txt = (btn.getAttribute("title") || btn.textContent || "").toLowerCase();
+    btn.style.display = (!ql || txt.includes(ql)) ? "inline-flex" : "none";
+  }
+}
+
+function insertGlyph(txt) {
+  const s = editor.selectionStart, e = editor.selectionEnd;
+  editor.value = editor.value.slice(0, s) + txt + editor.value.slice(e);
+  editor.selectionStart = editor.selectionEnd = s + txt.length;
+  scheduleDraftSave();
+  renderEditorDecorations();
+  editor.focus();
+}
+
+const SLASH_GLYPHS = [
+  ["◎", "Sep (quantity)"], ["↗", "Positive Sway"], ["↘", "Negative Sway"],
+  ["≡", "Identity Pact"], ["⇄", "Bidirectional Pact"], ["⫶", "Pass (regime)"],
+  ["⊘", "Wall (hard limit)"], ["✦", "Stasis (goal)"], ["◉", "Observe (telemetry)"],
+  ["⟳", "Feedback (control)"], ["⬡", "Envelope (safe band)"], ["◫", "Field (space)"],
+  ["∿", "Rhythm (cycle)"], ["⤺", "Echo (lag)"], ["±", "Uncertainty"],
+  ["⇌", "Bridge (link)"], ["◇", "Spectrum (sweep)"], ["⇢", "Pulse-Step"], ["≋", "Assimilation"],
+];
+let slashStart = -1;
+function closeSlashMenu() {
+  document.getElementById("slash-menu").classList.remove("open");
+  slashStart = -1;
+}
+function openSlashMenu(filterText) {
+  const menu = document.getElementById("slash-menu");
+  const ql = (filterText || "").toLowerCase();
+  const items = SLASH_GLYPHS.filter((g) => !ql || g[1].toLowerCase().includes(ql) || g[0].includes(ql));
+  if (!items.length) { closeSlashMenu(); return; }
+  const rect = editor.getBoundingClientRect();
+  menu.style.left = Math.max(12, Math.min(window.innerWidth - 266, rect.left + 24)) + "px";
+  menu.style.top = Math.max(12, Math.min(window.innerHeight - 236, rect.top + 80)) + "px";
+  menu.innerHTML = items.map((g, idx) =>
+    "<button type='button' class='slash-item' onclick='applySlashByIndex(" + idx + "," + JSON.stringify(ql) + ")'>" +
+    "<span><strong>" + escHtml(g[0]) + "</strong> " + escHtml(g[1]) + "</span></button>"
+  ).join("");
+  menu.classList.add("open");
+}
+function applySlashByIndex(idx, ql) {
+  const items = SLASH_GLYPHS.filter((g) => !ql || g[1].toLowerCase().includes(ql) || g[0].includes(ql));
+  const picked = items[idx];
+  if (!picked) return;
+  const glyphTxt = picked[0] + " ";
+  const endPos = editor.selectionStart;
+  const startPos = slashStart >= 0 ? slashStart : Math.max(0, endPos - 1);
+  editor.value = editor.value.slice(0, startPos) + glyphTxt + editor.value.slice(endPos);
+  editor.selectionStart = editor.selectionEnd = startPos + glyphTxt.length;
+  closeSlashMenu();
+  scheduleDraftSave();
+  renderEditorDecorations();
+  editor.focus();
+}
+
+function togglePalette() {
+  const m = document.getElementById("cmd-palette");
+  m.classList.toggle("open");
+  if (m.classList.contains("open")) {
+    filterCommands("");
+    document.getElementById("cmd-filter").focus();
+  }
+}
+
+function filterCommands(q) {
+  const list = document.getElementById("cmd-list");
+  list.innerHTML = "";
+  const ql = (q || "").toLowerCase();
+  for (const c of COMMANDS) {
+    if (ql && !c.label.toLowerCase().includes(ql)) continue;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = c.label;
+    b.onclick = () => { togglePalette(); c.run(); };
+    list.appendChild(b);
+  }
+}
+
+document.addEventListener("keydown", (ev) => {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+    ev.preventDefault(); togglePalette();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "g") {
+    ev.preventDefault(); toggleGlyphDock();
+  } else if (ev.key === "Escape") {
+    document.getElementById("cmd-palette").classList.remove("open");
+    document.getElementById("glyph-dock").classList.remove("open");
+    closeSlashMenu();
+  }
+});
+
+/* ---------- API Helpers & File Actions ---------- */
+async function postJson(path, body) {
+  const res = await fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return await res.json();
+}
+
+function triggerBlobDownload(blob, fallbackName) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = fallbackName;
+  document.body.appendChild(a);
+  a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function newRealm() {
+  const raw = window.prompt("New Realm name:", "My_Custom_Realm");
+  if (!raw) return;
+  const clean = raw.trim().replace(/[^A-Za-z0-9_]+/g, "_") || "My_Custom_Realm";
+  currentFile = clean.toLowerCase() + ".sepas";
+  document.getElementById("filename-label").textContent = currentFile;
+  editor.value =
+    "REALM   " + clean + "\n" +
+    "  DOMAIN   custom-model\n\n" +
+    "  ◎ Input_A   in celsius    measured 20.0 ± 0.5\n" +
+    "  ◎ Gain_K    in kelvin     tunable 0 to 25\n" +
+    "  ◎ Output_Y  in celsius    derived\n\n" +
+    "  PACT\n" +
+    "    Output_Y  ≡  Input_A + Gain_K\n\n" +
+    "  WALL\n" +
+    "    ⊘ Max_Output  holds  Output_Y  below 42.0 celsius\n\n" +
+    "  STASIS\n" +
+    "    ✦ Gain_K  minimized  secondary\n";
+  clearDiagnostics();
+  scheduleDraftSave();
+  setStatus("New Realm created", true);
+  applyDiagnostics([], "", "Created " + currentFile + ". Edit and click Crystalize (.sepc) or Settle Realm.");
+}
+
+async function downloadSepas() {
+  try {
+    const res = await fetch("/api/download-sepas", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: editor.value, filename: currentFile }),
+    });
+    if (!res.ok) { setStatus("Download failed", false); return; }
+    const blob = await res.blob();
+    const fname = currentFile.endsWith(".sepas") ? currentFile : (currentFile + ".sepas");
+    triggerBlobDownload(blob, fname.split("/").pop());
+    setStatus("Downloaded .sepas", true);
+  } catch (_e) { setStatus("Download failed", false); }
+}
+
+async function downloadSepc() {
+  try {
+    const res = await fetch("/api/download-sepc", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: editor.value, filename: currentFile }),
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      setStatus("Compile required", false);
+      applyDiagnostics(err.diagnostic_items || [], err.diagnostics || "Fix compile errors before downloading .sepc.");
+      return;
+    }
+    const blob = await res.blob();
+    const base = currentFile.split("/").pop().replace(/\.sepas$/i, "");
+    triggerBlobDownload(blob, (base || "realm") + ".sepc");
+    setStatus("Downloaded .sepc", true);
+  } catch (_e) { setStatus("Download failed", false); }
+}
+
+async function loadExample(path) {
+  if (!path) return;
+  const data = await postJson("/api/load", { path });
+  if (data.ok) {
+    editor.value = data.source;
+    currentFile = data.filename;
+    document.getElementById("filename-label").textContent = currentFile;
+    clearDiagnostics();
+    scheduleDraftSave();
+    setStatus("Example loaded", true);
+    applyDiagnostics([], "", "Loaded " + currentFile.split("/").pop() + ". Click Settle Realm to open the Observatory.");
+  } else {
+    setStatus("Load blocked", false);
+    applyDiagnostics([], data.error || "Could not load file.");
+  }
+}
+
+async function formatRealm(mode) {
+  const data = await postJson("/api/format", { source: editor.value, mode });
+  if (data.ok) {
+    editor.value = data.formatted;
+    scheduleDraftSave();
+    renderEditorDecorations();
+    setStatus("Formatted (" + (data.mode || mode) + ")", true);
+    applyDiagnostics([], "", "Source formatted cleanly in " + (data.mode || mode) + " mode.");
+  } else {
+    setStatus("Format error", false);
+    applyDiagnostics([], data.error || "Could not format source.");
+  }
+}
+
+async function compileRealm() {
+  const data = await postJson("/api/compile", { source: editor.value, filename: currentFile });
+  showTab("seal");
+  if (!data.ok) {
+    setStatus("Diagnostics found", false);
+    applyDiagnostics(data.diagnostic_items || [], data.diagnostics || "Compile failed.");
+    document.getElementById("seal-output").innerHTML = "<pre>" + escHtml(data.diagnostics || "") + "</pre>";
+    return;
+  }
+  setStatus("Realm resonates", true);
+  applyDiagnostics(data.diagnostic_items || [], "", "0 errors — Harmonic Seal ready (" + data.sepc_bytes + " bytes).");
+  document.getElementById("seal-output").innerHTML =
+    "<p class='status-ok'>SEPC verified • " + escHtml(data.sepc_bytes) + " bytes • " + escHtml(data.binary_info.total_instructions) + " pulses</p>" +
+    "<pre>" + escHtml(data.binary_info.hex_preview) + "</pre>" +
+    "<pre>" + escHtml(data.binary_info.disassembly) + "</pre>";
+}
+
+/* ---------- Harmonic Observatory (Unique Interactive Variable Pictograms) ---------- */
+function statusColor(status) {
+  if (status === "strained") return "var(--bad)";
+  if (status === "near") return "var(--warn)";
+  return "var(--ok)";
+}
+
+function getActiveUnitView(p, idx) {
+  const alts = Array.isArray(p.alt_units) ? p.alt_units : [];
+  const ci = unitChoice[idx] || 0;
+  if (alts.length && alts[ci]) {
+    return {
+      unit: alts[ci].unit,
+      value: alts[ci].value,
+      uncertainty: alts[ci].uncertainty,
+      low: alts[ci].low,
+      high: alts[ci].high,
+      converted: ci > 0,
+      hasAlts: alts.length > 1,
+      alts,
+      choiceIdx: ci,
+    };
+  }
+  return {
+    unit: p.unit,
+    value: p.value,
+    uncertainty: p.uncertainty,
+    low: p.low,
+    high: p.high,
+    converted: false,
+    hasAlts: false,
+    alts: [],
+    choiceIdx: 0,
+  };
+}
+
+function cycleUnit(ev, idx) {
+  ev.stopPropagation();
+  const p = lastPictograms[idx];
+  if (!p || !Array.isArray(p.alt_units) || p.alt_units.length <= 1) return;
+  unitChoice[idx] = ((unitChoice[idx] || 0) + 1) % p.alt_units.length;
+  renderObservatory();
+  if (activePictoIdx === idx) inspectPictogram(idx);
+}
+
+function selectUnitIndex(idx, choiceIdx) {
+  unitChoice[idx] = Number(choiceIdx) || 0;
+  renderObservatory();
+  if (activePictoIdx === idx) inspectPictogram(idx);
+}
+
+function arcPoint(cx, cy, r, deg) {
+  const rad = (deg * Math.PI) / 180;
+  return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+}
+
+function describeArc(cx, cy, r, startDeg, endDeg) {
+  const s = arcPoint(cx, cy, r, startDeg);
+  const e = arcPoint(cx, cy, r, endDeg);
+  const large = Math.abs(endDeg - startDeg) > 180 ? 1 : 0;
+  return "M " + s[0].toFixed(2) + " " + s[1].toFixed(2) + " A " + r + " " + r + " 0 " + large + " 1 " + e[0].toFixed(2) + " " + e[1].toFixed(2);
+}
+
+function buildDialSvg(p, pct, color, idx) {
+  const start = 160;
+  const sweep = 220;
+  const end = start + sweep;
+  const curDeg = start + pct * sweep;
+  const tip = arcPoint(60, 52, 31, curDeg);
+  let ticks = "";
+  for (let t = 0; t <= 4; t++) {
+    const d = start + (t / 4) * sweep;
+    const a = arcPoint(60, 52, 35, d);
+    const b = arcPoint(60, 52, 41, d);
+    ticks += "<line x1='" + a[0].toFixed(1) + "' y1='" + a[1].toFixed(1) + "' x2='" + b[0].toFixed(1) + "' y2='" + b[1].toFixed(1) + "' stroke='var(--muted)' stroke-width='1.2' opacity='0.55'/>";
+  }
+  return "<svg viewBox='0 0 120 78' width='128' height='80' role='img' aria-label='Harmonic dial for " + escHtml(p.name) + "'>" +
+    "<path d='" + describeArc(60, 52, 34, start, end) + "' fill='none' stroke='var(--dial-track)' stroke-width='8' stroke-linecap='round'/>" +
+    (pct > 0.002 ? "<path id='dial-arc-" + idx + "' d='" + describeArc(60, 52, 34, start, curDeg) + "' fill='none' stroke='" + color + "' stroke-width='8' stroke-linecap='round'/>" : "<path id='dial-arc-" + idx + "' d='' fill='none' stroke='" + color + "' stroke-width='8' stroke-linecap='round'/>") +
+    ticks +
+    "<line id='dial-needle-" + idx + "' x1='60' y1='52' x2='" + tip[0].toFixed(1) + "' y2='" + tip[1].toFixed(1) + "' stroke='var(--ink)' stroke-width='2.6' stroke-linecap='round'/>" +
+    "<circle cx='60' cy='52' r='4.5' fill='" + color + "' stroke='var(--panel)' stroke-width='1.5'/>" +
+    "<text id='dial-pct-" + idx + "' x='60' y='71' text-anchor='middle' font-size='10' font-weight='700' fill='var(--muted)' font-family='var(--mono)'>" + Math.round(pct * 100) + "% span</text>" +
+    "</svg>";
+}
+
+function buildGaussianSvg(p, uView, color) {
+  const sigmaTxt = uView.uncertainty > 0 ? ("±" + fmtNum(uView.uncertainty)) : "exact";
+  const spread = uView.uncertainty > 0 ? 1.0 : 0.35;
+  let pts = "";
+  let fillPts = "M 10 60 ";
+  for (let i = 0; i <= 28; i++) {
+    const x = 10 + (i / 28) * 116;
+    const z = (i - 14) / (5.2 * spread);
+    const y = 58 - 42 * Math.exp(-0.5 * z * z);
+    pts += (i === 0 ? "M " : "L ") + x.toFixed(1) + " " + y.toFixed(1) + " ";
+    fillPts += "L " + x.toFixed(1) + " " + y.toFixed(1) + " ";
+  }
+  fillPts += "L 126 60 Z";
+  return "<svg viewBox='0 0 136 78' width='136' height='78' role='img' aria-label='Uncertainty lens for " + escHtml(p.name) + "'>" +
+    "<path d='" + fillPts + "' fill='" + color + "' opacity='0.18'/>" +
+    "<path d='" + pts + "' fill='none' stroke='" + color + "' stroke-width='2.4' stroke-linecap='round'/>" +
+    "<line x1='68' y1='14' x2='68' y2='62' stroke='" + color + "' stroke-width='1.4' stroke-dasharray='3 2'/>" +
+    "<line x1='40' y1='64' x2='96' y2='64' stroke='var(--ink)' stroke-width='1.6'/>" +
+    "<line x1='40' y1='60' x2='40' y2='68' stroke='var(--ink)' stroke-width='1.6'/>" +
+    "<line x1='96' y1='60' x2='96' y2='68' stroke='var(--ink)' stroke-width='1.6'/>" +
+    "<text x='68' y='75' text-anchor='middle' font-size='9.5' font-weight='700' fill='var(--muted)' font-family='var(--mono)'>" + escHtml(sigmaTxt + " · " + Math.round(p.confidence || 95) + "%") + "</text>" +
+    "</svg>";
+}
+
+function buildHexSealSvg(p, color) {
+  return "<svg viewBox='0 0 120 78' width='120' height='78' role='img' aria-label='Fixed anchor seal for " + escHtml(p.name) + "'>" +
+    "<polygon points='60,7 91,23 91,55 60,71 29,55 29,23' fill='" + color + "' fill-opacity='0.10' stroke='" + color + "' stroke-width='2'/>" +
+    "<polygon points='60,16 82,28 82,50 60,62 38,50 38,28' fill='var(--panel)' stroke='var(--accent)' stroke-width='1.6' stroke-dasharray='3 2'/>" +
+    "<text x='60' y='41' text-anchor='middle' font-size='10' font-weight='800' fill='var(--accent)' font-family='var(--mono)'>LOCKED</text>" +
+    "<text x='60' y='52' text-anchor='middle' font-size='8' fill='var(--muted)'>" + (p.affects ? p.affects.length : 0) + " linked</text>" +
+    "</svg>";
+}
+
+function buildResonanceOrbSvg(p, color) {
+  const linkCount = (p.deps ? p.deps.length : 0) + (p.affects ? p.affects.length : 0);
+  return "<svg viewBox='0 0 120 78' width='120' height='78' role='img' aria-label='Resonance orb for " + escHtml(p.name) + "'>" +
+    "<circle cx='60' cy='39' r='31' fill='none' stroke='" + color + "' stroke-width='1.2' opacity='0.25'/>" +
+    "<circle cx='60' cy='39' r='22' fill='" + color + "' fill-opacity='0.10' stroke='" + color + "' stroke-width='1.8' opacity='0.65'/>" +
+    "<path d='M 24 39 Q 42 18 60 39 T 96 39' fill='none' stroke='" + color + "' stroke-width='2.4' stroke-linecap='round'/>" +
+    "<circle cx='60' cy='39' r='6' fill='" + color + "' stroke='var(--panel)' stroke-width='2'/>" +
+    "<text x='60' y='74' text-anchor='middle' font-size='9' font-weight='700' fill='var(--muted)' font-family='var(--mono)'>" + linkCount + " causal link" + (linkCount === 1 ? "" : "s") + "</text>" +
+    "</svg>";
+}
+
+function buildObservatoryHero(r, pictos) {
+  const walls = Array.isArray(r.wall_statuses) ? r.wall_statuses : [];
+  const pacts = Array.isArray(r.pact_statuses) ? r.pact_statuses : [];
+  const safeWalls = walls.filter((w) => !w.violated).length;
+  const satPacts = pacts.filter((p) => p.satisfied).length;
+  const calmSeps = pictos.filter((p) => p.status === "calm").length;
+  const totalChecks = walls.length + pacts.length + pictos.length;
+  const okChecks = safeWalls + satPacts + calmSeps;
+  const score = totalChecks ? Math.round((okChecks / totalChecks) * 100) : 100;
+  const ringColor = r.is_strained ? "var(--bad)" : (score < 95 ? "var(--warn)" : "var(--ok)");
+  const circ = 2 * Math.PI * 30;
+  const dash = (score / 100) * circ;
+  const heroSvg =
+    "<svg viewBox='0 0 80 80' width='76' height='76' role='img' aria-label='Realm harmony score " + score + " percent'>" +
+    "<circle cx='40' cy='40' r='30' fill='none' stroke='var(--dial-track)' stroke-width='8'/>" +
+    "<circle cx='40' cy='40' r='30' fill='none' stroke='" + ringColor + "' stroke-width='8' stroke-linecap='round' stroke-dasharray='" + dash.toFixed(1) + " " + circ.toFixed(1) + "' transform='rotate(-90 40 40)'/>" +
+    "<text x='40' y='43' text-anchor='middle' font-size='16' font-weight='800' fill='var(--ink)' font-family='var(--mono)'>" + score + "%</text>" +
+    "<text x='40' y='55' text-anchor='middle' font-size='7.5' fill='var(--muted)' font-weight='700'>HARMONY</text>" +
+    "</svg>";
+  document.getElementById("obs-hero").innerHTML =
+    "<div class='obs-hero'>" +
+    "<div class='obs-ring-wrap'>" + heroSvg + "</div>" +
+    "<div class='obs-hero-meta'>" +
+    "<div class='obs-title'>" + escHtml(r.realm_name || "Settled Realm") + " — Harmonic Observatory</div>" +
+    "<div style='font-size:0.78rem;color:var(--muted);'>" +
+    (r.is_strained ? "Realm is strained — inspect highlighted dials and wall clearances below." : "Equilibrium locked. Click any instrument to inspect causal ripples, or click any unit pill to convert.") +
+    "</div>" +
+    "<div class='obs-kpis'>" +
+    "<span class='kpi-pill " + (r.is_strained ? "bad" : "ok") + "'>" + (r.is_strained ? "STRAINED" : "STASIS REACHED") + "</span>" +
+    "<span class='kpi-pill'>" + pictos.length + " Seps</span>" +
+    "<span class='kpi-pill " + (safeWalls === walls.length ? "ok" : "bad") + "'>" + safeWalls + "/" + walls.length + " Walls Safe</span>" +
+    "<span class='kpi-pill " + (satPacts === pacts.length ? "ok" : "warn") + "'>" + satPacts + "/" + pacts.length + " Pacts Met</span>" +
+    "<span class='kpi-pill'>" + escHtml(r.bytecode_ops_executed || 0) + " Pulses</span>" +
+    "</div></div></div>";
+}
+
+function setObsFilter(flt) {
+  obsFilter = flt;
+  renderObservatory();
+}
+
+function focusSepByName(ev, name) {
+  ev.stopPropagation();
+  const idx = lastPictograms.findIndex((p) => p.name === name);
+  if (idx >= 0) {
+    obsFilter = "all";
+    renderObservatory();
+    inspectPictogram(idx);
+    const el = document.getElementById("picto-" + idx);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function onInlineDialSlide(ev, idx, rawVal) {
+  ev.stopPropagation();
+  const p = lastPictograms[idx];
+  if (!p || p.low == null || p.high == null || p.high <= p.low) return;
+  const val = parseFloat(rawVal);
+  if (!Number.isFinite(val)) return;
+  const pct = Math.max(0, Math.min(1, (val - p.low) / (p.high - p.low)));
+  const curDeg = 160 + pct * 220;
+  const tip = arcPoint(60, 52, 31, curDeg);
+  const needle = document.getElementById("dial-needle-" + idx);
+  const arc = document.getElementById("dial-arc-" + idx);
+  const pctLbl = document.getElementById("dial-pct-" + idx);
+  if (needle) { needle.setAttribute("x2", tip[0].toFixed(1)); needle.setAttribute("y2", tip[1].toFixed(1)); }
+  if (arc) { arc.setAttribute("d", pct > 0.002 ? describeArc(60, 52, 34, 160, curDeg) : ""); }
+  if (pctLbl) { pctLbl.textContent = Math.round(pct * 100) + "% span"; }
+  const valLbl = document.getElementById("obs-val-" + idx);
+  if (valLbl) valLbl.textContent = fmtNum(val);
+  if (activePictoIdx === idx) {
+    const inp = document.getElementById("wi-val");
+    if (inp) inp.value = val;
+  }
+  if (_sliderTimer) clearTimeout(_sliderTimer);
+  _sliderTimer = setTimeout(() => {
+    activePictoIdx = idx;
+    runDirectWhatIf(idx, val);
+  }, 180);
+}
+
+function renderObservatory() {
+  if (!lastRunResult) return;
+  buildObservatoryHero(lastRunResult, lastPictograms);
+
+  const modes = ["all", "tunable", "measured", "derived", "fixed", "strained"];
+  document.getElementById("obs-filters").innerHTML = modes.map((m) => {
+    const label = m === "all" ? "All (" + lastPictograms.length + ")" : m[0].toUpperCase() + m.slice(1);
+    return "<button type='button' class='flt-btn " + (obsFilter === m ? "active" : "") + "' onclick='setObsFilter(" + JSON.stringify(m) + ")'>" + escHtml(label) + "</button>";
+  }).join("");
+
+  const cards = lastPictograms.map((p, i) => ({ p, i })).filter(({ p }) => {
+    if (obsFilter === "all") return true;
+    if (obsFilter === "strained") return p.status === "strained" || p.status === "near";
+    if (obsFilter === "measured") return p.mode === "measured" || p.mode === "sensed_live";
+    if (obsFilter === "derived") return p.mode === "derived" || p.mode === "observed";
+    return p.mode === obsFilter;
+  });
+
+  if (!cards.length) {
+    document.getElementById("settle-pictograms").innerHTML = "<p style='color:var(--muted);'>No variables match the selected filter.</p>";
+  } else {
+    document.getElementById("settle-pictograms").innerHTML = "<div class='obs-grid'>" + cards.map(({ p, i }) => {
+      const color = statusColor(p.status);
+      const u = getActiveUnitView(p, i);
+      let viz = "";
+      let extra = "";
+      if (p.mode === "tunable" && p.low != null && p.high != null && p.high > p.low) {
+        const pct = Math.max(0, Math.min(1, (p.value - p.low) / (p.high - p.low)));
+        viz = buildDialSvg(p, pct, color, i);
+        const step = ((p.high - p.low) / 100).toPrecision(4);
+        extra = "<input class='dial-slider' type='range' min='" + escHtml(p.low) + "' max='" + escHtml(p.high) + "' step='" + escHtml(step) + "' value='" + escHtml(p.value) + "' onclick='event.stopPropagation()' oninput='onInlineDialSlide(event," + i + ",this.value)' aria-label='Live control slider for " + escHtml(p.name) + "'>";
+      } else if (p.mode === "measured" || p.mode === "sensed_live") {
+        viz = buildGaussianSvg(p, u, color);
+      } else if (p.mode === "fixed") {
+        viz = buildHexSealSvg(p, color);
+      } else {
+        viz = buildResonanceOrbSvg(p, color);
+      }
+      const unitTitle = u.hasAlts ? "Click to convert unit (" + u.alts.map((a) => a.unit).join(" → ") + ")" : "Physical unit";
+      const unitBadge = "<span class='unit-pill " + (u.converted ? "converted" : "") + "' title='" + escHtml(unitTitle) + "' onclick='cycleUnit(event," + i + ")'>" + escHtml(u.unit) + (u.hasAlts ? " ⇄" : "") + "</span>";
+      const subLeft = (u.low != null && u.high != null) ? ("[" + fmtNum(u.low) + " .. " + fmtNum(u.high) + "]") : (u.uncertainty > 0 ? ("±" + fmtNum(u.uncertainty)) : ("line " + p.line));
+      const chips = [];
+      for (const d of (p.deps || []).slice(0, 2)) {
+        chips.push("<span class='link-chip' onclick='focusSepByName(event," + JSON.stringify(d) + ")'>← " + escHtml(d) + "</span>");
+      }
+      for (const a of (p.affects || []).slice(0, 2)) {
+        chips.push("<span class='link-chip' onclick='focusSepByName(event," + JSON.stringify(a) + ")'>→ " + escHtml(a) + "</span>");
+      }
+      return "<div role='button' tabindex='0' id='picto-" + i + "' class='obs-card " + escHtml(p.status) + (activePictoIdx === i ? " active" : "") + "' onclick='inspectPictogram(" + i + ")' onkeydown='if(event.key===\"Enter\"){inspectPictogram(" + i + ");}'>" +
+        "<div class='obs-card-head'><span class='obs-name'>" + escHtml(p.name) + "</span><span class='obs-mode " + escHtml(p.mode) + "'>" + escHtml(p.mode) + "</span></div>" +
+        "<div class='obs-viz'>" + viz + "</div>" +
+        extra +
+        "<div class='obs-val-row'><span id='obs-val-" + i + "' class='obs-val'>" + escHtml(fmtNum(u.value)) + "</span>" + unitBadge + "</div>" +
+        "<div class='obs-sub'><span>" + escHtml(subLeft) + "</span><span>" + (p.status === "strained" ? "⊘ strained" : (p.status === "near" ? "⚠ near edge" : "● calm")) + "</span></div>" +
+        (chips.length ? "<div class='obs-links'>" + chips.join("") + "</div>" : "") +
+        "</div>";
+    }).join("") + "</div>";
+  }
+
+  /* Wall Margin Compass (real VM schema) */
+  const walls = Array.isArray(lastRunResult.wall_statuses) ? lastRunResult.wall_statuses : [];
+  if (walls.length) {
+    document.getElementById("settle-walls").innerHTML =
+      "<h3 style='margin:6px 0;'>Wall Margin Compass</h3><div class='wall-list'>" +
+      walls.map((w) => {
+        const cls = w.violated ? "bad" : (w.uncertainty_hazard ? "hazard" : "safe");
+        const fillColor = w.violated ? "var(--bad)" : (w.uncertainty_hazard ? "var(--warn)" : "var(--ok)");
+        const mg = Number(w.margin_display);
+        const pct = w.violated ? 100 : (Number.isFinite(mg) ? Math.max(8, Math.min(100, Math.abs(mg) * 10)) : 50);
+        const label = w.reason || w.wall_id || "Wall";
+        const badge = w.violated
+          ? ("⊘ BREACHED (" + fmtNum(mg) + " " + (w.display_unit || "") + ")")
+          : (w.uncertainty_hazard ? ("⚠ UNCERTAINTY HAZARD (+" + fmtNum(mg) + " " + (w.display_unit || "") + ")") : ("✓ SAFE (+" + fmtNum(mg) + " " + (w.display_unit || "") + " headroom)"));
+        return "<div class='wall-row " + cls + "'>" +
+          "<strong style='min-width:140px;font-size:0.8rem;'>" + escHtml(label) + "</strong>" +
+          "<div class='wall-track'><div class='wall-fill' style='width:" + pct.toFixed(0) + "%;background:" + fillColor + ";'></div></div>" +
+          "<span style='font-family:var(--mono);font-size:0.74rem;color:" + fillColor + ";font-weight:700;'>" + escHtml(badge) + "</span>" +
+          "</div>";
+      }).join("") + "</div>";
+  } else {
+    document.getElementById("settle-walls").innerHTML = "";
+  }
+}
+
+function inspectPictogram(idx) {
+  const p = lastPictograms[idx];
+  if (!p) return;
+  activePictoIdx = idx;
+  for (const el of document.querySelectorAll(".obs-card")) el.classList.remove("active");
+  const card = document.getElementById("picto-" + idx);
+  if (card) card.classList.add("active");
+  const u = getActiveUnitView(p, idx);
+  const box = document.getElementById("picto-inspector");
+  box.style.display = "block";
+  const unitSelectHtml = u.hasAlts
+    ? ("<select aria-label='Convert unit' onchange='selectUnitIndex(" + idx + ", this.value)' style='padding:3px 6px;font-size:0.76rem;'>" +
+      u.alts.map((a, ai) => "<option value='" + ai + "'" + (ai === u.choiceIdx ? " selected" : "") + ">" + escHtml(a.unit) + " (" + escHtml(fmtNum(a.value)) + ")</option>").join("") +
+      "</select>")
+    : ("<code>" + escHtml(u.unit) + "</code>");
+  const depHtml = (p.deps && p.deps.length)
+    ? p.deps.map((d) => "<span class='link-chip' onclick='focusSepByName(event," + JSON.stringify(d) + ")'>← " + escHtml(d) + "</span>").join(" ")
+    : "<span style='color:var(--muted);'>root input</span>";
+  const affHtml = (p.affects && p.affects.length)
+    ? p.affects.map((a) => "<span class='link-chip' onclick='focusSepByName(event," + JSON.stringify(a) + ")'>→ " + escHtml(a) + "</span>").join(" ")
+    : "<span style='color:var(--muted);'>terminal output</span>";
+  const sliderHtml = (p.low != null && p.high != null && p.high > p.low)
+    ? ("<input id='wi-slider' type='range' min='" + escHtml(p.low) + "' max='" + escHtml(p.high) + "' step='" + escHtml(((p.high - p.low) / 100).toPrecision(4)) + "' value='" + escHtml(p.value) + "' oninput='onInspectorSlide(" + idx + ", this.value)' style='flex:1;min-width:130px;accent-color:var(--accent);'>")
+    : "";
+  box.innerHTML =
+    "<div class='inspector-head'>" +
+    "<div><strong>" + escHtml(p.name) + "</strong> <span class='obs-mode " + escHtml(p.mode) + "'>" + escHtml(p.mode) + "</span> &nbsp; " + unitSelectHtml + " &nbsp; <span style='font-size:0.74rem;color:var(--muted);'>SI: <code>" + escHtml(fmtNum(p.value_si)) + "</code></span></div>" +
+    "<button type='button' onclick='jumpToLine(" + Number(p.line || 1) + ", 1)' style='padding:3px 8px;font-size:0.73rem;'>Jump to Line " + Number(p.line || 1) + "</button>" +
+    "</div>" +
+    "<div style='display:flex;gap:14px;flex-wrap:wrap;font-size:0.76rem;margin-bottom:8px;'>" +
+    "<div><strong>Driven by:</strong> " + depHtml + "</div>" +
+    "<div><strong>Influences:</strong> " + affHtml + "</div>" +
+    "</div>" +
+    "<div style='display:flex;gap:6px;align-items:center;flex-wrap:wrap;'>" +
+    "<label for='wi-val'><strong>What-If Pulse (" + escHtml(p.unit) + "):</strong></label>" +
+    sliderHtml +
+    "<input id='wi-val' type='number' step='any' value='" + escHtml(p.value) + "' style='width:106px;padding:4px 7px;'>" +
+    "<button type='button' class='primary' onclick='runCardWhatIf(" + idx + ")' style='padding:4px 10px;'>Pulse</button>" +
+    "</div>" +
+    "<div id='wi-out' style='margin-top:8px;font-size:0.78rem;'></div>";
+}
+
+function onInspectorSlide(idx, rawVal) {
+  const inp = document.getElementById("wi-val");
+  if (inp) inp.value = rawVal;
+  if (_sliderTimer) clearTimeout(_sliderTimer);
+  _sliderTimer = setTimeout(() => runDirectWhatIf(idx, parseFloat(rawVal)), 180);
+}
+
+async function runCardWhatIf(idx) {
+  const val = parseFloat(document.getElementById("wi-val").value);
+  await runDirectWhatIf(idx, val);
+}
+
+async function runDirectWhatIf(idx, val) {
+  const p = lastPictograms[idx];
+  const out = document.getElementById("wi-out");
+  if (!out) return;
+  if (!p || !Number.isFinite(val)) { out.textContent = "Enter a valid finite number."; return; }
+  out.textContent = "Sending harmonic pulse…";
+  const data = await postJson("/api/debug/whatif", { source: editor.value, filename: currentFile, sep: p.name, value: val });
+  if (!data.ok || !data.what_if) { out.innerHTML = "<span class='status-bad'>" + escHtml(data.error || "Pulse failed.") + "</span>"; return; }
+  const wi = data.what_if;
+  const ripples = Array.isArray(wi.ripples) ? wi.ripples : [];
+  const wd = Array.isArray(wi.wall_deltas) ? wi.wall_deltas : [];
+  const maxAbs = ripples.reduce((m, r) => Math.max(m, Math.abs(Number(r.delta) || 0)), 1e-9);
+  let htmlOut = "<div><strong>" + escHtml(p.name) + " = " + escHtml(fmtNum(val)) + " " + escHtml(p.unit) + "</strong> → " +
+    (wi.healed ? "<span class='status-ok'>HEALED STRAIN!</span>" : (wi.strained_after ? "<span class='status-bad'>Realm STRAINED</span>" : "<span class='status-ok'>Stasis preserved</span>")) +
+    "</div>";
+  if (ripples.length) {
+    htmlOut += "<table style='margin-top:6px;'><thead><tr><th>Affected Sep</th><th>Before → After</th><th>Ripple Delta</th></tr></thead><tbody>" +
+      ripples.map((rp) => {
+        const d = Number(rp.delta) || 0;
+        const bw = Math.max(4, Math.round((Math.abs(d) / maxAbs) * 100));
+        return "<tr><td><strong>" + escHtml(rp.sep) + "</strong></td>" +
+          "<td><code>" + escHtml(fmtNum(rp.before)) + " → " + escHtml(fmtNum(rp.after)) + " " + escHtml(rp.unit) + "</code></td>" +
+          "<td><span class='ripple-bar-bg'><span class='ripple-bar-fill " + (d < 0 ? "neg" : "") + "' style='width:" + bw + "%;'></span></span> <code>" + (d >= 0 ? "+" : "") + escHtml(fmtNum(d)) + "</code></td></tr>";
+      }).join("") + "</tbody></table>";
+  } else {
+    htmlOut += "<p style='color:var(--muted);margin:4px 0;'>No downstream ripples triggered at this value.</p>";
+  }
+  if (wd.length) {
+    htmlOut += "<div style='margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;'>" + wd.map((w) =>
+      "<span class='kpi-pill " + (w.violated_after ? "bad" : "ok") + "'>" + escHtml(w.reason || "Wall") + ": " + escHtml(fmtNum(w.margin_before)) + " → " + escHtml(fmtNum(w.margin_after)) + " " + escHtml(w.unit || "") + "</span>"
+    ).join("") + "</div>";
+  }
+  out.innerHTML = htmlOut;
+}
+
+async function settleRealm() {
+  const data = await postJson("/api/run", { source: editor.value, filename: currentFile });
+  showTab("settle");
+  if (!data.ok) {
+    setStatus("Settle failed", false);
+    applyDiagnostics(data.diagnostic_items || [], data.diagnostics || data.error || "Settle failed.");
+    document.getElementById("settle-summary").innerHTML = "<pre>" + escHtml(data.diagnostics || data.error || "") + "</pre>";
+    return;
+  }
+  lastRunResult = data.result || {};
+  lastPictograms = Array.isArray(data.pictograms) ? data.pictograms : [];
+  unitChoice = {};
+  activePictoIdx = -1;
+  document.getElementById("picto-inspector").style.display = "none";
+  setStatus(lastRunResult.is_strained ? "Strained" : "Stasis reached", !lastRunResult.is_strained);
+  applyDiagnostics(data.diagnostic_items || [], "", "Settled cleanly — " + lastPictograms.length + " live variable instruments rendered in Observatory.");
+  document.getElementById("settle-summary").innerHTML = "<span style='font-size:0.78rem;color:var(--muted);'>Harmonic Observatory live · click any unit pill to convert, any dial to pulse.</span>";
+  renderObservatory();
+  document.getElementById("settle-svg").innerHTML = data.svg ? ("<h3 style='margin:8px 0 4px;'>Realm Topology Diagram</h3>" + data.svg) : "";
+}
+
+/* ---------- Other Tabs ---------- */
+async function runTracer() {
+  const data = await postJson("/api/debug", { source: editor.value, filename: currentFile });
+  showTab("tracer");
+  if (!data.ok) {
+    document.getElementById("tracer-output").innerHTML = "<pre>" + escHtml(data.diagnostics || "") + "</pre>";
+    return;
+  }
+  const d = data.diagnosis;
+  const ah = d.auto_heal
+    ? ("<p class='status-ok'>Auto-Heal: " + escHtml(d.auto_heal.summary) + "</p><pre>" + escHtml(d.auto_heal.sepas_snippet || "") + "</pre>")
+    : "<p>No repair needed.</p>";
+  document.getElementById("tracer-output").innerHTML =
+    "<p>Mode: <strong>" + escHtml(d.mode) + "</strong> • Focus: <strong>" + escHtml(d.focus_mode) + "</strong></p>" +
+    ah + (d.causal_bloom && d.causal_bloom.svg ? d.causal_bloom.svg : "");
+}
+
+async function runProbes() {
+  const data = await postJson("/api/probes", { source: editor.value, filename: currentFile });
+  showTab("settle");
+  document.getElementById("settle-extra").innerHTML = "<h3>Probes</h3><pre>" + escHtml(JSON.stringify(data, null, 2)) + "</pre>";
+}
+
+async function proveRealm() {
+  const data = await postJson("/api/prove", { source: editor.value, filename: currentFile });
+  showTab("settle");
+  document.getElementById("settle-extra").innerHTML = "<h3>Formal Wall Proof</h3><pre>" + escHtml(JSON.stringify(data, null, 2)) + "</pre>";
+}
+
+async function runBuilder() {
+  const name = document.getElementById("bld-name").value;
+  const domain = document.getElementById("bld-domain").value;
+  const data = await postJson("/api/builder/generate", { name, domain });
+  if (data.source) { editor.value = data.source; scheduleDraftSave(); renderEditorDecorations(); }
+  document.getElementById("builder-output").innerHTML =
+    "<p class='" + (data.ok ? "status-ok" : "status-bad") + "'>" + (data.ok ? "Generated &amp; verified!" : "Needs review") + "</p>" +
+    "<pre>" + escHtml(data.source || "") + "</pre>";
+}
+
+function loadCurrentIntoDiff(target) {
+  const el = document.getElementById(target === "base" ? "diff-base" : "diff-curr");
+  if (el) el.value = editor.value;
+}
+
+function runRealmDiff() {
+  const baseLines = (document.getElementById("diff-base").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const currLines = (document.getElementById("diff-curr").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const baseSet = new Set(baseLines);
+  const currSet = new Set(currLines);
+  const added = currLines.filter((l) => !baseSet.has(l));
+  const removed = baseLines.filter((l) => !currSet.has(l));
+  const out = document.getElementById("diff-output");
+  if (!added.length && !removed.length) {
+    out.innerHTML = "<p class='status-ok'>No differences — both Realms match line-for-line.</p>";
+    return;
+  }
+  out.innerHTML =
+    "<p><strong>" + added.length + "</strong> added • <strong>" + removed.length + "</strong> removed</p>" +
+    "<table><thead><tr><th>Status</th><th>Declaration</th></tr></thead><tbody>" +
+    removed.map((l) => "<tr><td class='diff-del'>- Removed</td><td><code>" + escHtml(l) + "</code></td></tr>").join("") +
+    added.map((l) => "<tr><td class='diff-add'>+ Added</td><td><code>" + escHtml(l) + "</code></td></tr>").join("") +
+    "</tbody></table>";
+}
+
+function exportHtmlSnapshot() {
+  const heroHtml = document.getElementById("obs-hero").innerHTML;
+  const pictoHtml = document.getElementById("settle-pictograms").innerHTML;
+  const wallHtml = document.getElementById("settle-walls").innerHTML;
+  const svgHtml = document.getElementById("settle-svg").innerHTML;
+  const report =
+    "<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
+    "<title>SEPAS Observatory Snapshot — " + escHtml(currentFile) + "</title>" +
+    "<style>body{font-family:system-ui,sans-serif;max-width:1040px;margin:24px auto;padding:0 16px;color:#0f172a;background:#f8fafc;}" +
+    ".obs-hero{display:flex;align-items:center;gap:14px;padding:12px;border-radius:12px;background:#e0f2fe;border:1px solid #cbd5e1;margin-bottom:12px;}" +
+    ".obs-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin:10px 0;}" +
+    ".obs-card{background:#fff;border:1px solid #cbd5e1;border-top:3px solid #059669;border-radius:12px;padding:10px;}" +
+    ".wall-row{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid #cbd5e1;border-left:4px solid #059669;border-radius:8px;padding:8px;margin:6px 0;}" +
+    ".wall-track{flex:1;height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;}" +
+    ".wall-fill{height:100%;}" +
+    ".dial-slider{display:none;}" +
+    "</style></head><body><h1>SEPAS Harmonic Observatory Snapshot</h1>" +
+    "<p>File: <code>" + escHtml(currentFile) + "</code></p>" +
+    heroHtml + pictoHtml + wallHtml + svgHtml +
+    "</body></html>";
+  const blob = new Blob([report], { type: "text/html;charset=utf-8" });
+  const base = currentFile.split("/").pop().replace(/\.sepas$/i, "") || "realm";
+  triggerBlobDownload(blob, base + "_observatory.html");
+  setStatus("Exported HTML snapshot", true);
+}
+
+async function saveSnapshot() {
+  const data = await postJson("/api/journal/snapshot", { source: editor.value, filename: currentFile, label: "Manual snapshot" });
+  showTab("journal");
+  setStatus(data.ok ? "Snapshot saved" : "Save failed", !!data.ok);
+  document.getElementById("journal-output").innerHTML = "<pre>" + escHtml(JSON.stringify(data, null, 2)) + "</pre>";
+}
+
+async function buildReport() {
+  const data = await postJson("/api/journal/report", { source: editor.value, filename: currentFile });
+  document.getElementById("journal-output").innerHTML = "<pre>" + escHtml(JSON.stringify(data, null, 2)) + "</pre>";
+}
+
+async function runRepl() {
+  const inp = document.getElementById("repl-input");
+  const data = await postJson("/api/repl", { command: inp.value, source: editor.value, filename: currentFile });
+  document.getElementById("repl-output").textContent = data.output || "";
+}
+</script>
+</body>
+</html>
+"""
+
+
 def render_workbench_html(
     initial_source: str,
     initial_filename: str,
     examples: List[Dict[str, str]],
 ) -> str:
-    init_src_js = json.dumps(initial_source)
-    init_file_js = json.dumps(initial_filename)
-    examples_js = json.dumps(examples)
-
     glyphs = [
         ("◎", "@", "Sep (quantity)"),
         ("↗", "~+>", "Positive Sway"),
@@ -53,406 +1671,13 @@ def render_workbench_html(
         f"<tr><td class='glyph-cell'>{g}</td><td><code>{html.escape(asc)}</code></td><td>{html.escape(lbl)}</td></tr>"
         for g, asc, lbl in glyphs
     )
-
-    return f"""<!doctype html>
-<html lang="en" data-theme="light">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SEPAS Native Workbench v{html.escape(__version__)}</title>
-<style>
-:root {{
-  --bg: #f4f7f9;
-  --panel: #ffffff;
-  --ink: #0f172a;
-  --muted: #475569;
-  --border: #cbd5e1;
-  --accent: #0e7490;
-  --accent-soft: #e0f2fe;
-  --ok: #0f766e;
-  --bad: #dc2626;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
-}}
-[data-theme="dark"] {{
-  --bg: #0b1220;
-  --panel: #111a2e;
-  --ink: #e2e8f0;
-  --muted: #94a3b8;
-  --border: #26344f;
-  --accent: #22d3ee;
-  --accent-soft: #0f2940;
-  --ok: #2dd4bf;
-  --bad: #f87171;
-}}
-* {{ box-sizing: border-box; }}
-body {{
-  margin: 0; font-family: var(--sans); background: var(--bg); color: var(--ink);
-  display: flex; flex-direction: column; min-height: 100vh;
-}}
-header {{
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
-}}
-header h1 {{ font-size: 1rem; margin: 0; letter-spacing: 0.02em; }}
-.badge {{ font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-weight: 600; }}
-.toolbar {{ display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }}
-button, select {{
-  font-family: var(--sans); font-size: 0.82rem; padding: 6px 10px; border-radius: 6px;
-  border: 1px solid var(--border); background: var(--panel); color: var(--ink); cursor: pointer;
-}}
-button:hover, button:focus-visible {{ border-color: var(--accent); outline: 2px solid var(--accent-soft); }}
-button.primary {{ background: var(--accent); color: #ffffff; border-color: var(--accent); font-weight: 600; }}
-[data-theme="dark"] button.primary {{ color: #06202a; }}
-.glyph-bar {{
-  display: flex; gap: 4px; flex-wrap: wrap; padding: 6px 16px;
-  background: var(--panel); border-bottom: 1px solid var(--border);
-}}
-.gbtn {{ display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; font-size: 0.78rem; }}
-.gbtn span {{ font-size: 0.68rem; color: var(--muted); }}
-main {{
-  display: grid; grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.15fr);
-  gap: 12px; padding: 12px 16px; flex: 1;
-}}
-@media (max-width: 900px) {{ main {{ grid-template-columns: 1fr; }} }}
-.card {{
-  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-  display: flex; flex-direction: column; overflow: hidden;
-}}
-.card-head {{
-  padding: 8px 12px; border-bottom: 1px solid var(--border);
-  display: flex; align-items: center; gap: 8px; font-size: 0.84rem; font-weight: 600;
-}}
-textarea#editor {{
-  flex: 1; min-height: 460px; width: 100%; border: 0; padding: 12px;
-  font-family: var(--mono); font-size: 0.85rem; line-height: 1.5;
-  background: var(--panel); color: var(--ink); resize: vertical;
-}}
-.tabs {{ display: flex; gap: 4px; flex-wrap: wrap; padding: 6px 10px; border-bottom: 1px solid var(--border); }}
-.tab.active {{ background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }}
-.pane {{ padding: 12px; overflow: auto; max-height: 540px; font-size: 0.84rem; }}
-.pane.hidden {{ display: none; }}
-.dropzone {{
-  border: 2px dashed var(--border); border-radius: 8px; padding: 16px; text-align: center;
-  margin-bottom: 10px; color: var(--muted);
-}}
-.dropzone.over {{ border-color: var(--accent); background: var(--accent-soft); }}
-pre {{ background: var(--bg); padding: 10px; border-radius: 6px; overflow: auto; font-family: var(--mono); font-size: 0.78rem; }}
-table {{ width: 100%; border-collapse: collapse; font-size: 0.8rem; }}
-th, td {{ border-bottom: 1px solid var(--border); padding: 5px 7px; text-align: left; }}
-.glyph-cell {{ font-size: 1.05rem; text-align: center; font-weight: 700; }}
-.status-ok {{ color: var(--ok); font-weight: 600; }}
-.status-bad {{ color: var(--bad); font-weight: 600; }}
-.sepas-chart {{ max-width: 100%; height: auto; display: block; margin: 8px 0; }}
-.modal-bg {{
-  position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45);
-  display: none; align-items: flex-start; justify-content: center; padding-top: 8vh; z-index: 40;
-}}
-.modal-bg.open {{ display: flex; }}
-.modal {{
-  width: min(560px, 92vw); background: var(--panel); border: 1px solid var(--border);
-  border-radius: 10px; padding: 14px;
-}}
-.modal input {{ width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px; }}
-footer {{
-  padding: 6px 16px; font-size: 0.75rem; color: var(--muted);
-  border-top: 1px solid var(--border); background: var(--panel); display: flex; gap: 14px;
-}}
-</style>
-</head>
-<body>
-<header role="banner">
-  <h1>SEPAS Native Workbench</h1>
-  <span class="badge">v{html.escape(__version__)} Spectrum</span>
-  <select id="example-select" aria-label="Load example Realm" onchange="loadExample(this.value)">
-    <option value="">Open Example Realm…</option>
-  </select>
-  <div class="toolbar">
-    <button type="button" id="btn-format" onclick="formatRealm('unicode')">Format</button>
-    <button type="button" id="btn-compile" class="primary" onclick="compileRealm()">Crystalize (.sepc)</button>
-    <button type="button" id="btn-run" class="primary" onclick="settleRealm()">Settle Realm</button>
-    <button type="button" id="btn-probes" onclick="runProbes()">Run Probes</button>
-    <button type="button" id="btn-prove" onclick="proveRealm()">Prove Walls</button>
-    <button type="button" id="btn-palette" onclick="togglePalette()" title="Ctrl+K / Cmd+K">Commands</button>
-    <button type="button" id="btn-theme" onclick="toggleTheme()">Theme</button>
-  </div>
-</header>
-
-<nav class="glyph-bar" aria-label="SEPAS 19-Glyph Palette">
-  {glyph_buttons}
-</nav>
-
-<main>
-  <section class="card" aria-label="Realm Source Editor">
-    <div class="card-head">
-      <span id="filename-label">{html.escape(initial_filename)}</span>
-      <span id="status-pill" class="status-ok" style="margin-left:auto;">Realm ready</span>
-    </div>
-    <textarea id="editor" spellcheck="false" aria-label="SEPAS Realm source code"></textarea>
-    <div id="diag-box" style="padding:6px 12px;font-size:0.78rem;border-top:1px solid var(--border);"></div>
-  </section>
-
-  <section class="card" aria-label="Workbench Inspection Panels">
-    <div class="tabs" role="tablist">
-      <button type="button" role="tab" id="tab-guide" class="tab active" onclick="showTab('guide')">Start Here (Guide)</button>
-      <button type="button" role="tab" id="tab-settle" class="tab" onclick="showTab('settle')">Settle & Charts</button>
-      <button type="button" role="tab" id="tab-seal" class="tab" onclick="showTab('seal')">Harmonic Seal (.sepc)</button>
-      <button type="button" role="tab" id="tab-tracer" class="tab" onclick="showTab('tracer')">Resonance Tracer</button>
-      <button type="button" role="tab" id="tab-builder" class="tab" onclick="showTab('builder')">Realm Builder</button>
-      <button type="button" role="tab" id="tab-journal" class="tab" onclick="showTab('journal')">Journal & Receipts</button>
-      <button type="button" role="tab" id="tab-repl" class="tab" onclick="showTab('repl')">REPL</button>
-    </div>
-
-    <div id="pane-guide" class="pane" role="tabpanel">
-      <h2>Newcomer Guide — Pure Declarative Modeling</h2>
-      <p>Declare physical quantities (<strong>Seps</strong>), laws (<strong>Pacts</strong>), safety boundaries (<strong>Walls</strong>), and goals (<strong>Stasis</strong>). Zero loops, zero branches, zero imperative assignments.</p>
-      <p>Press <strong>Ctrl+K</strong> (or <strong>Cmd+K</strong>) to open the Command Palette, click <strong>Crystalize (.sepc)</strong> to compile a SHA-256 verified Harmonic Seal, and press <strong>Settle Realm</strong> to resolve equilibrium.</p>
-      <h3>19 Bijective SEPAS Glyphs</h3>
-      <table><thead><tr><th>Glyph</th><th>ASCII</th><th>Role</th></tr></thead><tbody>{cheat_rows}</tbody></table>
-    </div>
-
-    <div id="pane-settle" class="pane hidden" role="tabpanel">
-      <div id="settle-summary">Run <strong>Settle Realm</strong> to compute equilibrium values, Wall Margin Gauges, and charts.</div>
-      <div id="settle-svg"></div>
-      <div id="settle-extra"></div>
-    </div>
-
-    <div id="pane-seal" class="pane hidden" role="tabpanel">
-      <div id="seal-drop" class="dropzone" tabindex="0">Drop a compiled <code>.sepc</code> Harmonic Seal here to inspect pulses and run Resonance Tracer without source.</div>
-      <div id="seal-output">Click <strong>Crystalize (.sepc)</strong> to build and inspect the Seal Matrix &amp; Pulse Frequency.</div>
-    </div>
-
-    <div id="pane-tracer" class="pane hidden" role="tabpanel">
-      <button type="button" class="primary" onclick="runTracer()">Run Dual-Mode Resonance Tracer</button>
-      <div id="tracer-output" style="margin-top:8px;">Traces strain backward through raw source or compiled <code>.sepc</code> seals (Tornado Trace, Causal Bloom, Gradient Rose, Auto-Heal).</div>
-    </div>
-
-    <div id="pane-builder" class="pane hidden" role="tabpanel">
-      <h3>7-Step Guided Realm Builder</h3>
-      <label>Realm Name: <input id="bld-name" value="Thermal_Lab"></label>
-      <label>Domain: <input id="bld-domain" value="thermo-control"></label>
-      <button type="button" class="primary" onclick="runBuilder()">Generate &amp; Verify Realm</button>
-      <div id="builder-output" style="margin-top:8px;"></div>
-    </div>
-
-    <div id="pane-journal" class="pane hidden" role="tabpanel">
-      <button type="button" onclick="saveSnapshot()">Save Snapshot</button>
-      <button type="button" onclick="buildReport()">Build Lab Report</button>
-      <div id="journal-output" style="margin-top:8px;"></div>
-    </div>
-
-    <div id="pane-repl" class="pane hidden" role="tabpanel">
-      <div style="display:flex;gap:6px;">
-        <input id="repl-input" aria-label="REPL command (:settle, :check, :seps, :walls, :help)" title=":settle | :check | :seps | :walls | :help" style="flex:1;padding:6px 8px;">
-        <button type="button" class="primary" onclick="runRepl()">Send</button>
-      </div>
-      <pre id="repl-output" style="margin-top:8px;">Ready.</pre>
-    </div>
-  </section>
-</main>
-
-<div id="cmd-palette" class="modal-bg" role="dialog" aria-modal="true" aria-label="Command Palette">
-  <div class="modal">
-    <input id="cmd-filter" aria-label="Filter commands" title="Jump to command…" oninput="filterCommands(this.value)">
-    <div id="cmd-list" style="display:flex;flex-direction:column;gap:4px;"></div>
-    <button type="button" style="margin-top:8px;" onclick="togglePalette()">Close (Esc)</button>
-  </div>
-</div>
-
-<footer>
-  <span>Zero-Dependency Local Workbench</span>
-  <span>svgHBarChart • Deterministic Inline SVG</span>
-  <span id="theme-label">Theme: Crystal Light</span>
-</footer>
-
-<script>
-const INIT_SRC = {init_src_js};
-const INIT_FILE = {init_file_js};
-const EXAMPLES = {examples_js};
-const COMMANDS = [
-  {{ label: "Crystalize (.sepc)", run: () => compileRealm() }},
-  {{ label: "Settle Realm", run: () => settleRealm() }},
-  {{ label: "Run Dual-Mode Resonance Tracer", run: () => {{ showTab("tracer"); runTracer(); }} }},
-  {{ label: "Run Probes", run: () => runProbes() }},
-  {{ label: "Prove Walls", run: () => proveRealm() }},
-  {{ label: "Format Unicode", run: () => formatRealm("unicode") }},
-  {{ label: "Format ASCII", run: () => formatRealm("ascii") }},
-  {{ label: "Toggle Theme (Crystal Light / Abyss Dark)", run: () => toggleTheme() }},
-  {{ label: "Save Session Snapshot", run: () => {{ showTab("journal"); saveSnapshot(); }} }},
-];
-
-const editor = document.getElementById("editor");
-editor.value = INIT_SRC;
-let currentFile = INIT_FILE;
-
-(function populateExamples() {{
-  const sel = document.getElementById("example-select");
-  for (const ex of EXAMPLES) {{
-    const opt = document.createElement("option");
-    opt.value = ex.path; opt.textContent = ex.name;
-    sel.appendChild(opt);
-  }}
-}})();
-
-function showTab(name) {{
-  for (const el of document.querySelectorAll(".pane")) el.classList.add("hidden");
-  for (const el of document.querySelectorAll(".tab")) el.classList.remove("active");
-  const pane = document.getElementById("pane-" + name);
-  const tab = document.getElementById("tab-" + name);
-  if (pane) pane.classList.remove("hidden");
-  if (tab) tab.classList.add("active");
-}}
-
-function insertGlyph(txt) {{
-  const s = editor.selectionStart, e = editor.selectionEnd;
-  editor.value = editor.value.slice(0, s) + txt + editor.value.slice(e);
-  editor.selectionStart = editor.selectionEnd = s + txt.length;
-  editor.focus();
-}}
-
-function toggleTheme() {{
-  const htmlEl = document.documentElement;
-  const dark = htmlEl.getAttribute("data-theme") === "dark";
-  htmlEl.setAttribute("data-theme", dark ? "light" : "dark");
-  document.getElementById("theme-label").textContent = dark ? "Theme: Crystal Light" : "Theme: Abyss Dark";
-  try {{ localStorage.setItem("sepas_theme", dark ? "light" : "dark"); }} catch (_e) {{}}
-}}
-
-function togglePalette() {{
-  const m = document.getElementById("cmd-palette");
-  m.classList.toggle("open");
-  if (m.classList.contains("open")) {{
-    filterCommands("");
-    document.getElementById("cmd-filter").focus();
-  }}
-}}
-
-function filterCommands(q) {{
-  const list = document.getElementById("cmd-list");
-  list.innerHTML = "";
-  const ql = (q || "").toLowerCase();
-  for (const c of COMMANDS) {{
-    if (ql && !c.label.toLowerCase().includes(ql)) continue;
-    const b = document.createElement("button");
-    b.textContent = c.label;
-    b.onclick = () => {{ togglePalette(); c.run(); }};
-    list.appendChild(b);
-  }}
-}}
-
-document.addEventListener("keydown", (ev) => {{
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {{
-    ev.preventDefault(); togglePalette();
-  }} else if (ev.key === "Escape") {{
-    document.getElementById("cmd-palette").classList.remove("open");
-  }}
-}});
-
-async function postJson(path, body) {{
-  const res = await fetch(path, {{
-    method: "POST", headers: {{ "Content-Type": "application/json" }},
-    body: JSON.stringify(body),
-  }});
-  return await res.json();
-}}
-
-async function loadExample(path) {{
-  if (!path) return;
-  const data = await postJson("/api/load", {{ path }});
-  if (data.ok) {{
-    editor.value = data.source;
-    currentFile = data.filename;
-    document.getElementById("filename-label").textContent = currentFile;
-  }}
-}}
-
-async function formatRealm(mode) {{
-  const data = await postJson("/api/format", {{ source: editor.value, mode }});
-  if (data.ok) editor.value = data.formatted;
-}}
-
-async function compileRealm() {{
-  const data = await postJson("/api/compile", {{ source: editor.value, filename: currentFile }});
-  showTab("seal");
-  const pill = document.getElementById("status-pill");
-  if (!data.ok) {{
-    pill.textContent = "Diagnostics found"; pill.className = "status-bad";
-    document.getElementById("diag-box").textContent = data.diagnostics || "Compile failed.";
-    document.getElementById("seal-output").innerHTML = "<pre>" + (data.diagnostics || "") + "</pre>";
-    return;
-  }}
-  pill.textContent = "Realm resonates"; pill.className = "status-ok";
-  document.getElementById("diag-box").textContent = "0 errors — Harmonic Seal ready (" + data.sepc_bytes + " bytes).";
-  document.getElementById("seal-output").innerHTML =
-    "<p class='status-ok'>SEPC verified • " + data.sepc_bytes + " bytes • " + data.binary_info.total_instructions + " pulses</p>" +
-    "<pre>" + data.binary_info.hex_preview + "</pre>" +
-    "<pre>" + data.binary_info.disassembly + "</pre>";
-}}
-
-async function settleRealm() {{
-  const data = await postJson("/api/run", {{ source: editor.value, filename: currentFile }});
-  showTab("settle");
-  if (!data.ok) {{
-    document.getElementById("settle-summary").innerHTML = "<pre>" + (data.diagnostics || data.error || "") + "</pre>";
-    return;
-  }}
-  const r = data.result;
-  document.getElementById("settle-summary").innerHTML =
-    "<p class='" + (r.is_strained ? "status-bad" : "status-ok") + "'>" +
-    (r.is_strained ? "STRAINED" : "STASIS REACHED") + " (" + r.bytecode_ops_executed + " pulses)</p>";
-  document.getElementById("settle-svg").innerHTML = data.svg || "";
-}}
-
-async function runTracer() {{
-  const data = await postJson("/api/debug", {{ source: editor.value, filename: currentFile }});
-  showTab("tracer");
-  if (!data.ok) {{
-    document.getElementById("tracer-output").innerHTML = "<pre>" + (data.diagnostics || "") + "</pre>";
-    return;
-  }}
-  const d = data.diagnosis;
-  const ah = d.auto_heal ? ("<p class='status-ok'>Auto-Heal: " + d.auto_heal.summary + "</p><pre>" + (d.auto_heal.sepas_snippet || "") + "</pre>") : "<p>No repair needed.</p>";
-  document.getElementById("tracer-output").innerHTML =
-    "<p>Mode: <strong>" + d.mode + "</strong> • Focus: <strong>" + d.focus_mode + "</strong></p>" +
-    ah + (d.causal_bloom && d.causal_bloom.svg ? d.causal_bloom.svg : "");
-}}
-
-async function runProbes() {{
-  const data = await postJson("/api/probes", {{ source: editor.value, filename: currentFile }});
-  showTab("settle");
-  document.getElementById("settle-extra").innerHTML = "<pre>" + JSON.stringify(data, null, 2) + "</pre>";
-}}
-
-async function proveRealm() {{
-  const data = await postJson("/api/prove", {{ source: editor.value, filename: currentFile }});
-  showTab("settle");
-  document.getElementById("settle-extra").innerHTML = "<pre>" + JSON.stringify(data, null, 2) + "</pre>";
-}}
-
-async function runBuilder() {{
-  const name = document.getElementById("bld-name").value;
-  const domain = document.getElementById("bld-domain").value;
-  const data = await postJson("/api/builder/generate", {{ name, domain }});
-  if (data.source) editor.value = data.source;
-  document.getElementById("builder-output").innerHTML = "<p class='" + (data.ok ? "status-ok" : "status-bad") + "'>" + (data.ok ? "Generated & verified!" : "Needs review") + "</p><pre>" + (data.source || "") + "</pre>";
-}}
-
-async function saveSnapshot() {{
-  const data = await postJson("/api/journal/snapshot", {{ source: editor.value, filename: currentFile, label: "Manual snapshot" }});
-  document.getElementById("journal-output").innerHTML = "<pre>" + JSON.stringify(data, null, 2) + "</pre>";
-}}
-
-async function buildReport() {{
-  const data = await postJson("/api/journal/report", {{ source: editor.value, filename: currentFile }});
-  document.getElementById("journal-output").innerHTML = "<pre>" + JSON.stringify(data, null, 2) + "</pre>";
-}}
-
-async function runRepl() {{
-  const inp = document.getElementById("repl-input");
-  const data = await postJson("/api/repl", {{ command: inp.value, source: editor.value, filename: currentFile }});
-  document.getElementById("repl-output").textContent = data.output || "";
-}}
-</script>
-</body>
-</html>
-"""
+    return (
+        _WORKBENCH_TEMPLATE
+        .replace("__VERSION__", html.escape(__version__))
+        .replace("__INIT_FILENAME_HTML__", html.escape(initial_filename))
+        .replace("__INIT_SRC_JS__", json.dumps(initial_source))
+        .replace("__INIT_FILE_JS__", json.dumps(initial_filename))
+        .replace("__EXAMPLES_JS__", json.dumps(examples))
+        .replace("__GLYPH_BUTTONS__", glyph_buttons)
+        .replace("__CHEAT_ROWS__", cheat_rows)
+    )

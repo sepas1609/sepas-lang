@@ -324,34 +324,52 @@ def export_dot(pgir: PhenomenonGraph, settled: Optional[SettlerResult] = None) -
 
 
 def export_svg(pgir: PhenomenonGraph, settled: Optional[SettlerResult] = None) -> str:
-    """Render a self-contained SVG Phenomenon Graph with zero external dependencies."""
+    """Render a legible, non-overlapping SVG Phenomenon Graph with zero external dependencies."""
     res = settled if settled is not None else Settler(pgir).settle()
     order = pgir.sep_order()
     n = max(len(order), 1)
-    width, height = 820, 520
-    cx, cy = width / 2.0, height / 2.0
-    rx, ry = 290.0, 175.0
+    box_w, box_h = 156.0, 56.0
+    gap_x, gap_y = 32.0, 34.0
 
+    # Use a spacious circle for small realms, and a clean non-overlapping grid for larger ones
     pos: Dict[str, tuple[float, float]] = {}
-    for i, name in enumerate(order):
-        ang = 2.0 * math.pi * i / n - math.pi / 2.0
-        pos[name] = (cx + rx * math.cos(ang), cy + ry * math.sin(ang))
+    if n <= 8:
+        rx = max(250.0, n * 38.0)
+        ry = max(160.0, n * 24.0)
+        width = int(2 * (rx + box_w / 2.0 + 42.0))
+        height = int(2 * (ry + box_h / 2.0 + 54.0))
+        cx, cy = width / 2.0, (height / 2.0) + 14.0
+        for i, name in enumerate(order):
+            ang = 2.0 * math.pi * i / n - math.pi / 2.0
+            pos[name] = (cx + rx * math.cos(ang), cy + ry * math.sin(ang))
+    else:
+        cols = 4 if n <= 16 else 5
+        rows = (n + cols - 1) // cols
+        width = int(cols * box_w + (cols - 1) * gap_x + 80.0)
+        height = int(rows * box_h + (rows - 1) * gap_y + 128.0)
+        start_x = 40.0 + box_w / 2.0
+        start_y = 84.0 + box_h / 2.0
+        for i, name in enumerate(order):
+            r = i // cols
+            c = i % cols
+            pos[name] = (start_x + c * (box_w + gap_x), start_y + r * (box_h + gap_y))
 
     svg_elems: List[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
-        '<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/></marker></defs>',
-        '<rect width="100%" height="100%" fill="#0f172a"/>',
-        f'<text x="24" y="34" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="18" font-weight="700">SEPAS Phenomenon Graph: {html.escape(pgir.name)}</text>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="SEPAS Phenomenon Graph for {html.escape(pgir.name)}">',
+        '<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/></marker></defs>',
+        '<rect width="100%" height="100%" rx="10" fill="#0f172a"/>',
+        f'<text x="28" y="34" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="16" font-weight="700">SEPAS Phenomenon Graph: {html.escape(pgir.name)}</text>',
+        '<text x="28" y="54" fill="#94a3b8" font-family="system-ui,sans-serif" font-size="11">Green: +Sway · Red: -Sway · Dashed Cyan: Pact · Border: Cyan=tunable, Violet=sensed, Slate=fixed/derived</text>',
     ]
 
-    # Edges
+    # Edges rendered behind nodes with soft opacity for legibility
     for sw in pgir.sways:
         col = "#22c55e" if sw.direction > 0 else "#ef4444"
         for src in sw.source_vars:
-            if src in pos and sw.target in pos:
+            if src in pos and sw.target in pos and src != sw.target:
                 x1, y1 = pos[src]
                 x2, y2 = pos[sw.target]
-                svg_elems.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{col}" stroke-width="2" marker-end="url(#arr)" opacity="0.8"/>')
+                svg_elems.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{col}" stroke-width="1.8" marker-end="url(#arr)" opacity="0.55"/>')
 
     for p in pgir.pacts:
         if p.explicit_target and p.explicit_target in pos:
@@ -359,19 +377,23 @@ def export_svg(pgir: PhenomenonGraph, settled: Optional[SettlerResult] = None) -
             for v in p.vars_involved:
                 if v != p.explicit_target and v in pos:
                     x1, y1 = pos[v]
-                    svg_elems.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arr)"/>')
+                    svg_elems.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arr)" opacity="0.55"/>')
 
-    # Nodes
+    # Nodes rendered cleanly on top
+    hw, hh = box_w / 2.0, box_h / 2.0
     for name in order:
         x, y = pos[name]
         s = pgir.seps[name]
         val = res.values_display.get(name, 0.0)
         fill = "#1e293b"
         stroke = "#38bdf8" if s.mode == "tunable" else ("#a78bfa" if s.mode == "sensed_live" else "#94a3b8")
+        short_name = name if len(name) <= 19 else name[:17] + "…"
+        short_unit = s.unit_name if len(s.unit_name) <= 14 else s.unit_name[:12] + "…"
         svg_elems.append(
-            f'<g><rect x="{x-68:.1f}" y="{y-26:.1f}" width="136" height="52" rx="10" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
-            f'<text x="{x:.1f}" y="{y-5:.1f}" text-anchor="middle" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="11" font-weight="700">{html.escape(name[:18])}</text>'
-            f'<text x="{x:.1f}" y="{y+13:.1f}" text-anchor="middle" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="10">{val:.3g} {html.escape(s.unit_name[:12])}</text></g>'
+            f'<g><title>{html.escape(name)}: {val:.4g} {html.escape(s.unit_name)} ({html.escape(s.mode)})</title>'
+            f'<rect x="{x - hw:.1f}" y="{y - hh:.1f}" width="{box_w:.0f}" height="{box_h:.0f}" rx="9" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
+            f'<text x="{x:.1f}" y="{y - 6:.1f}" text-anchor="middle" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="11.5" font-weight="700">{html.escape(short_name)}</text>'
+            f'<text x="{x:.1f}" y="{y + 13:.1f}" text-anchor="middle" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="10.5">{val:.4g} {html.escape(short_unit)}</text></g>'
         )
 
     svg_elems.append("</svg>")

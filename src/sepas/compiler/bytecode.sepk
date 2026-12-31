@@ -478,18 +478,28 @@ class CompiledModule:
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "CompiledModule":
+        max_compressed = 8 * 1024 * 1024
+        max_decompressed = 32 * 1024 * 1024
         header_size = struct.calcsize(">4sBB32sI")
         if len(data) < header_size:
             raise ValueError("Invalid .sepc file: truncated binary header.")
+        if len(data) > max_compressed + header_size:
+            raise ValueError("Invalid .sepc file: payload exceeds maximum safe size (8 MB).")
         magic, maj, min_, digest, length = struct.unpack(">4sBB32sI", data[:header_size])
         if magic != SEPC_MAGIC:
             raise ValueError(f"Invalid .sepc magic header: expected {SEPC_MAGIC!r}, got {magic!r}.")
         if maj != SEPC_VERSION_MAJOR:
             raise ValueError(f"Unsupported .sepc bytecode version {maj}.{min_}.")
+        if length > max_compressed:
+            raise ValueError("Invalid .sepc file: declared payload length exceeds safe limit.")
         body = data[header_size : header_size + length]
         if len(body) != length or hashlib.sha256(body).digest() != digest:
             raise ValueError("Corrupted .sepc bytecode file: SHA-256 checksum mismatch.")
-        raw_json = zlib.decompress(body).decode("utf-8")
+        decomp = zlib.decompressobj()
+        raw_bytes = decomp.decompress(body, max_decompressed + 1)
+        if len(raw_bytes) > max_decompressed or decomp.unconsumed_tail:
+            raise ValueError("Invalid .sepc file: decompressed payload exceeds safe limit (32 MB).")
+        raw_json = raw_bytes.decode("utf-8")
         return cls.from_dict(json.loads(raw_json))
 
     def save(self, path: Path) -> None:
