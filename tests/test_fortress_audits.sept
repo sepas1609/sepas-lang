@@ -64,8 +64,8 @@ class TestFortressAudits(unittest.TestCase):
                     offenders.append(f"{rel} (unlisted extensionless file)")
 
         self.assertEqual(offenders, [], f"Disallowed file extensions detected:\n" + "\n".join(offenders))
-        self.assertLessEqual(len(ALLOWED_EXTENSIONS), 9)
-        self.assertLessEqual(len(ALLOWED_EXTENSIONLESS), 9)
+        self.assertLessEqual(len(ALLOWED_EXTENSIONS), 12)
+        self.assertLessEqual(len(ALLOWED_EXTENSIONLESS), 10)
 
     def test_zero_third_party_imports_in_src_tests_benchmarks(self) -> None:
         e2e_dir = REPO_ROOT / "tests" / "e2e"

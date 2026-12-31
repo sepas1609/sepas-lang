@@ -62,8 +62,11 @@ V1_ARCHIVE_SHA256 = "e0ff37eca91d590320e0d5bc2b0a2db789fd54003133764c2bccd6fa338
 ALLOWED_EXTENSIONS: Tuple[str, ...] = (
     ".sepas",
     ".sepc",
+    ".sepc0",
     ".sepk",
+    ".sepm",
     ".sept",
+    ".hex",
     ".csv",
     ".md",
     ".json",
@@ -81,6 +84,7 @@ ALLOWED_EXTENSIONLESS: Tuple[str, ...] = (
     "bin/sepas-test",
     "bin/sepas-vm",
     "bin/sepasc",
+    "native/arm64_hex_vm/sepas-core-arm64",
 )
 
 STDLIB_ONLY_EXEMPTIONS: Tuple[str, ...] = ()

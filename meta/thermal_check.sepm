@@ -1,0 +1,27 @@
+-- SEPAS-Meta v0.1 program: Thermal Equilibrium Check (matches compiled thermal_check.sepc0)
+-- Computes: Chamber_Temp = 22 + (50 * 20) / 100 = 32
+-- Clamps into [24, 38], verifies WALL_LE 38, emits 32, and halts with exit code 0.
+META Thermal_Check
+  PUSH 22
+  PUSH 50
+  PUSH 20
+  MUL
+  PUSH 100
+  DIV
+  ADD
+  PUSH 24
+  CLAMP_MIN
+  PUSH 38
+  CLAMP_MAX
+  PUSH 38
+  WALL_LE
+  PUSH 22
+  PUSH 50
+  PUSH 20
+  MUL
+  PUSH 100
+  DIV
+  ADD
+  PRINT_DEC
+  HALT
+END

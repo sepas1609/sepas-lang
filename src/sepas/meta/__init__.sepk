@@ -1,0 +1,184 @@
+"""SEPAS-Meta v0.1 (`.sepm` <-> `.sepc0`) Stage-0 assembler, disassembler & runner.
+
+Cleanly separates the minimal procedural bootstrap language (`.sepm`) from pure
+declarative scientific Realms (`.sepas`). Emits deterministic `.sepc0` binary
+bytecode executed natively on Apple Silicon by `native/arm64_hex_vm/sepas-core-arm64`
+(176 hand-encoded ARM64 machine-code instructions, zero libc calls).
+"""
+
+from __future__ import annotations
+
+import argparse
+import platform
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+MAGIC = b"SEPC0"
+MAX_BYTECODE_BYTES = 4096
+
+OPCODES: Dict[str, int] = {
+    "PUSH": 0x01,
+    "ADD": 0x02,
+    "SUB": 0x03,
+    "MUL": 0x04,
+    "DIV": 0x05,
+    "CLAMP_MIN": 0x06,
+    "CLAMP_MAX": 0x07,
+    "WALL_LE": 0x08,
+    "PRINT_DEC": 0x09,
+    "HALT": 0xFF,
+}
+
+OPCODE_NAMES: Dict[int, str] = {v: k for k, v in OPCODES.items()}
+
+
+class MetaSyntaxError(ValueError):
+    """Raised when a `.sepm` program or `.sepc0` binary violates the v0.1 spec."""
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def assemble_sepm(source: str, filename: str = "<input>") -> bytes:
+    """Assemble SEPAS-Meta v0.1 `.sepm` source into deterministic `.sepc0` bytecode."""
+    out = bytearray(MAGIC)
+    in_block = False
+    for lineno, raw in enumerate(source.splitlines(), start=1):
+        line = raw.split("--", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        head = parts[0].upper()
+        if head == "META":
+            if len(parts) != 2:
+                raise MetaSyntaxError(f"{filename}:{lineno}: META expects exactly one unit name")
+            in_block = True
+            continue
+        if head == "END":
+            if len(parts) != 1:
+                raise MetaSyntaxError(f"{filename}:{lineno}: END takes no arguments")
+            in_block = False
+            continue
+        if head == "PUSH":
+            if len(parts) != 2:
+                raise MetaSyntaxError(f"{filename}:{lineno}: PUSH expects one signed 32-bit integer")
+            try:
+                val = int(parts[1], 0)
+            except ValueError as exc:
+                raise MetaSyntaxError(f"{filename}:{lineno}: Invalid integer literal '{parts[1]}'") from exc
+            if not (-(1 << 31) <= val <= (1 << 31) - 1):
+                raise MetaSyntaxError(f"{filename}:{lineno}: PUSH operand {val} out of signed i32 range")
+            out.append(OPCODES["PUSH"])
+            out.extend(struct.pack("<i", val))
+            continue
+        if head in OPCODES:
+            if len(parts) != 1:
+                raise MetaSyntaxError(f"{filename}:{lineno}: {head} takes no arguments")
+            out.append(OPCODES[head])
+            continue
+        raise MetaSyntaxError(f"{filename}:{lineno}: Unknown SEPAS-Meta instruction '{parts[0]}'")
+    if in_block:
+        raise MetaSyntaxError(f"{filename}: Unclosed META block (missing END)")
+    if len(out) > MAX_BYTECODE_BYTES:
+        raise MetaSyntaxError(f"{filename}: Bytecode exceeds {MAX_BYTECODE_BYTES}-byte SEPC0 limit")
+    return bytes(out)
+
+
+def disassemble_sepc0(data: bytes, unit_name: str = "Disassembled") -> str:
+    """Disassemble `.sepc0` binary bytecode back into canonical SEPAS-Meta `.sepm` source."""
+    if len(data) < len(MAGIC) or data[: len(MAGIC)] != MAGIC:
+        raise MetaSyntaxError("Invalid SEPC0 header (expected 5-byte magic 'SEPC0')")
+    if len(data) > MAX_BYTECODE_BYTES:
+        raise MetaSyntaxError(f"Bytecode exceeds {MAX_BYTECODE_BYTES}-byte SEPC0 limit")
+    lines: List[str] = [f"META {unit_name}"]
+    pc = len(MAGIC)
+    end = len(data)
+    while pc < end:
+        op = data[pc]
+        pc += 1
+        if op == OPCODES["PUSH"]:
+            if pc + 4 > end:
+                raise MetaSyntaxError(f"Truncated PUSH immediate at offset 0x{pc - 1:04X}")
+            (val,) = struct.unpack("<i", data[pc : pc + 4])
+            pc += 4
+            lines.append(f"  PUSH {val}")
+        elif op in OPCODE_NAMES:
+            lines.append(f"  {OPCODE_NAMES[op]}")
+        else:
+            raise MetaSyntaxError(f"Unknown SEPC0 opcode 0x{op:02X} at offset 0x{pc - 1:04X}")
+    lines.append("END")
+    return "\n".join(lines) + "\n"
+
+
+def run_native_sepc0(data: bytes, binary_path: Optional[Path] = None) -> Tuple[int, str]:
+    """Execute `.sepc0` bytecode directly on the raw ARM64 Mach-O VM (Darwin/arm64)."""
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        raise RuntimeError("Native ARM64 Mach-O VM requires Apple Silicon macOS (Darwin/arm64)")
+    bin_file = binary_path or (_repo_root() / "native" / "arm64_hex_vm" / "sepas-core-arm64")
+    if not bin_file.is_file():
+        raise FileNotFoundError(f"Native ARM64 VM not found: {bin_file}")
+    proc = subprocess.run([str(bin_file)], input=data, capture_output=True, timeout=5)
+    return proc.returncode, proc.stdout.decode("ascii", errors="replace")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sepas-boot meta",
+        description="SEPAS-Meta v0.1 (.sepm <-> .sepc0) assembler, disassembler & native ARM64 runner",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_asm = sub.add_parser("assemble", help="Assemble a .sepm file into .sepc0 binary bytecode")
+    p_asm.add_argument("input", type=Path)
+    p_asm.add_argument("-o", "--out", type=Path, required=True)
+
+    p_dis = sub.add_parser("disasm", help="Disassemble a .sepc0 file into .sepm source")
+    p_dis.add_argument("input", type=Path)
+    p_dis.add_argument("-n", "--name", default=None)
+
+    p_run = sub.add_parser("run", help="Assemble (if .sepm) and execute on native ARM64 hex VM")
+    p_run.add_argument("input", type=Path)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "assemble":
+            src = args.input.read_text(encoding="utf-8")
+            blob = assemble_sepm(src, filename=str(args.input))
+            args.out.write_bytes(blob)
+            print(f"Assembled {args.input} -> {args.out} ({len(blob)} bytes)")
+            return 0
+        if args.action == "disasm":
+            blob = args.input.read_bytes()
+            name = args.name or args.input.stem
+            sys.stdout.write(disassemble_sepc0(blob, unit_name=name))
+            return 0
+        if args.action == "run":
+            if args.input.suffix.lower() == ".sepm":
+                blob = assemble_sepm(args.input.read_text(encoding="utf-8"), filename=str(args.input))
+            else:
+                blob = args.input.read_bytes()
+            rc, out = run_native_sepc0(blob)
+            if out:
+                sys.stdout.write(out)
+            return rc
+    except (MetaSyntaxError, FileNotFoundError, RuntimeError) as exc:
+        print(f"SEPAS-Meta error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+__all__ = [
+    "MAGIC",
+    "MAX_BYTECODE_BYTES",
+    "OPCODES",
+    "OPCODE_NAMES",
+    "MetaSyntaxError",
+    "assemble_sepm",
+    "disassemble_sepc0",
+    "run_native_sepc0",
+    "main",
+]

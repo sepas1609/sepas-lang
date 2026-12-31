@@ -1,0 +1,8 @@
+-- SEPAS-Meta v0.1 program: Thermal Wall Breach (matches compiled thermal_breach.sepc0)
+-- Verifies WALL_LE 38 on 45 -> hardware exit status 42 (Wall violated).
+META Thermal_Breach
+  PUSH 45
+  PUSH 38
+  WALL_LE
+  HALT
+END

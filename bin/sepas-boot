@@ -56,7 +56,7 @@ def _run_tests(verbosity: int = 2) -> int:
 def main() -> int:
     args = sys.argv[1:]
     if not args:
-        print("Usage: sepas-boot <gui|seal|settle|trace|cli|test|bench> [args...]")
+        print("Usage: sepas-boot <gui|seal|settle|trace|cli|meta|test|bench> [args...]")
         return 1
     cmd, rest = args[0], args[1:]
     if cmd == "gui":
@@ -73,6 +73,9 @@ def main() -> int:
         return m(rest)
     if cmd == "cli":
         from sepas.cli.main import main as m
+        return m(rest)
+    if cmd == "meta":
+        from sepas.meta import main as m
         return m(rest)
     if cmd == "test":
         return _run_tests(verbosity=2)

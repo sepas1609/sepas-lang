@@ -1,0 +1,89 @@
+"""Verification suite for SEPAS Core Raw ARM64 Hex VM (Option B) & SEPAS-Meta (Option D)."""
+
+from __future__ import annotations
+
+import platform
+import re
+import struct
+import subprocess
+import sys
+import unittest
+
+from sepas.meta import MetaSyntaxError, assemble_sepm, disassemble_sepc0
+from sepas.testing.fixtures import get_repo_root
+
+REPO_ROOT = get_repo_root()
+VM_DIR = REPO_ROOT / "native" / "arm64_hex_vm"
+HEX_FILE = VM_DIR / "sepas_core_arm64.hex"
+BIN_FILE = VM_DIR / "sepas-core-arm64"
+META_DIR = REPO_ROOT / "meta"
+
+
+def _push(v: int) -> bytes:
+    return b"\x01" + struct.pack("<i", v)
+
+
+class TestNativeArm64HexVMAndMeta(unittest.TestCase):
+    def test_hex_table_matches_macho_text_section_bit_exact(self) -> None:
+        self.assertTrue(HEX_FILE.is_file())
+        self.assertTrue(BIN_FILE.is_file())
+        words = []
+        for line in HEX_FILE.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^(0x[0-9A-Fa-f]+)\s+(0x[0-9A-Fa-f]{8})\s+(0o[0-7]+)\s+#", line)
+            if not m:
+                continue
+            w_hex = int(m.group(2), 16)
+            w_oct = int(m.group(3), 8)
+            self.assertEqual(w_hex, w_oct, f"Hex/octal mismatch on line: {line}")
+            words.append(w_hex)
+        self.assertEqual(len(words), 176)
+        expected_code = b"".join(struct.pack("<I", w) for w in words)
+        raw = BIN_FILE.read_bytes()
+        # Mach-O __text sits at file offset 0x1000
+        self.assertEqual(raw[0x1000 : 0x1000 + len(expected_code)], expected_code)
+        self.assertEqual(raw[0:4], struct.pack("<I", 0xFEEDFACF))
+
+    def test_sepm_programs_match_compiled_sepc0_artifacts_and_roundtrip(self) -> None:
+        for stem in ("thermal_check", "thermal_breach"):
+            sepm = (META_DIR / f"{stem}.sepm").read_text(encoding="utf-8")
+            sepc0 = (META_DIR / f"{stem}.sepc0").read_bytes()
+            assembled = assemble_sepm(sepm, filename=f"{stem}.sepm")
+            self.assertEqual(assembled, sepc0)
+            dis = disassemble_sepc0(sepc0, unit_name=stem)
+            self.assertEqual(assemble_sepm(dis, filename=f"{stem}.dis.sepm"), sepc0)
+
+    def test_sepm_rejects_malformed_programs(self) -> None:
+        with self.assertRaises(MetaSyntaxError):
+            assemble_sepm("META Unclosed\n  HALT\n")
+        with self.assertRaises(MetaSyntaxError):
+            assemble_sepm("META Bad\n  PUSH 999999999999\nEND\n")
+        with self.assertRaises(MetaSyntaxError):
+            assemble_sepm("META Bad\n  NOPE\nEND\n")
+        with self.assertRaises(MetaSyntaxError):
+            disassemble_sepc0(b"NOPE0\xFF")
+        with self.assertRaises(MetaSyntaxError):
+            disassemble_sepc0(b"SEPC0\x01\x02")
+
+    def test_arm64_hex_vm_executes_natively(self) -> None:
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            self.skipTest("Raw Darwin/arm64 Mach-O VM runs only on Apple Silicon macOS")
+        cases = [
+            ("thermal_check.sepc0", (META_DIR / "thermal_check.sepc0").read_bytes(), 0, "32\n"),
+            ("thermal_breach.sepc0", (META_DIR / "thermal_breach.sepc0").read_bytes(), 42, ""),
+            ("negative_arith", b"SEPC0" + _push(-42) + _push(3) + b"\x04" + _push(6) + b"\x02" + b"\x09" + b"\xFF", 0, "-120\n"),
+            ("clamp_min", b"SEPC0" + _push(10) + _push(24) + b"\x06" + _push(38) + b"\x07" + b"\x09" + b"\xFF", 0, "24\n"),
+            ("clamp_max", b"SEPC0" + _push(99) + _push(24) + b"\x06" + _push(38) + b"\x07" + b"\x09" + b"\xFF", 0, "38\n"),
+            ("div_by_zero", b"SEPC0" + _push(10) + _push(0) + b"\x05" + b"\xFF", 43, ""),
+            ("bad_magic", b"NOPE0\xFF", 10, ""),
+            ("unknown_opcode", b"SEPC0\x99", 11, ""),
+            ("stack_underflow", b"SEPC0\x02", 12, ""),
+            ("truncated_push", b"SEPC0\x01\x02\x03", 14, ""),
+        ]
+        for label, payload, exp_rc, exp_out in cases:
+            proc = subprocess.run([str(BIN_FILE)], input=payload, capture_output=True, timeout=5)
+            self.assertEqual(proc.returncode, exp_rc, f"{label}: rc={proc.returncode} expected {exp_rc}")
+            self.assertEqual(proc.stdout.decode("ascii"), exp_out, f"{label}: out={proc.stdout!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()

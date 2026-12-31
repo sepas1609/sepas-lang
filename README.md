@@ -7,7 +7,7 @@
 *A declarative, physics-native, reality-first programming language for scientists, engineers, and safety-critical systems — zero loops, zero branches, zero imperative assignments, zero external dependencies.*
 
 [![Version](https://img.shields.io/badge/version-2.0.0%20Spectrum-0284c7?style=flat-square)](docs/CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-100%2F100%20passing-059669?style=flat-square)](#verification--quality-seals)
+[![Tests](https://img.shields.io/badge/tests-104%2F104%20passing-059669?style=flat-square)](#verification--quality-seals)
 [![Runtime](https://img.shields.io/badge/dependencies-zero%20external-0f766e?style=flat-square)](#quick-start)
 [![Glyphs](https://img.shields.io/badge/syntax-19%20bijective%20glyphs-7c3aed?style=flat-square)](#the-19-glyph-alphabet)
 [![Charts](https://img.shields.io/badge/observatory-14%20SVG%20charts%20%2B%20dials-d97706?style=flat-square)](#harmonic-observatory--native-gui-workbench)
@@ -24,7 +24,10 @@ SEPAS (**2.0.0 "Spectrum"**) is an original programming language where real-worl
 
 Instead of writing fragile step-by-step control flow (`for`, `while`, `if`, mutable variables), you articulate **what must remain true in reality**. The compiler enforces **SI dimensional algebra**, **affine temperature offsets**, **coordinate-frame safety**, and **chemical stoichiometry** statically — then **Crystalizes** verified `.sepas` source into SHA-256-sealed `.sepc` **Harmonic Seals** executed by the standalone `sepas-vm` Equilibrator Core.
 
-> **Everything runs offline with zero `pip install`, zero CDNs, and zero third-party packages.** Every source file, compiler module, test suite, and GUI component uses pure SEPAS extensions (`.sepas`, `.sepc`, `.sepk`, `.sept`).
+> **Architecture Honesty & Bootstrap Status (Stage-0 → Stage-2):**
+> - The full SEPAS v2.0 workbench (`src/sepas/*.sepk`, `tests/*.sept`, `bin/sepas-boot`) is currently a **Stage-0 host implementation written in Python 3 stdlib** (loaded via `SepasKernelFinder`), with thin Bash launchers (`bin/*`), a localhost web GUI (`HTML/CSS/JS/SVG`), and JSON VS Code tooling — just like Rust bootstrapped in OCaml and Go bootstrapped in C.
+> - **Option B (Live Raw Machine-Code VM):** [`native/arm64_hex_vm/sepas-core-arm64`](native/arm64_hex_vm/README.md) is a **genuine, verified 176-instruction (704-byte) hand-encoded ARM64 Mach-O executable** (documented in hex and octal in [`sepas_core_arm64.hex`](native/arm64_hex_vm/sepas_core_arm64.hex)) with **zero Python, zero C, zero Bash, and zero `bl`/`blr` libc calls** — executing `.sepc0` bytecode directly on Apple Silicon via Darwin `svc #0x80` syscalls.
+> - **Option D (`SEPAS-Meta` Self-Hosting Spec):** [`spec/SEPAS_META_SPEC.md`](spec/SEPAS_META_SPEC.md) defines the minimal procedural bootstrap language (`.sepm` → `.sepc0`) cleanly separated from pure declarative `.sepas` Realms, with runnable programs under [`meta/`](meta/).
 
 ---
 
@@ -43,7 +46,7 @@ SEPAS flips that model across **every stage of the stack**:
 | **Execution** | Sequential step-by-step state mutation | **Equilibrator Core (N0–N10)** solves simultaneous equilibrium with uncertainty propagation & basin checks |
 | **Debugging** | Line-by-line breakpoints & `print()` guesses | **Dual-Mode Resonance Tracer** debugs from **raw `.sepas` source OR compiled `.sepc` seals** with Auto-Heal |
 | **Outputs** | Plain text numbers or generic bar charts | **Harmonic Observatory**: role-shaped interactive SVG dials, Gaussian lenses, resonance orbs, live ripple sliders & unit pills |
-| **Verification** | "It ran on my laptop once" | Tamper-evident **Experiment Receipts** (`verify-receipt`) + **100/100** automated fortress tests |
+| **Verification** | "It ran on my laptop once" | Tamper-evident **Experiment Receipts** (`verify-receipt`) + **104/104** automated fortress tests |
 
 ---
 
@@ -150,7 +153,7 @@ flowchart TD
 No package manager, virtual environment, or internet connection required:
 
 ```sh
-# 1. Verify the entire language & test suite (100/100 tests)
+# 1. Verify the entire language & test suite (104/104 tests)
 ./bin/sepas-boot test
 
 # 2. Launch the upgraded Native GUI Workbench (with Startup Guide + Observatory)
@@ -374,7 +377,9 @@ bin/sepas-vm       Run .sepc (--json, --probes, --spectrum, --scenario, --vitals
 bin/sepas-debug    Dual-mode Resonance Tracer (--diff, --what-if, --auto-heal,
                    --worst-case, --interactive, --json)
 bin/sepas-gui      Localhost Workbench (--port, --no-browser, --self-test)
-bin/sepas-boot     Zero-dependency kernel loader & .sept test runner
+bin/sepas-boot     Zero-dependency kernel loader, .sept test runner & `meta` (.sepm <-> .sepc0)
+native/arm64_hex_vm/sepas-core-arm64
+                   176-instruction raw ARM64 Mach-O VM (reads .sepc0 via stdin; Darwin/arm64)
 ```
 
 ---
@@ -400,6 +405,8 @@ bin/sepas-boot     Zero-dependency kernel loader & .sept test runner
 ```text
 sepas-lang/
 ├── bin/                   Extensionless launchers (sepas, sepasc, sepas-vm, sepas-debug, sepas-gui, sepas-boot)
+├── native/arm64_hex_vm/   Raw 176-instruction ARM64 Mach-O VM (`sepas-core-arm64`) + hex/octal audit table
+├── meta/                  SEPAS-Meta v0.1 programs (`.sepm`) and compiled `.sepc0` binaries
 ├── src/sepas/
 │   ├── core/              Equilibrator Core N0–N10 (algebra, symbolic, relax, basins, fields, warmstart, trajectory, veils, vitals)
 │   ├── lexer/ parser/     19-glyph tokenizer, lossless CST, AST nodes
@@ -418,7 +425,7 @@ sepas-lang/
 ├── docs/                  Scientist Guide, Cookbook, Quick Ref, Glossary, Troubleshooting, Migration, Architecture, Changelog
 ├── tooling/vscode/        TextMate grammar & 19-glyph snippets
 ├── benchmarks/            Performance & regression harness
-└── tests/                 100 automated tests across Core, Fortress, Dual-Mode Debug, GUI v2, Atlas, Academy & LSP (.sept)
+└── tests/                 104 automated tests across Core, Fortress, Dual-Mode Debug, GUI v2, Atlas, Academy, LSP & ARM64 VM (.sept)
 ```
 
 ---
@@ -428,18 +435,19 @@ sepas-lang/
 - [Scientist Guide](docs/SCIENTIST_GUIDE.md) · [Cookbook](docs/COOKBOOK.md) · [Quick Reference](docs/QUICK_REFERENCE.md)
 - [Glossary](docs/GLOSSARY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Lesson Plan](docs/LESSON_PLAN.md)
 - [Architecture](docs/ARCHITECTURE.md) · [Migration Guide (v1 → v2)](docs/MIGRATION_GUIDE.md) · [Changelog](docs/CHANGELOG.md)
-- [Formal Language Specification](spec/SEPAS_SPEC.md) · [EBNF Grammar](spec/grammar.ebnf) · [Units & Frames](spec/UNITS_AND_FRAMES.md)
+- [Formal Language Specification](spec/SEPAS_SPEC.md) · [EBNF Grammar](spec/grammar.ebnf) · [Units & Frames](spec/UNITS_AND_FRAMES.md) · [SEPAS-Meta Spec](spec/SEPAS_META_SPEC.md)
 
 ---
 
 ## Verification & Quality Seals
 
 Every release enforces:
-- **`100 / 100` tests passing** under `./bin/sepas-boot test`
+- **`104 / 104` tests passing** under `./bin/sepas-boot test`
 - **`SELF-TEST OK`** under `./bin/sepas-gui --self-test` (`14 SVG charts, all routes verified`)
+- **Raw ARM64 Mach-O VM audit:** 176 hex/octal instructions match `__text` bit-for-bit, **zero `bl`/`blr` calls**, and execute natively on Apple Silicon macOS
 - **Zero JS syntax errors** (`node --check`) and live end-to-end assertions for Observatory dials, unit conversions, diagnostic line numbers, and What-If ripples
 - **Zero third-party runtime imports** (verified by AST import audit)
-- **Pure SEPAS file extensions** (`.sepas`, `.sepc`, `.sepk`, `.sept`, extensionless launchers)
+- **Strict allowlisted file extensions** (`.sepas`, `.sepc`, `.sepc0`, `.sepm`, `.sepk`, `.sept`, `.hex`, plus extensionless launchers & `native/arm64_hex_vm/sepas-core-arm64`)
 - **Zero stub markers** across the entire repository
 - **Byte-identical v1.0 `.sepc` SHA-256 vault** and tamper-evident Experiment Receipts
 
