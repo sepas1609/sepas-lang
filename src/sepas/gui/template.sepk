@@ -343,7 +343,7 @@ textarea#editor {
 }
 .inspector-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .ripple-bar-bg { width: 84px; height: 8px; border-radius: 999px; background: var(--dial-track); overflow: hidden; display: inline-block; vertical-align: middle; }
-.ripple-bar-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.ripple-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
 .ripple-bar-fill.neg { background: var(--warn); }
 
 /* Wall Margin Compass */

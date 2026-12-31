@@ -14,7 +14,7 @@
 [![Security](https://img.shields.io/badge/security-hardened%20local%20sandbox-dc2626?style=flat-square)](#security-architecture)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-475569?style=flat-square)](LICENSE)
 
-[Why SEPAS?](#why-sepas-exists) · [Quick Start](#quick-start) · [Workflow](#end-to-end-workflow) · [Features & Usability](#feature-matrix--usability-guide) · [Domains](#domains-where-sepas-excels) · [Comparisons](#comparisons-with-existing-languages) · [Security](#security-architecture) · [Docs](#documentation)
+[Why SEPAS?](#why-sepas-exists) · [GUI Tour](#visual-feature-tour-live-sepas-gui-screenshots) · [Quick Start](#quick-start) · [Workflow](#end-to-end-workflow) · [Features & Usability](#feature-matrix--usability-guide) · [Domains](#domains-where-sepas-excels) · [Comparisons](#comparisons-with-existing-languages) · [Security](#security-architecture) · [Docs](#documentation)
 
 </div>
 
@@ -44,6 +44,76 @@ SEPAS flips that model across **every stage of the stack**:
 | **Debugging** | Line-by-line breakpoints & `print()` guesses | **Dual-Mode Resonance Tracer** debugs from **raw `.sepas` source OR compiled `.sepc` seals** with Auto-Heal |
 | **Outputs** | Plain text numbers or generic bar charts | **Harmonic Observatory**: role-shaped interactive SVG dials, Gaussian lenses, resonance orbs, live ripple sliders & unit pills |
 | **Verification** | "It ran on my laptop once" | Tamper-evident **Experiment Receipts** (`verify-receipt`) + **100/100** automated fortress tests |
+
+---
+
+## Visual Feature Tour (Live `sepas-gui` Screenshots)
+
+Every screenshot below was captured directly from the live local `sepas-gui` workbench (`./bin/sepas-gui`, zero CDNs, zero external libraries).
+
+### 1. Newcomer Startup Guide & Clean Workspace
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/01_startup_guide.png" alt="SEPAS Startup Guide and Clean Workbench" width="100%">
+</p>
+
+- **Focused feature:** First-time **Startup Guide (`Start Here`)**, multi-tab navigation, and one-click file controls (**New**, **Save**, **Download `.sepas`**, **Download `.sepc`**).
+- **Why it matters:** A newcomer immediately understands the 3-step workflow, every toolbar button, every file extension (`.sepas`, `.sepc`, Receipt), and the exact Terminal commands to run downloaded files **without reopening the GUI**. The bottom-right **`◎ Glyphs`** pill keeps the top bar uncluttered until syntax help is needed.
+
+---
+
+### 2. Harmonic Observatory — Role-Native Interactive Variable Pictograms
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/02_harmonic_observatory.png" alt="Harmonic Observatory with Interactive Variable Instruments" width="100%">
+</p>
+
+- **Focused feature:** **Harmonic Observatory** (`Settle & Observatory` tab) — replacing plain numeric dumps with physical, role-shaped SVG instruments unique to SEPAS.
+- **What each instrument represents:**
+  - **Master Harmony Core Ring (`100% HARMONY`):** Live composite score combining safe Walls, satisfied Pacts, and calm Seps.
+  - **Gaussian Uncertainty Lens (`Ambient_Temp · MEASURED`):** Filled probability bell curve with `±0.5 · 95%` confidence whiskers.
+  - **220° Radial Control Dial (`Heater_Duty · TUNABLE`):** Rotating needle inside `[0 .. 100]` (`48% span`) paired with a live drag-slider directly below.
+  - **Hexagonal Anchor Seal (`Temp_Gain`, `Max_Safe_Temp · FIXED`):** Locked constant badge showing how many downstream Seps depend on it.
+  - **Concentric Resonance Wave Orbs (`Chamber_Temp`, `Thermal_Headroom · DERIVED`):** Causal nodes with clickable upstream/downstream pills (`← Ambient_Temp`, `→ Thermal_Headroom`).
+  - **Unit Converter Pills (`celsius ⇄`, `percent ⇄`, `kelvin ⇄`):** Click any pill to cycle exact SI/imperial conversions powered by `sepas.units.parse_unit` (converting value, uncertainty, and bounds together).
+
+---
+
+### 3. Live Causal Ripple Inspector & Wall Margin Compass
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/03_whatif_ripple_and_walls.png" alt="Live What-If Ripple Inspector and Wall Margin Compass" width="100%">
+</p>
+
+- **Focused feature:** Clicking any instrument card opens the **Causal Ripple Inspector** alongside the **Wall Margin Compass** and **Realm Topology Diagram**.
+- **How to use it:** Drag the slider or enter a value (`Heater_Duty = 50 percent`) and press **Pulse**. SEPAS computes the exact counterfactual equilibrium without modifying your source file — showing every affected Sep (`Chamber_Temp 31.534 → 32 celsius`, `Thermal_Headroom 6.4656 → 6 kelvin`), Wall margin shifts (`Safe_Thermal_Band_low: 7.5344 → 8 celsius`), a **Jump to Line N** button, and color-coded headroom bars across every safety Wall.
+
+---
+
+### 4. Floating 19-Glyph Dock (`Ctrl+G`) & Non-Overlapping Topology (`Abyss Dark`)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/04_dark_theme_glyph_dock.png" alt="Abyss Dark Theme with Floating Glyph Dock and Topology Diagram" width="100%">
+</p>
+
+- **Focused feature:** On-demand **Floating 19-Glyph Dock** (`Ctrl+G` / `Cmd+G`) with live search filter + dynamic **non-overlapping SVG Phenomenon Graph** rendered in **Abyss Dark**.
+- **Why it matters:** Instead of cluttering the top of the screen with a permanent horizontal symbol bar, glyphs float in only when requested (or inline by typing `/` inside the editor). The topology graph dynamically spaces nodes using a clean circular or multi-column layout so blocks stay legible and never overlap.
+
+---
+
+### 5. Live Error Line Highlighter & Scientist-First Diagnostics (`SEP205`)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/05_live_error_highlighter.png" alt="Live Error Line Highlighter flagging unit mismatch on line 32" width="100%">
+</p>
+
+- **Focused feature:** Synchronized line-number gutter + glowing highlight backdrop fed by structured `diagnostic_items` from the compiler.
+- **What you are seeing:** Adding `5.0 meters` to `Ambient_Temp` (`celsius`) is caught statically at compile time. Line `32` lights up with a crimson band and clickable gutter dot (`● 32`), a clickable diagnostic chip appears below the editor, and the right pane displays exact `SEP205` plain-English guidance and a suggested fix — preventing silent dimensional bugs before execution.
+
+---
+
+### 6. Accessible Multi-Theme Console (`Cosmic Violet`)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/06_cosmic_violet_observatory.png" alt="Cosmic Violet Theme on the Harmonic Observatory" width="100%">
+</p>
+
+- **Focused feature:** **6 persistent themes** (`Crystal Light`, `Abyss Dark`, `Forest Sage`, `Solar Amber`, `Cosmic Violet`, `Paper Classic`) saved automatically in `localStorage`.
+- **Why it matters:** High-contrast palettes keep code, error lines, radial dials, Gaussian lenses, and Wall clearance bars comfortable to read in bright labs, projectors, or low-light sessions.
 
 ---
 
