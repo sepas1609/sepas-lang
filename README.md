@@ -56,7 +56,7 @@ Every screenshot below was captured directly from the live local `sepas-gui` wor
 
 ### 1. Newcomer Startup Guide & Clean Workspace
 <p align="center">
-  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/01_startup_guide.png" alt="SEPAS Startup Guide and Clean Workbench" width="100%">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-lang/readme-assets/images/01_startup_guide.png" alt="SEPAS Startup Guide and Clean Workbench" width="100%">
 </p>
 
 - **Focused feature:** First-time **Startup Guide (`Start Here`)**, multi-tab navigation, and one-click file controls (**New**, **Save**, **Download `.sepas`**, **Download `.sepc`**).
@@ -66,7 +66,7 @@ Every screenshot below was captured directly from the live local `sepas-gui` wor
 
 ### 2. Harmonic Observatory — Role-Native Interactive Variable Pictograms
 <p align="center">
-  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/02_harmonic_observatory.png" alt="Harmonic Observatory with Interactive Variable Instruments" width="100%">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-lang/readme-assets/images/02_harmonic_observatory.png" alt="Harmonic Observatory with Interactive Variable Instruments" width="100%">
 </p>
 
 - **Focused feature:** **Harmonic Observatory** (`Settle & Observatory` tab) — replacing plain numeric dumps with physical, role-shaped SVG instruments unique to SEPAS.
@@ -82,7 +82,7 @@ Every screenshot below was captured directly from the live local `sepas-gui` wor
 
 ### 3. Live Causal Ripple Inspector & Wall Margin Compass
 <p align="center">
-  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/03_whatif_ripple_and_walls.png" alt="Live What-If Ripple Inspector and Wall Margin Compass" width="100%">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-lang/readme-assets/images/03_whatif_ripple_and_walls.png" alt="Live What-If Ripple Inspector and Wall Margin Compass" width="100%">
 </p>
 
 - **Focused feature:** Clicking any instrument card opens the **Causal Ripple Inspector** alongside the **Wall Margin Compass** and **Realm Topology Diagram**.
@@ -92,7 +92,7 @@ Every screenshot below was captured directly from the live local `sepas-gui` wor
 
 ### 4. Floating 19-Glyph Dock (`Ctrl+G`) & Non-Overlapping Topology (`Abyss Dark`)
 <p align="center">
-  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/04_dark_theme_glyph_dock.png" alt="Abyss Dark Theme with Floating Glyph Dock and Topology Diagram" width="100%">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-lang/readme-assets/images/04_dark_theme_glyph_dock.png" alt="Abyss Dark Theme with Floating Glyph Dock and Topology Diagram" width="100%">
 </p>
 
 - **Focused feature:** On-demand **Floating 19-Glyph Dock** (`Ctrl+G` / `Cmd+G`) with live search filter + dynamic **non-overlapping SVG Phenomenon Graph** rendered in **Abyss Dark**.
@@ -102,7 +102,7 @@ Every screenshot below was captured directly from the live local `sepas-gui` wor
 
 ### 5. Live Error Line Highlighter & Scientist-First Diagnostics (`SEP205`)
 <p align="center">
-  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/05_live_error_highlighter.png" alt="Live Error Line Highlighter flagging unit mismatch on line 32" width="100%">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-lang/readme-assets/images/05_live_error_highlighter.png" alt="Live Error Line Highlighter flagging unit mismatch on line 32" width="100%">
 </p>
 
 - **Focused feature:** Synchronized line-number gutter + glowing highlight backdrop fed by structured `diagnostic_items` from the compiler.
@@ -112,7 +112,7 @@ Every screenshot below was captured directly from the live local `sepas-gui` wor
 
 ### 6. Accessible Multi-Theme Console (`Cosmic Violet`)
 <p align="center">
-  <img src="https://raw.githubusercontent.com/sepas1609/sepas-spectrum-v2/readme-assets/images/06_cosmic_violet_observatory.png" alt="Cosmic Violet Theme on the Harmonic Observatory" width="100%">
+  <img src="https://raw.githubusercontent.com/sepas1609/sepas-lang/readme-assets/images/06_cosmic_violet_observatory.png" alt="Cosmic Violet Theme on the Harmonic Observatory" width="100%">
 </p>
 
 - **Focused feature:** **6 persistent themes** (`Crystal Light`, `Abyss Dark`, `Forest Sage`, `Solar Amber`, `Cosmic Violet`, `Paper Classic`) saved automatically in `localStorage`.
